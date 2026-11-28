@@ -1702,10 +1702,9 @@ impl Orchestrator {
             .filter_map(|entry| entry.source.as_ref()?.offset)
             .map(seq_of)
             .collect();
-        let answer_by = transport.hold_deadline(&seqs).map_or_else(
-            || now + Duration::from_millis(self.config.grpc.max_hold_ms),
-            tokio::time::Instant::from_std,
-        );
+        let answer_by = transport
+            .hold_deadline(&seqs)
+            .unwrap_or_else(|| now + Duration::from_millis(self.config.grpc.max_hold_ms));
         let give_up = answer_by
             .checked_sub(HOLD_ANSWER_MARGIN)
             .filter(|at| *at > now)
