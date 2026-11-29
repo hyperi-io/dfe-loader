@@ -862,7 +862,11 @@
         },
         "protocol": {
           "type": "string",
-          "default": "http"
+          "default": "http",
+          "enum": [
+            "http",
+            "native"
+          ]
         },
         "insert_format": {
           "description": "Row encoding for INSERT: `rowbinary` (default) or `jsoneachrow`. The\ndocumented spellings `row_binary` and `json_each_row` parse as aliases.",
