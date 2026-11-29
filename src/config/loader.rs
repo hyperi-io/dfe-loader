@@ -175,6 +175,9 @@ impl Config {
 // ClickHouse Configuration
 // ============================================================================
 
+/// The `clickhouse.protocol` values the schema and the capability catalogue list.
+pub const CLICKHOUSE_PROTOCOLS: [&str; 2] = ["http", "native"];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ClickHouseConfig {
@@ -182,6 +185,7 @@ pub struct ClickHouseConfig {
     pub database: String,
     pub username: String,
     pub password: SensitiveString,
+    #[schemars(extend("enum" = CLICKHOUSE_PROTOCOLS))]
     pub protocol: String,
     /// Row encoding for INSERT: `rowbinary` (default) or `jsoneachrow`. The
     /// documented spellings `row_binary` and `json_each_row` parse as aliases.
@@ -1038,7 +1042,7 @@ impl Config {
                 .field(FieldSpec::string("database").default_value("dfe").description("Target database."))
                 .field(FieldSpec::string("username").default_value("default").description("ClickHouse user."))
                 .field(FieldSpec::secret("password").description("ClickHouse password."))
-                .field(FieldSpec::enumeration("protocol", ["native", "http"]).default_value("http").description("Wire protocol: 'http' (8123, 8443 with TLS) or 'native' (9000, 9440 with TLS). json_each_row inserts need 'http'.")),
+                .field(FieldSpec::enumeration("protocol", CLICKHOUSE_PROTOCOLS).schema_path("clickhouse.protocol").default_value("http").description("Wire protocol: 'http' (8123, 8443 with TLS) or 'native' (9000, 9440 with TLS). json_each_row inserts need 'http'.")),
             Capability::new("transform", "pipeline")
                 .description("Per-record enrichment + shaping pipeline applied before insert.")
                 .maturity("stable")

@@ -39,9 +39,10 @@
         "default": "http",
         "description": "Wire protocol: 'http' (8123, 8443 with TLS) or 'native' (9000, 9440 with TLS). json_each_row inserts need 'http'.",
         "enum_values": [
-          "native",
-          "http"
-        ]
+          "http",
+          "native"
+        ],
+        "schema_path": "clickhouse.protocol"
       }
     ]
   },

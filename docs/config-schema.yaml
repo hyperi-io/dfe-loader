@@ -780,6 +780,9 @@ $defs:
       protocol:
         type: string
         default: http
+        enum:
+        - http
+        - native
       insert_format:
         description: |-
           Row encoding for INSERT: `rowbinary` (default) or `jsoneachrow`. The

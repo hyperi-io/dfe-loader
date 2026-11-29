@@ -856,11 +856,8 @@ mod tests {
         // Same manager config the metrics-manifest subcommand builds, and the
         // registry is per-manager, so this reads only what this test registered.
         let manager = MetricsManager::with_config(scalo::metrics::MetricsConfig::offline(""));
-        let manifest_before = manager.registry().manifest();
-        assert!(
-            manifest_before.metrics.is_empty(),
-            "a fresh manager starts with no catalogue"
-        );
+        // A fresh manager already lists the series scalo's own modules write.
+        let listed_before = manager.registry().manifest().metrics.len();
 
         let _metrics = Metrics::new(&manager);
         let names: Vec<String> = manager
@@ -870,6 +867,10 @@ mod tests {
             .into_iter()
             .map(|d| d.name)
             .collect();
+        assert!(
+            names.len() > listed_before,
+            "building the loader's metrics added nothing to the catalogue"
+        );
 
         for expected in [
             "kafka_offsets_committed_total",

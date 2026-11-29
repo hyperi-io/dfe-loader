@@ -339,7 +339,13 @@ impl TransportAdapter {
                 transport_config.security_protocol = "ssl".to_string();
             }
             transport_config.tls.clone_from(&tls.client);
-            transport_config.ssl_skip_verify = tls.skip_verify;
+            // scalo's validate refuses this override in production.
+            if tls.skip_verify {
+                transport_config.librdkafka_overrides.insert(
+                    "enable.ssl.certificate.verification".to_string(),
+                    "false".to_string(),
+                );
+            }
         }
 
         transport_config
@@ -648,7 +654,7 @@ impl GrpcTransportAdapter {
 
     /// When the listener answers the earliest held Push among the records
     /// `seqs` itself, as `UNAVAILABLE`, or `None` when none of them is held.
-    pub fn hold_deadline(&self, seqs: &[u64]) -> Option<std::time::Instant> {
+    pub fn hold_deadline(&self, seqs: &[u64]) -> Option<tokio::time::Instant> {
         let tokens: Vec<GrpcToken> = seqs.iter().map(|&seq| GrpcToken::new(seq)).collect();
         self.transport.hold_deadline(&tokens)
     }
@@ -992,7 +998,7 @@ impl TransportBackend {
     /// `UNAVAILABLE` without them, or `None` when nobody waits (always for
     /// Kafka).
     #[must_use]
-    pub fn hold_deadline(&self, seqs: &[u64]) -> Option<std::time::Instant> {
+    pub fn hold_deadline(&self, seqs: &[u64]) -> Option<tokio::time::Instant> {
         match self {
             Self::Kafka(_) => None,
             Self::Grpc(a) => a.hold_deadline(seqs),
@@ -1165,7 +1171,7 @@ mod backend_tests {
             .expect("a held record has a deadline");
         let budget = Duration::from_millis(crate::config::kafka::default_max_hold_ms());
         assert!(
-            deadline <= std::time::Instant::now() + budget,
+            deadline <= tokio::time::Instant::now() + budget,
             "the deadline lies past the {budget:?} hold"
         );
         assert_eq!(backend.hold_deadline(&[seqs[0] + 1_000]), None);
@@ -1351,7 +1357,8 @@ mod discovery_tests {
     }
 
     /// An enabled `kafka.tls` hands scalo its whole client section, and a
-    /// disabled one leaves scalo's default.
+    /// disabled one leaves scalo's default. `skip_verify` turns the broker
+    /// certificate check off only with TLS on.
     #[test]
     fn the_kafka_tls_section_reaches_the_transport() {
         let section = scalo::tls_config::ClientTlsConfig {
@@ -1361,25 +1368,37 @@ mod discovery_tests {
             client_key_path: Some("/certs/client.key".into()),
             ..Default::default()
         };
-        for (enabled, protocol, want) in [
-            (true, "ssl", section.clone()),
+        for (enabled, skip_verify, protocol, want, verification) in [
+            (true, false, "ssl", section.clone(), None),
+            (true, true, "ssl", section.clone(), Some("false")),
             (
                 false,
+                true,
                 "plaintext",
                 scalo::tls_config::ClientTlsConfig::default(),
+                None,
             ),
         ] {
             let config = KafkaConfig {
                 tls: Some(crate::config::TlsConfig {
                     enabled,
+                    skip_verify,
                     client: section.clone(),
                     ..Default::default()
                 }),
                 ..KafkaConfig::default()
             };
             let cfg = TransportAdapter::convert_config(&config, &dlq_land(), &[]);
-            assert_eq!(cfg.security_protocol, protocol, "enabled: {enabled}");
-            assert_eq!(cfg.tls, want, "enabled: {enabled}");
+            let case = format!("enabled: {enabled}, skip_verify: {skip_verify}");
+            assert_eq!(cfg.security_protocol, protocol, "{case}");
+            assert_eq!(cfg.tls, want, "{case}");
+            assert_eq!(
+                cfg.librdkafka_overrides
+                    .get("enable.ssl.certificate.verification")
+                    .map(String::as_str),
+                verification,
+                "{case}"
+            );
         }
     }
 
