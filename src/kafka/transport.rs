@@ -1320,10 +1320,7 @@ mod discovery_tests {
             broker_topics.iter().map(|t| (*t).to_string()).collect(),
             &cfg.topic_suppression_rules,
         );
-        let mut resolved: Vec<String> = topics
-            .into_iter()
-            .filter(|t| filters.passes(t))
-            .collect();
+        let mut resolved: Vec<String> = topics.into_iter().filter(|t| filters.passes(t)).collect();
         resolved.sort();
         resolved
     }
