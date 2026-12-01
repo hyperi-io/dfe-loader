@@ -10,3 +10,5 @@
 mod transport;
 
 mod parallel_test;
+
+mod batch_split_equivalence;

@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
-//! JSON payload parsing.
-//!
-//! ## On-Demand Field Access
-//!
-//! For routing (extracting 1-2 fields), use the on-demand `get_*` functions
-//! which are 4-8x faster than full DOM parsing. These use sonic-rs's SIMD-
-//! accelerated path navigation without building a full value tree.
-//!
-//! For full document processing (flattening, transformation), use `parse_payload`
-//! which does a full DOM parse.
+//! JSON payload parsing, and the split of a message carrying several records.
 
-use sonic_rs::{JsonValueTrait, LazyValue, get_from_slice};
+use scalo::framing::{DecodeLimits, Framing, JsonConcat};
 
 use crate::Result;
 use crate::payload::LeadingBytes;
@@ -59,164 +50,6 @@ fn parse_json(payload: &[u8]) -> Result<serde_json::Value> {
     sonic_rs::from_slice(payload).map_err(|e| crate::Error::Json(format!("JSON parse error: {e}")))
 }
 
-/// On-demand field extraction from JSON without full DOM parse.
-///
-/// Uses sonic-rs's SIMD-accelerated path navigation to extract a single field.
-/// This is 4-8x faster than full DOM parsing for 1-2 field extraction.
-///
-/// # Arguments
-/// * `payload` - Raw JSON bytes
-/// * `field` - Top-level field name to extract
-///
-/// # Returns
-/// The field value as a string, or None if not found or not a string.
-#[inline]
-pub fn extract_field_json(payload: &[u8], field: &str) -> Option<String> {
-    // Use on-demand get with single-element path slice
-    // This navigates directly to the field without building a full DOM tree
-    let lazy: LazyValue = get_from_slice(payload, &[field]).ok()?;
-
-    // Extract string value from lazy wrapper
-    lazy.as_str().map(std::string::ToString::to_string)
-}
-
-/// On-demand nested field extraction using dot notation (e.g., "`tags.event_category`")
-///
-/// Uses sonic-rs's SIMD-accelerated path navigation without building full DOM.
-/// This is 4-7x faster than full DOM parsing for deeply nested field extraction.
-///
-/// # Arguments
-/// * `payload` - Raw JSON bytes
-/// * `path` - Dot-separated path (e.g., "tags.event.category")
-///
-/// # Returns
-/// The field value as a string, or None if not found or not a string.
-#[inline]
-pub fn extract_nested_field_json(payload: &[u8], path: &str) -> Option<String> {
-    // Build path from dot notation - sonic-rs accepts any IntoIterator<Item: Index>
-    let parts: Vec<&str> = path.split('.').collect();
-
-    if parts.is_empty() {
-        return None;
-    }
-
-    // Use sonic-rs on-demand get with the path slice
-    // This navigates directly to the nested field without building a full DOM tree
-    let lazy: LazyValue = get_from_slice(payload, &parts).ok()?;
-
-    lazy.as_str().map(std::string::ToString::to_string)
-}
-
-/// Zero-copy field extraction from JSON - returns Cow for true zero-copy.
-///
-/// For non-escaped strings (the common case), returns `Cow::Borrowed` pointing
-/// directly into the payload bytes. For escaped strings, returns `Cow::Owned`
-/// with the unescaped value.
-///
-/// This is 4-8x faster than full DOM parsing for 1-2 field extraction.
-///
-/// # Arguments
-/// * `payload` - Raw JSON bytes
-/// * `field` - Top-level field name to extract
-///
-/// # Returns
-/// `Cow<str>` - Borrowed for non-escaped, Owned for escaped strings.
-/// None if field not found or not a string.
-#[inline]
-pub fn extract_field_json_cow<'a>(
-    payload: &'a [u8],
-    field: &str,
-) -> Option<std::borrow::Cow<'a, str>> {
-    use std::borrow::Cow;
-
-    let lazy: LazyValue = get_from_slice(payload, &[field]).ok()?;
-
-    if !lazy.is_str() {
-        return None;
-    }
-
-    // Get raw JSON text as Cow with proper lifetime
-    let raw_cow = lazy.as_raw_cow();
-
-    // Strip quotes from the raw JSON string (e.g., "\"value\"" -> "value")
-    match raw_cow {
-        Cow::Borrowed(s) if s.len() >= 2 => {
-            // Check if the string contains escape sequences
-            let inner = &s[1..s.len() - 1];
-            if inner.contains('\\') {
-                // Has escapes - need to parse. Use as_str() which handles unescaping.
-                lazy.as_str().map(|s| Cow::Owned(s.to_string()))
-            } else {
-                // No escapes - true zero-copy borrow from payload
-                Some(Cow::Borrowed(inner))
-            }
-        }
-        Cow::Owned(s) if s.len() >= 2 => {
-            // Owned case (from FastStr) - strip quotes and check escapes
-            let inner = &s[1..s.len() - 1];
-            if inner.contains('\\') {
-                lazy.as_str().map(|s| Cow::Owned(s.to_string()))
-            } else {
-                Some(Cow::Owned(inner.to_string()))
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Zero-copy nested field extraction using dot notation.
-///
-/// For non-escaped strings, returns `Cow::Borrowed` pointing into payload.
-/// For escaped strings, returns `Cow::Owned` with unescaped value.
-///
-/// # Arguments
-/// * `payload` - Raw JSON bytes
-/// * `path` - Dot-separated path (e.g., "tags.event.category")
-///
-/// # Returns
-/// `Cow<str>` - Borrowed for non-escaped, Owned for escaped strings.
-#[inline]
-pub fn extract_nested_field_json_cow<'a>(
-    payload: &'a [u8],
-    path: &str,
-) -> Option<std::borrow::Cow<'a, str>> {
-    use std::borrow::Cow;
-
-    let parts: Vec<&str> = path.split('.').collect();
-
-    if parts.is_empty() {
-        return None;
-    }
-
-    let lazy: LazyValue = get_from_slice(payload, &parts).ok()?;
-
-    if !lazy.is_str() {
-        return None;
-    }
-
-    let raw_cow = lazy.as_raw_cow();
-
-    match raw_cow {
-        Cow::Borrowed(s) if s.len() >= 2 => {
-            let inner = &s[1..s.len() - 1];
-            if inner.contains('\\') {
-                lazy.as_str().map(|s| Cow::Owned(s.to_string()))
-            } else {
-                Some(Cow::Borrowed(inner))
-            }
-        }
-        Cow::Owned(s) if s.len() >= 2 => {
-            let inner = &s[1..s.len() - 1];
-            if inner.contains('\\') {
-                lazy.as_str().map(|s| Cow::Owned(s.to_string()))
-            } else {
-                Some(Cow::Owned(inner.to_string()))
-            }
-        }
-        _ => None,
-    }
-}
-
 /// True when the first non-whitespace byte opens a JSON array.
 ///
 /// One byte on the hot path, so a message that is not batched pays nothing.
@@ -233,16 +66,12 @@ pub fn opens_json_array(payload: &[u8]) -> bool {
 ///
 /// Every stage below this takes one message to be one record, so an array
 /// reaching the encoder is handed whole to a per-row JSON column (#128). Only
-/// a non-empty array of objects is a batch of records: a scalar array, an
-/// empty one, or a body that does not parse is left untouched, so the format
-/// check and the DLQ still see exactly what arrived.
+/// a non-empty array of objects with nothing after its closing bracket is a
+/// batch of records: a scalar array, an empty one, or a body that does not
+/// parse is left untouched, so the format check and the DLQ still see exactly
+/// what arrived.
 pub fn split_json_array(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
     if !opens_json_array(payload) {
-        return None;
-    }
-    // The element iterator stops at the closing bracket without reading the
-    // tail, so trailing bytes are rejected here rather than fanned out.
-    if payload.iter().rfind(|b| !b.is_ascii_whitespace()) != Some(&b']') {
         return None;
     }
     // Too deep to split stays whole, and the depth check after the split dead-letters it.
@@ -251,19 +80,30 @@ pub fn split_json_array(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
     }
 
     let mut elements: Vec<Vec<u8>> = Vec::new();
+    let mut end = 0;
     for item in sonic_rs::to_array_iter(payload) {
         let raw = item.ok()?;
         let bytes = raw.as_raw_str().as_bytes();
         if bytes.first() != Some(&b'{') {
             return None;
         }
+        end = offset_in(payload, bytes)? + bytes.len();
         elements.push(bytes.to_vec());
     }
-
     if elements.is_empty() {
         return None;
     }
-    Some(elements)
+    // The element iterator stops at the first closing bracket, so bytes after
+    // it keep the body whole rather than being dropped.
+    let rest = payload.get(end..)?.trim_ascii_start();
+    (rest.first() == Some(&b']') && rest[1..].trim_ascii().is_empty()).then_some(elements)
+}
+
+/// Where `part`, a slice borrowed from `whole`, starts in it.
+fn offset_in(whole: &[u8], part: &[u8]) -> Option<usize> {
+    (part.as_ptr() as usize)
+        .checked_sub(whole.as_ptr() as usize)
+        .filter(|at| at + part.len() <= whole.len())
 }
 
 /// True when the payload carries a record boundary -- a closing brace meeting
@@ -298,36 +138,21 @@ pub fn has_ndjson_boundary(payload: &[u8]) -> bool {
 /// dfe-transform-elastic batches its output this way and every stage below the
 /// split takes one message to be one record, so a single-value parser meets the
 /// second object and the whole message is lost (#184). Only a body that is two
-/// or more whole JSON objects and nothing else is a batch: one object, a
-/// truncated tail, or an element that is not an object is left untouched so the
-/// format check and the DLQ see exactly what arrived.
+/// or more objects with nothing but whitespace between them is a batch: one
+/// object, a truncated tail, or a value that is not an object is left untouched
+/// so the format check and the DLQ see exactly what arrived. Records are split
+/// by brackets and quotes, so a malformed record is its own message and the
+/// parse dead-letters it alone while the rest load.
 pub fn split_ndjson(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
     if !has_ndjson_boundary(payload) {
         return None;
     }
-
-    let mut elements: Vec<Vec<u8>> = Vec::new();
-    let mut consumed = 0usize;
-    // IgnoredAny skips each record without building a DOM; the raw bytes come
-    // from the stream's offset, so nothing is parsed twice.
-    let mut stream =
-        serde_json::Deserializer::from_slice(payload).into_iter::<serde::de::IgnoredAny>();
-    while let Some(item) = stream.next() {
-        item.ok()?;
-        let end = stream.byte_offset();
-        let record = payload.get(consumed..end)?.trim_ascii();
-        if record.first() != Some(&b'{') {
-            return None;
-        }
-        elements.push(record.to_vec());
-        consumed = end;
-    }
-
-    // Bytes the stream stopped short of are a truncated record, not a batch.
-    if payload[consumed..].iter().any(|b| !b.is_ascii_whitespace()) {
-        return None;
-    }
-    (elements.len() > 1).then_some(elements)
+    let records = JsonConcat
+        .decode(payload, &DecodeLimits::UNBOUNDED)
+        .ok()?
+        .records;
+    (records.len() > 1 && records.iter().all(|r| r.first() == Some(&b'{')))
+        .then(|| records.iter().map(|r| r.to_vec()).collect())
 }
 
 #[cfg(test)]
@@ -341,26 +166,6 @@ mod tests {
 
         assert_eq!(value["event_category"], "auth");
         assert_eq!(value["user_id"], 123);
-    }
-
-    #[test]
-    fn test_extract_field_json() {
-        let payload = br#"{"event_category": "api", "user": "test"}"#;
-        assert_eq!(
-            extract_field_json(payload, "event_category"),
-            Some("api".to_string())
-        );
-        assert_eq!(extract_field_json(payload, "missing"), None);
-    }
-
-    #[test]
-    fn test_extract_nested_field_json() {
-        let payload = br#"{"tags": {"event_category": "admin", "level": "info"}}"#;
-        assert_eq!(
-            extract_nested_field_json(payload, "tags.event_category"),
-            Some("admin".to_string())
-        );
-        assert_eq!(extract_nested_field_json(payload, "tags.missing"), None);
     }
 
     #[test]
@@ -393,74 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_field_json_cow() {
-        use std::borrow::Cow;
-
-        let payload = br#"{"event_category": "api", "user": "test"}"#;
-
-        let result = extract_field_json_cow(payload, "event_category");
-        assert_eq!(result.as_deref(), Some("api"));
-        // Verify it's actually borrowed (zero-copy)
-        assert!(matches!(result, Some(Cow::Borrowed(_))));
-
-        let result = extract_field_json_cow(payload, "user");
-        assert_eq!(result.as_deref(), Some("test"));
-        assert!(matches!(result, Some(Cow::Borrowed(_))));
-
-        assert_eq!(extract_field_json_cow(payload, "missing"), None);
-    }
-
-    #[test]
-    fn test_extract_nested_field_json_cow() {
-        use std::borrow::Cow;
-
-        let payload = br#"{"tags": {"event_category": "admin", "level": "info"}}"#;
-
-        let result = extract_nested_field_json_cow(payload, "tags.event_category");
-        assert_eq!(result.as_deref(), Some("admin"));
-        assert!(matches!(result, Some(Cow::Borrowed(_))));
-
-        let result = extract_nested_field_json_cow(payload, "tags.level");
-        assert_eq!(result.as_deref(), Some("info"));
-        assert!(matches!(result, Some(Cow::Borrowed(_))));
-
-        assert_eq!(extract_nested_field_json_cow(payload, "tags.missing"), None);
-    }
-
-    #[test]
-    fn test_zero_copy_matches_allocating() {
-        let payload = br#"{"org_id": "acme", "tags": {"env": "prod"}}"#;
-
-        // Verify zero-copy and allocating versions return same content
-        assert_eq!(
-            extract_field_json_cow(payload, "org_id").as_deref(),
-            extract_field_json(payload, "org_id").as_deref()
-        );
-        assert_eq!(
-            extract_nested_field_json_cow(payload, "tags.env").as_deref(),
-            extract_nested_field_json(payload, "tags.env").as_deref()
-        );
-    }
-
-    #[test]
-    fn test_escaped_strings_handled() {
-        use std::borrow::Cow;
-
-        // String with escape sequences - should be Owned
-        let payload = br#"{"msg": "hello\nworld", "plain": "simple"}"#;
-
-        let result = extract_field_json_cow(payload, "msg");
-        assert_eq!(result.as_deref(), Some("hello\nworld"));
-        // Escaped string should be Owned (allocation required for unescaping)
-        assert!(matches!(result, Some(Cow::Owned(_))));
-
-        let result = extract_field_json_cow(payload, "plain");
-        assert_eq!(result.as_deref(), Some("simple"));
-        // Non-escaped should be Borrowed (zero-copy)
-        assert!(matches!(result, Some(Cow::Borrowed(_))));
-    }
-
-    #[test]
     fn test_parse_invalid_json_returns_json_error() {
         let payload = b"{not valid";
         let err = parse_payload(payload).unwrap_err();
@@ -488,83 +225,6 @@ mod tests {
             matches!(err, crate::Error::NotJson { .. }),
             "empty payload should fail the JSON gate, got {err:?}"
         );
-    }
-
-    #[test]
-    fn test_extract_field_json_non_string_field_returns_none() {
-        // The field exists but is not a string
-        let payload = br#"{"num": 42, "arr": [1, 2], "obj": {}}"#;
-        assert_eq!(extract_field_json(payload, "num"), None);
-        assert_eq!(extract_field_json(payload, "arr"), None);
-        assert_eq!(extract_field_json(payload, "obj"), None);
-    }
-
-    #[test]
-    fn test_extract_field_json_cow_non_string_returns_none() {
-        // Non-string values return None
-        let payload = br#"{"num": 42, "bool_field": true, "null_field": null}"#;
-        assert!(extract_field_json_cow(payload, "num").is_none());
-        assert!(extract_field_json_cow(payload, "bool_field").is_none());
-        assert!(extract_field_json_cow(payload, "null_field").is_none());
-    }
-
-    #[test]
-    fn test_extract_field_json_cow_missing_returns_none() {
-        let payload = br#"{"a": "x"}"#;
-        assert!(extract_field_json_cow(payload, "missing").is_none());
-    }
-
-    #[test]
-    fn test_extract_nested_field_json_cow_missing_returns_none() {
-        let payload = br#"{"a": {"b": "x"}}"#;
-        assert!(extract_nested_field_json_cow(payload, "a.missing").is_none());
-        assert!(extract_nested_field_json_cow(payload, "x.y").is_none());
-    }
-
-    #[test]
-    fn test_extract_nested_field_json_escapes() {
-        use std::borrow::Cow;
-        let payload = br#"{"outer": {"msg": "tab\there", "plain": "normal"}}"#;
-
-        let result = extract_nested_field_json_cow(payload, "outer.msg");
-        assert_eq!(result.as_deref(), Some("tab\there"));
-        assert!(matches!(result, Some(Cow::Owned(_))));
-
-        let result = extract_nested_field_json_cow(payload, "outer.plain");
-        assert_eq!(result.as_deref(), Some("normal"));
-    }
-
-    #[test]
-    fn test_extract_field_json_empty_string_value() {
-        // Empty string "" — raw is "\"\"" (2 chars), .len() >= 2 but inner is ""
-        let payload = br#"{"empty": ""}"#;
-        let result = extract_field_json_cow(payload, "empty");
-        // Cow::Borrowed("") inner
-        assert_eq!(result.as_deref(), Some(""));
-    }
-
-    #[test]
-    fn test_extract_deeply_nested_path() {
-        let payload = br#"{"a": {"b": {"c": {"d": "deep"}}}}"#;
-        let result = extract_nested_field_json(payload, "a.b.c.d");
-        assert_eq!(result, Some("deep".to_string()));
-    }
-
-    #[test]
-    fn test_extract_deeply_nested_path_cow() {
-        use std::borrow::Cow;
-        let payload = br#"{"a": {"b": {"c": {"d": "deep"}}}}"#;
-        let result = extract_nested_field_json_cow(payload, "a.b.c.d");
-        assert_eq!(result.as_deref(), Some("deep"));
-        // Non-escaped → borrowed
-        assert!(matches!(result, Some(Cow::Borrowed(_))));
-    }
-
-    #[test]
-    fn test_extract_field_with_unicode_value() {
-        let payload = r#"{"city": "Zürich"}"#.as_bytes();
-        let result = extract_field_json(payload, "city");
-        assert_eq!(result, Some("Zürich".to_string()));
     }
 
     #[test]
@@ -628,10 +288,17 @@ mod tests {
             split_json_array(br#"[{"a": 1}, {"b":"#).is_none(),
             "a truncated array must still reach the format check and the DLQ"
         );
-        assert!(
-            split_json_array(br#"[{"a": 1}] junk"#).is_none(),
-            "the element iterator stops at the bracket, so the tail is checked"
-        );
+        for trailing in [
+            br#"[{"a": 1}] junk"#.as_slice(),
+            br#"[{"a":1}], {"b":2}]"#,
+            br#"[{"a":1}]]"#,
+        ] {
+            assert!(
+                split_json_array(trailing).is_none(),
+                "bytes after the closing bracket keep {} whole for the DLQ",
+                String::from_utf8_lossy(trailing)
+            );
+        }
     }
 
     // ---- newline-separated records (#184) ----
@@ -721,6 +388,20 @@ mod tests {
         assert!(
             split_ndjson(b"{\"a\": 1}\n[2]\n{\"b\": 3}").is_none(),
             "splitting a mixed body would turn one DLQ entry into three"
+        );
+    }
+
+    #[test]
+    fn a_malformed_record_is_split_out_on_its_own() {
+        let elements = split_ndjson(b"{\"a\":1}\n{\"b\":tru}\n{\"c\":3}\n").expect("a batch");
+        assert_eq!(
+            elements,
+            vec![
+                br#"{"a":1}"#.to_vec(),
+                br#"{"b":tru}"#.to_vec(),
+                br#"{"c":3}"#.to_vec()
+            ],
+            "the bad record keeps its bytes for the DLQ and its neighbours load"
         );
     }
 

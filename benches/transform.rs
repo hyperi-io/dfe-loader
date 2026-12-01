@@ -213,30 +213,11 @@ fn bench_batch_flatten(c: &mut Criterion) {
     group.finish();
 }
 
-/// Memory allocation benchmarks (qualitative)
-fn bench_allocation_patterns(c: &mut Criterion) {
-    let mut group = c.benchmark_group("allocation");
-
-    // Compare String allocation vs Cow/borrowed
-    let payload = br#"{"org_id":"acme","event_category":"auth"}"#;
-
-    group.bench_function("extract_with_alloc", |b| {
-        b.iter(|| {
-            use dfe_loader::payload::parse::extract_field_json;
-            let _ = extract_field_json(black_box(payload), "org_id");
-            let _ = extract_field_json(black_box(payload), "event_category");
-        });
-    });
-
-    group.finish();
-}
-
 criterion_group!(
     benches,
     bench_flatten_depth,
     bench_batch_flatten,
     bench_timestamp_validation,
     bench_map_batch_builder,
-    bench_allocation_patterns,
 );
 criterion_main!(benches);

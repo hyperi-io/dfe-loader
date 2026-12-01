@@ -9,25 +9,13 @@
 //! names, else `default_table`. Once dfe-engine has sent `table_schemas`, a
 //! table no deployed source owns is `default_table` too. The database is
 //! `default_db` unless `org_routes` lists the record's tenant.
-//! A null or empty routing value counts as absent.
-//!
-//! ## Performance
-//!
-//! Prefer `route_value()` when you already have a parsed `serde_json::Value` to avoid
-//! double-parsing. Use `route()` only when you only have raw bytes.
-//!
-//! Uses `Cow<str>` internally to avoid String allocations when returning references.
-
-use std::borrow::Cow;
+//! A null or empty routing value counts as absent. Every route reads the
+//! record the processor has already parsed.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use crate::config::{ExternalTopic, MetadataConfig, RoutingConfig};
-use crate::payload::parse::{
-    extract_field_json, extract_field_json_cow, extract_nested_field_json,
-    extract_nested_field_json_cow,
-};
 
 /// Route result with destination info
 #[derive(Debug, Clone, PartialEq)]
@@ -259,140 +247,7 @@ impl Router {
         replaced
     }
 
-    /// Extract the database name from the payload.
-    ///
-    /// `default_db` unless `org_routes` lists the record's tenant.
-    #[inline]
-    pub fn extract_db(&self, payload: &[u8]) -> String {
-        // Delegate to the Cow path -- borrows from `self` or the payload
-        // when possible and only allocates on `into_owned()` for the
-        // legacy `String`-returning callers.
-        self.extract_db_cow(payload).into_owned()
-    }
-
-    /// Extract a single field from payload (helper for `org_id_field`)
-    #[inline]
-    fn extract_single_field(&self, payload: &[u8], field: &str) -> Option<String> {
-        if field.contains('.') {
-            extract_nested_field_json(payload, field)
-        } else {
-            extract_field_json(payload, field)
-        }
-    }
-
-    /// Extract the table name from the payload
-    #[inline]
-    pub fn extract_table(&self, payload: &[u8]) -> String {
-        // Delegate to the Cow path -- see `extract_db` for rationale.
-        self.extract_table_cow(payload).into_owned()
-    }
-
-    /// Route a message to db.table based on its payload (raw bytes)
-    ///
-    /// **Performance note**: This parses the JSON. If you already have a parsed
-    /// `serde_json::Value`, use `route_value()` instead to avoid double-parsing.
-    ///
-    /// Returns "db.table" string for buffer routing.
-    pub fn route(&self, payload: &[u8]) -> RouteResult {
-        let db = self.extract_db(payload);
-        let table = self.extract_table(payload);
-
-        self.build_route_result(&db, &table)
-    }
-
-    /// Zero-copy route from raw bytes.
-    ///
-    /// Uses zero-copy field extraction to avoid String allocations when extracting
-    /// routing fields from non-escaped JSON strings (the common case).
-    /// The only guaranteed allocation is the final "db.table" string.
-    ///
-    /// **This is the fastest routing method** for raw bytes - use when you haven't
-    /// parsed the JSON yet and may not need to (e.g., DLQ routing).
-    #[inline]
-    pub fn route_cow(&self, payload: &[u8]) -> RouteResult {
-        let db = self.extract_db_cow(payload);
-        let table = self.extract_table_cow(payload);
-
-        self.build_route_result(&db, &table)
-    }
-
-    /// Zero-copy extract db from raw payload.
-    ///
-    /// Uses same logic as `extract_db_from_value()` for consistency.
-    #[inline]
-    fn extract_db_cow<'a>(&'a self, payload: &'a [u8]) -> Cow<'a, str> {
-        // No org listed = shared schema, and nothing to read.
-        if self.org_routes.is_empty() {
-            return Cow::Borrowed(&self.default_db);
-        }
-        let org = self
-            .org_id_field
-            .as_deref()
-            .and_then(|field| self.field_cow(payload, field))
-            .unwrap_or(Cow::Borrowed(self.default_org_id.as_str()));
-        match self.org_routes.get(org.as_ref()) {
-            Some(db) => Cow::Owned(db.clone()),
-            None => Cow::Borrowed(&self.default_db),
-        }
-    }
-
-    /// Zero-copy extract table from raw payload.
-    ///
-    /// Returns `Cow::Borrowed` for non-escaped strings (zero-copy from payload),
-    /// `Cow::Owned` for escaped strings or when using default/mapping.
-    #[inline]
-    fn extract_table_cow<'a>(&'a self, payload: &'a [u8]) -> Cow<'a, str> {
-        let table_cow = self.extract_first_match_cow(payload, &self.table_fields);
-
-        let table = match table_cow {
-            Some(cow) => {
-                // Check legacy source_to_table mapping
-                if let Some(mapped) = self.source_to_table.get(cow.as_ref()) {
-                    Cow::Borrowed(mapped.as_str())
-                } else {
-                    cow
-                }
-            }
-            None => Cow::Borrowed(self.default_table.as_str()),
-        };
-        if self.is_listed(&table) {
-            table
-        } else {
-            Cow::Borrowed(self.default_table.as_str())
-        }
-    }
-
-    /// Zero-copy read of one text field, `None` when it is absent, not text or empty.
-    #[inline]
-    fn field_cow<'a>(&self, payload: &'a [u8], field: &str) -> Option<Cow<'a, str>> {
-        let value = if field.contains('.') {
-            extract_nested_field_json_cow(payload, field)
-        } else {
-            extract_field_json_cow(payload, field)
-        };
-        value.filter(|v| !v.is_empty())
-    }
-
-    /// Zero-copy field extraction from raw bytes.
-    ///
-    /// Returns `Cow::Borrowed` for non-escaped strings, `Cow::Owned` for escaped.
-    #[inline]
-    fn extract_first_match_cow<'a>(
-        &self,
-        payload: &'a [u8],
-        fields: &[String],
-    ) -> Option<Cow<'a, str>> {
-        fields
-            .iter()
-            .find_map(|field| self.field_cow(payload, field))
-    }
-
-    /// Route a message to db.table based on already-parsed JSON Value
-    ///
-    /// **This is the preferred method** when you've already parsed the JSON,
-    /// as it avoids a second parse. The orchestrator should use this.
-    ///
-    /// Returns "db.table" string for buffer routing.
+    /// Route a parsed record to its `db.table`.
     #[inline]
     pub fn route_value(&self, value: &Value) -> RouteResult {
         self.route_value_traced(value).0
@@ -615,17 +470,6 @@ impl Router {
             .unwrap_or(&self.default_org_id)
     }
 
-    /// The record's own tenant, from raw bytes.
-    ///
-    /// `None` when `org_id_field` is not configured, or the field is absent,
-    /// not text, or empty.
-    #[inline]
-    pub fn extract_org_id(&self, payload: &[u8]) -> Option<String> {
-        let field = self.org_id_field.as_ref()?;
-        self.extract_single_field(payload, field)
-            .filter(|org| !org.is_empty())
-    }
-
     /// Get the configured `org_id` field name (if any)
     pub fn org_id_field(&self) -> Option<&str> {
         self.org_id_field.as_deref()
@@ -703,6 +547,11 @@ mod tests {
         }
     }
 
+    /// The route the pipeline takes for a record: parse it, then route the value.
+    fn route(router: &Router, payload: &[u8]) -> RouteResult {
+        router.route_value(&serde_json::from_slice(payload).unwrap())
+    }
+
     fn test_config() -> RoutingConfig {
         let mut source_to_table = HashMap::new();
         source_to_table.insert("auth".to_string(), "events_auth".to_string());
@@ -734,7 +583,7 @@ mod tests {
         let payload = br#"{"_org_id": "acme", "event_category": "login", "user_id": 123}"#;
 
         assert_eq!(
-            router.route(payload),
+            route(&router, payload),
             RouteResult::Table("acme.login".to_string())
         );
     }
@@ -746,7 +595,7 @@ mod tests {
         let payload = br#"{"_org_id": "acme", "event_category": "auth", "user_id": 123}"#;
 
         assert_eq!(
-            router.route(payload),
+            route(&router, payload),
             RouteResult::Table("acme.events_auth".to_string())
         );
     }
@@ -759,7 +608,7 @@ mod tests {
             br#"{"_org_id": "tenant1", "tags": {"event_category": "api"}, "user_id": 123}"#;
 
         assert_eq!(
-            router.route(payload),
+            route(&router, payload),
             RouteResult::Table("tenant1.events_api".to_string())
         );
     }
@@ -771,7 +620,7 @@ mod tests {
         let payload = br#"{"event_category": "network", "user_id": 123}"#;
 
         assert_eq!(
-            router.route(payload),
+            route(&router, payload),
             RouteResult::Table("dfe.network".to_string())
         );
     }
@@ -783,7 +632,7 @@ mod tests {
         let payload = br#"{"_org_id": "acme", "user_id": 123}"#;
 
         assert_eq!(
-            router.route(payload),
+            route(&router, payload),
             RouteResult::Table("acme.main".to_string())
         );
     }
@@ -795,44 +644,9 @@ mod tests {
         let payload = br#"{"user_id": 123}"#;
 
         assert_eq!(
-            router.route(payload),
+            route(&router, payload),
             RouteResult::Table("dfe.main".to_string())
         );
-    }
-
-    #[test]
-    fn test_extract_db() {
-        // Default: shared schema (no org_routes)
-        let router = Router::default();
-
-        let p1 = br#"{"_org_id": "acme", "_source": "auth"}"#;
-        assert_eq!(router.extract_db(p1), "dfe".to_string()); // Shared schema: goes to dfe
-
-        let p2 = br#"{"_source": "auth"}"#;
-        assert_eq!(router.extract_db(p2), "dfe".to_string());
-
-        // Per-org routing: acme listed in org_routes -> gets own database
-        let router_routed = Router::new(&test_config());
-        let p3 = br#"{"_org_id": "acme", "event_category": "auth"}"#;
-        assert_eq!(router_routed.extract_db(p3), "acme".to_string());
-        assert_eq!(router_routed.extract_db(p2), "dfe".to_string()); // No org -> default
-    }
-
-    #[test]
-    fn test_extract_table() {
-        let router = Router::default();
-
-        // _source field (default table_fields)
-        let p1 = br#"{"_source": "auth"}"#;
-        assert_eq!(router.extract_table(p1), "auth".to_string());
-
-        // No match -> default table
-        let p2 = br#"{"user_id": 123}"#;
-        assert_eq!(router.extract_table(p2), "main".to_string());
-
-        // event_category is not a routing field by default
-        let p3 = br#"{"event_category": "api"}"#;
-        assert_eq!(router.extract_table(p3), "main".to_string());
     }
 
     #[test]
@@ -842,7 +656,7 @@ mod tests {
         // A sender's own org_id is data, so it picks no database.
         let sender = br#"{"org_id": "acme", "event_category": "auth"}"#;
         assert_eq!(
-            router.route(sender),
+            route(&router, sender),
             RouteResult::Table("dfe.events_auth".to_string())
         );
         let value: Value = serde_json::from_slice(sender).unwrap();
@@ -854,7 +668,7 @@ mod tests {
         // Not in org_routes -> dfe (default)
         let other = br#"{"_org_id": "other", "event_category": "auth"}"#;
         assert_eq!(
-            router.route(other),
+            route(&router, other),
             RouteResult::Table("dfe.events_auth".to_string())
         );
     }
@@ -871,11 +685,9 @@ mod tests {
 
         let payload = br#"{"metadata": {"org_id": "nested_org"}, "event_category": "auth"}"#;
         assert_eq!(
-            router.route(payload),
+            route(&router, payload),
             RouteResult::Table("nested_org.auth".to_string())
         );
-        let value: Value = serde_json::from_slice(payload).unwrap();
-        assert_eq!(router.route(payload), router.route_value(&value));
     }
 
     #[test]
@@ -894,7 +706,6 @@ mod tests {
             let value: Value = serde_json::from_slice(payload).unwrap();
             let expected = RouteResult::Table("shared_default.auth".to_string());
             assert_eq!(router.route_value(&value), expected, "{value}");
-            assert_eq!(router.route_cow(payload), expected, "{value}");
         }
     }
 
@@ -972,56 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn test_route_value_matches_route() {
-        // Ensure route() and route_value() give the same result
-        let router = Router::new(&test_config());
-        let payload = br#"{"_org_id": "acme", "event_category": "auth", "user_id": 123}"#;
-        let value: Value = serde_json::from_slice(payload).unwrap();
-
-        assert_eq!(router.route(payload), router.route_value(&value));
-    }
-
-    #[test]
-    fn test_route_cow_matches_route() {
-        // Ensure route_cow() (zero-copy) and route() give the same result
-        let router = Router::new(&test_config());
-
-        let payloads = [
-            br#"{"_org_id": "acme", "event_category": "auth", "user_id": 123}"#.as_slice(),
-            br#"{"_org_id": "tenant1", "event_category": "login"}"#.as_slice(),
-            br#"{"_org_id": "acme", "tags": {"event_category": "api"}}"#.as_slice(),
-            br#"{"event_category": "network"}"#.as_slice(), // no org
-            br#"{"_org_id": "test"}"#.as_slice(),           // no event_category
-            br#"{"user_id": 123}"#.as_slice(),              // no routing fields
-            br#"{"_org_id": "", "event_category": ""}"#.as_slice(), // blank both
-        ];
-
-        for payload in payloads {
-            let value: Value = serde_json::from_slice(payload).unwrap();
-            assert_eq!(
-                router.route_cow(payload),
-                router.route(payload),
-                "Mismatch for payload: {:?}",
-                std::str::from_utf8(payload).unwrap()
-            );
-            assert_eq!(router.route(payload), router.route_value(&value));
-        }
-    }
-
-    #[test]
-    fn test_route_cow_with_escaped_strings() {
-        // Ensure escaped strings are handled correctly
-        let router = Router::default();
-
-        // org_id with escape sequence
-        let payload = br#"{"_org_id": "acme\ncorp", "_source": "auth"}"#;
-        let result = router.route_cow(payload);
-
-        // Should still route correctly (value is "acme\ncorp" with actual newline)
-        assert!(matches!(result, RouteResult::Table(ref s) if s.contains("auth")));
-    }
-
-    #[test]
     fn test_shared_schema_default() {
         // Default behaviour: all to dfe database
         let router = Router::default();
@@ -1031,10 +792,16 @@ mod tests {
         let p3 = br#"{"_source": "network"}"#;
 
         // All go to dfe.* (shared schema)
-        assert_eq!(router.route(p1), RouteResult::Table("dfe.auth".to_string()));
-        assert_eq!(router.route(p2), RouteResult::Table("dfe.api".to_string()));
         assert_eq!(
-            router.route(p3),
+            route(&router, p1),
+            RouteResult::Table("dfe.auth".to_string())
+        );
+        assert_eq!(
+            route(&router, p2),
+            RouteResult::Table("dfe.api".to_string())
+        );
+        assert_eq!(
+            route(&router, p3),
             RouteResult::Table("dfe.network".to_string())
         );
     }
@@ -1055,16 +822,16 @@ mod tests {
         let p3 = br#"{"_org_id": "other", "event_category": "network"}"#;
 
         assert_eq!(
-            router.route(p1),
+            route(&router, p1),
             RouteResult::Table("acme.auth".to_string())
         );
         assert_eq!(
-            router.route(p2),
+            route(&router, p2),
             RouteResult::Table("bigcorp.api".to_string())
         );
         // not listed -> dfe (default)
         assert_eq!(
-            router.route(p3),
+            route(&router, p3),
             RouteResult::Table("dfe.network".to_string())
         );
     }
@@ -1083,7 +850,7 @@ mod tests {
         let p1 = br#"{"_org_id": "acme", "event_category": "auth"}"#;
         // "acme" maps to "acme_dfe" (custom database name)
         assert_eq!(
-            router.route(p1),
+            route(&router, p1),
             RouteResult::Table("acme_dfe.auth".to_string())
         );
     }
@@ -1121,26 +888,6 @@ mod tests {
 
         let value3 = serde_json::json!({"tenant": {"id": "acme"}, "event_category": "auth"});
         assert_eq!(router2.extract_org_id_from_value(&value3), Some("acme"));
-    }
-
-    #[test]
-    fn test_extract_org_id_bytes() {
-        let router = Router::default();
-
-        let p1 = br#"{"_org_id": "acme", "_source": "auth"}"#;
-        assert_eq!(router.extract_org_id(p1), Some("acme".to_string()));
-
-        let p2 = br#"{"_source": "auth"}"#;
-        assert_eq!(router.extract_org_id(p2), None);
-
-        let p3 = br#"{"org_id": "acme", "_source": "auth"}"#;
-        assert_eq!(router.extract_org_id(p3), None);
-
-        let p4 = br#"{"_org_id": "", "_source": "auth"}"#;
-        assert_eq!(router.extract_org_id(p4), None);
-
-        let p5 = br#"{"_org_id": null, "_source": "auth"}"#;
-        assert_eq!(router.extract_org_id(p5), None);
     }
 
     #[test]
@@ -1234,8 +981,7 @@ mod tests {
                 (expected.clone(), TableChoice::DefaultFallback),
                 "{value}"
             );
-            assert_eq!(router.route_cow(payload), expected, "{value}");
-            assert_eq!(router.route(payload), expected, "{value}");
+            assert_eq!(route(&router, payload), expected, "{value}");
         }
     }
 
@@ -1262,8 +1008,6 @@ mod tests {
             router.route_value(&value),
             RouteResult::Table("dfe.events_api".to_string())
         );
-        let payload = serde_json::to_vec(&value).unwrap();
-        assert_eq!(router.route_cow(&payload), router.route_value(&value));
     }
 
     // ---- default-table fallback signal (#159) ----
@@ -1570,9 +1314,8 @@ mod tests {
             (&br#"{"_source":"repository"}"#[..], "dfe.main"),
             (&br#"{"_source":"fw"}"#[..], "dfe.fw"),
         ] {
-            assert_eq!(router.route(payload), RouteResult::Table(table.to_string()));
             assert_eq!(
-                router.route_cow(payload),
+                route(&router, payload),
                 RouteResult::Table(table.to_string())
             );
         }
