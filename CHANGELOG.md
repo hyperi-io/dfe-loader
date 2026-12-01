@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.18.77](https://github.com/hyperi-io/dfe-loader/compare/v1.18.76...v1.18.77) (2026-12-01)
+
+### What's Changed
+* fix(docs): set the house diagram frontmatter and name caption elements by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/393
+* fix: rebuild on scalo 2.14.48 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/394
+* fix: rebuild on scalo 2.14.52 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/397
+
 ## [1.18.76](https://github.com/hyperi-io/dfe-loader/compare/v1.18.75...v1.18.76) (2026-11-27)
 
 ### What's Changed
