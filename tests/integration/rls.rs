@@ -43,13 +43,13 @@ async fn test_org_id_field_population() {
     });
 
     let payload = serde_json::to_vec(&msg).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
 
     // Route the message
-    let route = router.route(&payload);
+    let route = router.route_value(&value);
     assert!(matches!(route, dfe_loader::routing::RouteResult::Table(_)));
 
     // Extract org_id before transform
-    let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     let org_id_owned = router.org_id_or_default(&value).to_string();
     assert_eq!(org_id_owned, "acme");
 
@@ -171,7 +171,7 @@ async fn test_shared_schema_multiple_orgs() {
         let payload = serde_json::to_vec(&msg).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
 
-        let route = router.route(&payload);
+        let route = router.route_value(&value);
         if let dfe_loader::routing::RouteResult::Table(table) = route {
             // All should route to same table (shared schema)
             assert_eq!(table, "common.events_auth");

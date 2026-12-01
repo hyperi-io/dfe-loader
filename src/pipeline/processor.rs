@@ -669,6 +669,51 @@ mod tests {
                 timestamp_ms: Some(1700000000000),
             }
         }
+
+        /// Hand processed results to the batch coordinator, as the pipeline
+        /// does, and give its outcome and the rows it buffered for ClickHouse.
+        fn coordinate(
+            &self,
+            results: Vec<crate::Result<crate::pipeline::types::ProcessedMessage>>,
+            msgs: &[KafkaMessage],
+        ) -> (crate::pipeline::coordinator::BatchOutcome, u64) {
+            use scalo::memory::{MemoryGuard, MemoryGuardConfig};
+
+            use crate::buffer::BufferManager;
+            use crate::pipeline::coordinator::BatchCoordinator;
+            use crate::pipeline::pending_schema::{
+                OnFull, PendingSchemaBuffer, PendingSchemaConfig,
+            };
+
+            let guard = MemoryGuard::new(MemoryGuardConfig {
+                limit_bytes: 1_073_741_824,
+                ..Default::default()
+            });
+            let mut buffer_manager = BufferManager::new(&self.config.buffer);
+            let mut capture_overrides = CaptureOverrides::new(&self.config.metadata);
+            let mut field_mapping_cache = None;
+            let mut computed_column_cache =
+                ComputedColumnCache::new(ComputedColumnsConfig::default());
+            let mut pending = PendingSchemaBuffer::new(PendingSchemaConfig {
+                max_per_table: 100,
+                max_total: 1000,
+                max_age: std::time::Duration::from_secs(30),
+                on_full: OnFull::DeadLetter,
+            });
+            let outcome = BatchCoordinator {
+                buffer_manager: &mut buffer_manager,
+                capture_overrides: &mut capture_overrides,
+                field_mapping_cache: &mut field_mapping_cache,
+                computed_column_cache: &mut computed_column_cache,
+                metrics: &None,
+                memory_guard: &guard,
+                pending_schema: &mut pending,
+                absent_tables: &self.absent_tables,
+            }
+            .apply_results(results, msgs);
+            let buffered = buffer_manager.stats().pending_rows as u64;
+            (outcome, buffered)
+        }
     }
 
     // ========================================================================
@@ -781,12 +826,6 @@ mod tests {
 
     #[test]
     fn a_messagepack_record_is_dead_lettered_as_not_json() {
-        use scalo::memory::{MemoryGuard, MemoryGuardConfig};
-
-        use crate::buffer::BufferManager;
-        use crate::pipeline::coordinator::BatchCoordinator;
-        use crate::pipeline::pending_schema::{OnFull, PendingSchemaBuffer, PendingSchemaConfig};
-
         let harness = TestHarness::new();
         let proc = harness.processor();
         let msg = harness.make_msg(MESSAGEPACK_RECORD);
@@ -805,34 +844,7 @@ mod tests {
         // The refusal takes the path every permanent failure takes: one dead
         // letter with the reason and the original bytes, one error counted,
         // nothing buffered for ClickHouse.
-        let guard = MemoryGuard::new(MemoryGuardConfig {
-            limit_bytes: 1_073_741_824,
-            ..Default::default()
-        });
-        let mut buffer_manager = BufferManager::new(&harness.config.buffer);
-        let mut capture_overrides = CaptureOverrides::new(&harness.config.metadata);
-        let mut field_mapping_cache = None;
-        let mut computed_column_cache = ComputedColumnCache::new(ComputedColumnsConfig::default());
-        let mut pending = PendingSchemaBuffer::new(PendingSchemaConfig {
-            max_per_table: 100,
-            max_total: 1000,
-            max_age: std::time::Duration::from_secs(30),
-            on_full: OnFull::DeadLetter,
-        });
-        let outcome = BatchCoordinator {
-            buffer_manager: &mut buffer_manager,
-            capture_overrides: &mut capture_overrides,
-            field_mapping_cache: &mut field_mapping_cache,
-            computed_column_cache: &mut computed_column_cache,
-            metrics: &None,
-            memory_guard: &guard,
-            pending_schema: &mut pending,
-            absent_tables: &crate::pipeline::types::AbsentTables::new(
-                std::time::Duration::from_secs(60),
-                16,
-            ),
-        }
-        .apply_results(vec![Err(err)], std::slice::from_ref(&msg));
+        let (outcome, buffered) = harness.coordinate(vec![Err(err)], std::slice::from_ref(&msg));
 
         assert_eq!(outcome.errors, 1, "the refusal is counted");
         assert_eq!(outcome.processed, 0, "the record was loaded");
@@ -843,7 +855,7 @@ mod tests {
             outcome.dead_letters[0].payload, MESSAGEPACK_RECORD,
             "the DLQ keeps the bytes that arrived"
         );
-        assert_eq!(buffer_manager.stats().pending_rows, 0);
+        assert_eq!(buffered, 0);
 
         // No format lock: the next JSON record on the same processor loads.
         let json = serde_json::to_vec(&json!({"event_category": "x"})).expect("serialize");
@@ -851,6 +863,31 @@ mod tests {
             proc.process(&harness.make_msg(&json)).is_ok(),
             "a refused record changed how the next JSON record is handled"
         );
+    }
+
+    /// A broken record in a newline-separated batch is dead-lettered as its own
+    /// bytes, and the records around it load.
+    #[test]
+    fn a_broken_record_in_a_batch_is_dead_lettered_alone() {
+        let harness = TestHarness::new();
+        let proc = harness.processor();
+        let records = crate::payload::split_ndjson(b"{\"a\":1}\n{\"b\":tru}\n{\"c\":3}\n")
+            .expect("three records is a batch");
+        let msgs: Vec<_> = records.iter().map(|r| harness.make_msg(r)).collect();
+        let results = msgs.iter().map(|m| proc.process(m)).collect();
+
+        let (outcome, buffered) = harness.coordinate(results, &msgs);
+
+        assert_eq!(outcome.errors, 1);
+        assert_eq!(outcome.dead_letters.len(), 1, "only the broken record");
+        assert_eq!(outcome.dead_letters[0].payload, br#"{"b":tru}"#);
+        assert!(
+            outcome.dead_letters[0].reason.contains("JSON parse error"),
+            "{}",
+            outcome.dead_letters[0].reason
+        );
+        assert_eq!(outcome.processed + outcome.pending, 2);
+        assert_eq!(buffered, outcome.processed);
     }
 
     #[test]
