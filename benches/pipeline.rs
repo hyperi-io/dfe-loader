@@ -15,10 +15,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use serde_json::{Map, Value};
 use std::hint::black_box;
 
-use dfe_loader::payload::parse::{
-    extract_field_json, extract_field_json_cow, extract_nested_field_json,
-    extract_nested_field_json_cow, parse_payload,
-};
+use dfe_loader::payload::parse::parse_payload;
 use dfe_loader::routing::Router;
 use dfe_loader::transform::{Transformer, flatten_value_owned};
 
@@ -47,61 +44,12 @@ fn bench_parse_throughput(c: &mut Criterion) {
     group.finish();
 }
 
-/// On-demand field extraction benchmark - allocating vs zero-copy
-fn bench_field_extraction(c: &mut Criterion) {
-    let mut group = c.benchmark_group("field_extraction");
-
-    // Simple field extraction - allocating (returns String)
-    group.bench_function("extract_simple_alloc", |b| {
-        b.iter(|| extract_field_json(black_box(MEDIUM_PAYLOAD), "org_id"));
-    });
-
-    // Simple field extraction - zero-copy (returns Cow)
-    group.bench_function("extract_simple_cow", |b| {
-        b.iter(|| extract_field_json_cow(black_box(MEDIUM_PAYLOAD), "org_id"));
-    });
-
-    // Nested field extraction - allocating
-    group.bench_function("extract_nested_alloc", |b| {
-        b.iter(|| extract_nested_field_json(black_box(MEDIUM_PAYLOAD), "tags.level"));
-    });
-
-    // Nested field extraction - zero-copy
-    group.bench_function("extract_nested_cow", |b| {
-        b.iter(|| extract_nested_field_json_cow(black_box(MEDIUM_PAYLOAD), "tags.level"));
-    });
-
-    // Deep nested field extraction - allocating
-    group.bench_function("extract_deep_alloc", |b| {
-        b.iter(|| extract_nested_field_json(black_box(MEDIUM_PAYLOAD), "tags.collector.hostname"));
-    });
-
-    // Deep nested field extraction - zero-copy
-    group.bench_function("extract_deep_cow", |b| {
-        b.iter(|| {
-            extract_nested_field_json_cow(black_box(MEDIUM_PAYLOAD), "tags.collector.hostname")
-        });
-    });
-
-    group.finish();
-}
-
 /// Routing benchmark - compares different routing methods
 fn bench_routing(c: &mut Criterion) {
     let router = Router::default();
     let mut group = c.benchmark_group("routing");
 
     group.throughput(Throughput::Elements(1));
-
-    // Route from raw bytes (allocating version)
-    group.bench_function("route_bytes", |b| {
-        b.iter(|| router.route(black_box(MEDIUM_PAYLOAD)));
-    });
-
-    // Route from raw bytes (zero-copy Cow version - fastest for raw bytes)
-    group.bench_function("route_cow", |b| {
-        b.iter(|| router.route_cow(black_box(MEDIUM_PAYLOAD)));
-    });
 
     // Route from pre-parsed Value (avoids re-parsing - use when already parsed)
     let value: Value = serde_json::from_slice(MEDIUM_PAYLOAD).unwrap();
@@ -217,7 +165,6 @@ fn bench_batch_processing(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_parse_throughput,
-    bench_field_extraction,
     bench_routing,
     bench_flatten,
     bench_transform,

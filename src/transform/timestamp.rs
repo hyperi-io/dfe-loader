@@ -101,24 +101,17 @@ impl TimestampValidator {
         }
     }
 
-    /// Validate a Unix timestamp (seconds or milliseconds)
+    /// Validate a Unix timestamp, its unit told by size
     pub fn validate_unix(&self, ts: i64) -> TimestampResult {
         self.validate_unix_with_now(ts, Timestamp::now())
     }
 
     /// Validate Unix timestamp with a pre-cached current time (avoids syscall in hot path)
+    ///
+    /// The unit is told by size, as [`crate::datetime::epoch_instant`] tells it.
     #[inline]
     pub fn validate_unix_with_now(&self, ts: i64, now: Timestamp) -> TimestampResult {
-        // Determine if seconds or milliseconds based on magnitude
-        let dt = if ts > 1_000_000_000_000 {
-            // Milliseconds
-            Timestamp::from_millisecond(ts).ok()
-        } else {
-            // Seconds
-            Timestamp::from_second(ts).ok()
-        };
-
-        match dt {
+        match crate::datetime::epoch_instant(&ts.into()) {
             Some(dt) => self.check_bounds_with_now(dt, now),
             None => TimestampResult::Invalid(format!("Invalid Unix timestamp: {ts}")),
         }
@@ -166,13 +159,11 @@ impl TimestampValidator {
     }
 
     fn correct_known_bad_format(&self, ts: &str) -> Option<Timestamp> {
-        // Known bad: milliseconds as string
-        if let Ok(ms) = ts.parse::<i64>() {
-            if ms > 1_000_000_000_000 {
-                return Timestamp::from_millisecond(ms).ok();
-            } else if ms > 1_000_000_000 {
-                return Timestamp::from_second(ms).ok();
-            }
+        // Known bad: an epoch number as text, its unit told by size
+        if let Ok(epoch) = ts.parse::<i64>()
+            && epoch > 1_000_000_000
+        {
+            return crate::datetime::epoch_instant(&epoch.into());
         }
 
         // Known bad: space instead of T separator with timezone
@@ -452,6 +443,41 @@ mod tests {
         match result {
             TimestampResult::Invalid(_) => {} // Expected
             other => panic!("Expected Invalid, got {other:?}"),
+        }
+    }
+
+    /// Seconds, milliseconds, microseconds and nanoseconds, told apart by size
+    /// as the extractor and the insert tell them.
+    #[test]
+    fn an_epoch_reads_in_the_unit_its_size_names() {
+        let validator = TimestampValidator {
+            max_future_seconds: 0,
+            max_past_seconds: 0,
+            correct_known_bad: false,
+        };
+        let now: Timestamp = "2026-04-07T07:03:00Z".parse().unwrap();
+        let at: Timestamp = "2025-11-30T00:00:00Z".parse().unwrap();
+        let correcting = TimestampValidator {
+            correct_known_bad: true,
+            ..validator
+        };
+        for epoch in [
+            1_764_460_800_i64,
+            1_764_460_800_000,
+            1_764_460_800_000_000,
+            1_764_460_800_000_000_000,
+        ] {
+            assert_eq!(
+                validator.validate_unix_with_now(epoch, now),
+                TimestampResult::Valid(at),
+                "{epoch}"
+            );
+            let text = epoch.to_string();
+            assert_eq!(
+                correcting.validate_with_now(&text, now),
+                TimestampResult::Corrected(at, format!("Corrected from: {text}")),
+                "{text}"
+            );
         }
     }
 

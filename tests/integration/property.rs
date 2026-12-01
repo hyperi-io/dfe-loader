@@ -31,8 +31,7 @@ proptest! {
             "event_category": category,
         });
 
-        let payload = serde_json::to_vec(&event).unwrap();
-        let result = router.route(&payload);
+        let result = router.route_value(&event);
 
         // Should always route to a table (shared schema default)
         prop_assert!(matches!(result, RouteResult::Table(_)));
@@ -65,8 +64,7 @@ proptest! {
             }
         });
 
-        let payload = serde_json::to_vec(&event).unwrap();
-        let result = router.route(&payload);
+        let result = router.route_value(&event);
 
         prop_assert!(matches!(result, RouteResult::Table(ref s) if s.contains(&nested_category)));
     }

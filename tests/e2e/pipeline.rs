@@ -89,7 +89,7 @@ async fn test_routing_and_buffer() {
     ];
 
     for (payload, expected_table) in messages {
-        let route = router.route(payload);
+        let route = router.route_value(&serde_json::from_slice(payload).unwrap());
         match route {
             dfe_loader::routing::RouteResult::Table(table) => {
                 assert_eq!(table, expected_table);

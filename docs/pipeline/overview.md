@@ -134,11 +134,7 @@ producer is batching:
 | a non-empty JSON array of objects | dfe-receiver forwarding a batched POST | `dfe_loader_batched_array_messages_total` / `dfe_loader_batched_array_records_total` |
 | newline-separated JSON objects | dfe-transform-elastic emitting its output | `dfe_loader_batched_ndjson_messages_total` / `dfe_loader_batched_ndjson_records_total` |
 
-Each element keeps its source message's topic, partition and offset, so a batch
-still commits as one unit. What is not a batch of records goes through
-untouched, so the format check and the DLQ see exactly what arrived: a scalar
-array, an empty array, a single object however it is formatted, a truncated
-tail, and any body with elements that are not all objects.
+Each element keeps its source message's topic, partition and offset, so a batch still commits as one unit. What is not a batch of records goes through untouched, so the format check and the DLQ see exactly what arrived: a scalar array, an empty array, a single object however it is formatted, a truncated tail, bytes after an array's closing bracket, and any body with elements that are not all objects. Newline-separated records split by their brackets and quotes, so a broken one goes to the DLQ on its own and the records around it load.
 
 The split belongs at the consumer, so a producer's choice of wire format cannot lose records. An array that reaches the processor unsplit is refused as `payload is a JSON array, not a record object` rather than coming back as a ClickHouse encode error on an empty column.
 

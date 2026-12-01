@@ -218,6 +218,42 @@ pub fn normalise_zoned(value: &mut Value) {
     }
 }
 
+/// A numeric epoch as an instant, its unit told by magnitude as the encoder
+/// tells it: seconds, then milliseconds past 10^12, microseconds past 10^15 and
+/// nanoseconds past 10^18. A whole float is told the same way, and a fractional
+/// number is seconds.
+#[must_use]
+pub fn epoch_instant(n: &serde_json::Number) -> Option<Timestamp> {
+    if let Some(ts) = whole_epoch(n) {
+        let per_second: i64 = match ts.unsigned_abs() {
+            m if m > 1_000_000_000_000_000_000 => 1_000_000_000,
+            m if m > 1_000_000_000_000_000 => 1_000_000,
+            m if m > 1_000_000_000_000 => 1_000,
+            _ => 1,
+        };
+        let nanos = ts.rem_euclid(per_second) * (1_000_000_000 / per_second);
+        return Timestamp::new(ts.div_euclid(per_second), i32::try_from(nanos).ok()?).ok();
+    }
+    let secs = n.as_f64().filter(|f| f.is_finite())?;
+    let whole = secs.floor();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the whole part is range-checked by Timestamp::new, the fraction is in [0, 1)"
+    )]
+    let (whole_secs, nanos) = (whole as i64, ((secs - whole) * 1e9) as i32);
+    Timestamp::new(whole_secs, nanos).ok()
+}
+
+/// The number as the encoder takes an epoch: an integer, or a whole float in `i64` range.
+#[must_use]
+pub fn whole_epoch(n: &serde_json::Number) -> Option<i64> {
+    n.as_i64().or_else(|| {
+        n.as_f64()
+            .filter(|f| f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < -(i64::MIN as f64))
+            .map(|f| f as i64)
+    })
+}
+
 /// The ASCII digits at `b[at..at + n]` as a number.
 fn digits(b: &[u8], at: usize, n: usize) -> Option<u32> {
     b.get(at..at + n)?.iter().try_fold(0_u32, |acc, &c| {

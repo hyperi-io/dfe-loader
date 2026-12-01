@@ -315,7 +315,7 @@ impl HeaderExtractor {
                 Some(dt) => (validator.check_bounds_with_now(dt, *now), true),
                 None => (validator.validate_with_now(text, *now), false),
             },
-            Value::Number(n) => match epoch_time(n) {
+            Value::Number(n) => match datetime::epoch_instant(n) {
                 Some(dt) => (validator.check_bounds_with_now(dt, *now), true),
                 None => (
                     TimestampResult::Invalid(format!("Invalid epoch: {n}")),
@@ -688,25 +688,18 @@ fn is_readable_datetime(value: &Value) -> bool {
             let text = text.trim();
             datetime::parse(text).is_ok() || text.parse::<i64>().is_ok()
         }
-        Value::Number(n) => whole_epoch(n).is_some() || epoch_time(n).is_some(),
+        Value::Number(n) => {
+            datetime::whole_epoch(n).is_some() || datetime::epoch_instant(n).is_some()
+        }
         Value::Null => true,
         _ => false,
     }
 }
 
-/// The number as the encoder takes an epoch: an integer, or a whole float in `i64` range.
-fn whole_epoch(n: &serde_json::Number) -> Option<i64> {
-    n.as_i64().or_else(|| {
-        n.as_f64()
-            .filter(|f| f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < -(i64::MIN as f64))
-            .map(|f| f as i64)
-    })
-}
-
 /// The instant a fractional epoch number names. The encoder refuses a fractional number.
 fn fractional_epoch(value: &Value) -> Option<Timestamp> {
     match value {
-        Value::Number(n) if whole_epoch(n).is_none() => epoch_time(n),
+        Value::Number(n) if datetime::whole_epoch(n).is_none() => datetime::epoch_instant(n),
         _ => None,
     }
 }
@@ -714,31 +707,6 @@ fn fractional_epoch(value: &Value) -> Option<Timestamp> {
 /// The instant parsed date-time text names.
 fn instant_time(instant: datetime::UtcInstant) -> Option<Timestamp> {
     Timestamp::new(instant.secs, i32::try_from(instant.nanos).ok()?).ok()
-}
-
-/// A numeric epoch as an instant, its unit told by magnitude as the encoder
-/// tells it: seconds, then milliseconds past 10^12, microseconds past 10^15 and
-/// nanoseconds past 10^18. A whole float is told the same way, and a fractional
-/// number is seconds.
-fn epoch_time(n: &serde_json::Number) -> Option<Timestamp> {
-    if let Some(ts) = whole_epoch(n) {
-        let per_second: i64 = match ts.unsigned_abs() {
-            m if m > 1_000_000_000_000_000_000 => 1_000_000_000,
-            m if m > 1_000_000_000_000_000 => 1_000_000,
-            m if m > 1_000_000_000_000 => 1_000,
-            _ => 1,
-        };
-        let nanos = ts.rem_euclid(per_second) * (1_000_000_000 / per_second);
-        return Timestamp::new(ts.div_euclid(per_second), i32::try_from(nanos).ok()?).ok();
-    }
-    let secs = n.as_f64().filter(|f| f.is_finite())?;
-    let whole = secs.floor();
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "the whole part is range-checked by Timestamp::new, the fraction is in [0, 1)"
-    )]
-    let (whole_secs, nanos) = (whole as i64, ((secs - whole) * 1e9) as i32);
-    Timestamp::new(whole_secs, nanos).ok()
 }
 
 /// Whether a column takes a `ClickHouse` date-time text value.
