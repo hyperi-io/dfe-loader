@@ -2637,6 +2637,128 @@ mod tests {
         );
     }
 
+    /// An instant before year 0 is unparseable on every path, so each path takes its own fallback
+    /// and no signed year is written.
+    #[test]
+    fn an_instant_before_year_zero_is_unparseable_on_every_path() {
+        use crate::config::FieldSanitizationConfig;
+        use crate::transform::transformer::Transformer;
+
+        /// What a path leaves in `_timestamp`.
+        #[derive(Clone, Copy, Debug)]
+        enum Landed {
+            /// The ingest time.
+            Ingest,
+            /// The value as it came.
+            AsGiven,
+            /// This UTC text.
+            Utc(&'static str),
+        }
+        use Landed::{AsGiven, Ingest, Utc};
+
+        // Each row: the input, then what the four paths leave, in the order extractor with
+        // timestamp_dq on, extractor off, transformer on, transformer off.
+        let cases = [
+            (
+                serde_json::json!("0000-01-01T00:30:00+01:00"),
+                [Ingest, Ingest, Ingest, AsGiven],
+            ),
+            (
+                serde_json::json!("0000-01-01T12:00:00-05:00"),
+                [Utc("0000-01-01T17:00:00.000Z"); 4],
+            ),
+            (
+                serde_json::json!("9999-12-31T23:30:00-01:00"),
+                [Ingest, AsGiven, Ingest, AsGiven],
+            ),
+            (
+                serde_json::json!("2026-04-07T17:03:00+10:00"),
+                [Utc("2026-04-07T07:03:00.000Z"); 4],
+            ),
+            (
+                serde_json::json!(-70_000_000_000_i64),
+                [Ingest, AsGiven, Ingest, AsGiven],
+            ),
+        ];
+
+        let schema = make_datetime_schema(&["_timestamp"]);
+        let col_meta = empty_col_meta();
+        let metadata = MetadataConfig::default();
+        let sanitization = FieldSanitizationConfig::default();
+        let off = TimestampDqConfig {
+            enabled: false,
+            ..TimestampDqConfig::default()
+        };
+        let extract_on = extractor_with(&metadata, &TimestampDqConfig::default());
+        let extract_off = extractor_with(&metadata, &off);
+        let transform_on =
+            Transformer::new(&TimestampDqConfig::default(), &metadata, &sanitization);
+        let transform_off = Transformer::new(&off, &metadata, &sanitization);
+
+        for (input, [ext_on_want, ext_off_want, tx_on_want, tx_off_want]) in cases {
+            let object = serde_json::json!({ "timestamp": input.clone() });
+            let raw = object.to_string();
+            let before = Timestamp::now();
+            let ext_on = extract_on
+                .extract(raw.as_bytes(), "dfe.events", &schema, &col_meta, None)
+                .fields;
+            let ext_off = extract_off
+                .extract(raw.as_bytes(), "dfe.events", &schema, &col_meta, None)
+                .fields;
+            let tx_on = transform_on
+                .transform_with_raw(object.clone(), None, None)
+                .expect("the transform accepts the object");
+            let tx_off = transform_off
+                .transform_with_raw(object, None, None)
+                .expect("the transform accepts the object");
+            let after = Timestamp::now();
+
+            let sites = [
+                (
+                    "extractor, timestamp_dq on",
+                    ext_on_want,
+                    ext_on.get("_timestamp"),
+                ),
+                (
+                    "extractor, timestamp_dq off",
+                    ext_off_want,
+                    ext_off.get("_timestamp"),
+                ),
+                (
+                    "transformer, timestamp_dq on",
+                    tx_on_want,
+                    tx_on.data.get("_timestamp"),
+                ),
+                (
+                    "transformer, timestamp_dq off",
+                    tx_off_want,
+                    tx_off.data.get("_timestamp"),
+                ),
+            ];
+            for (site, want, got) in sites {
+                let holds = match (want, got) {
+                    (Ingest, Some(Value::String(text))) => {
+                        let at: Timestamp = text.parse().expect("the ingest time reads back");
+                        before.as_millisecond() <= at.as_millisecond()
+                            && at.as_millisecond() <= after.as_millisecond()
+                    }
+                    (Ingest, _) => false,
+                    (AsGiven, got) => got == Some(&input),
+                    (Utc(text), got) => got == Some(&Value::String(text.to_string())),
+                };
+                assert!(holds, "{site}: {input} landed {got:?}, want {want:?}");
+            }
+
+            let warned = !tx_on.warnings.is_empty();
+            assert_eq!(
+                warned,
+                matches!(tx_on_want, Ingest),
+                "{input}: transformer warnings {:?}",
+                tx_on.warnings
+            );
+        }
+    }
+
     /// A numeric epoch is read by magnitude, as the encoder reads it, so a
     /// nanosecond stamp inside the bounds keeps every digit.
     #[test]

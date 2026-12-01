@@ -29,6 +29,9 @@ pub struct UtcInstant {
 /// Byte length of `YYYY-MM-DD HH:MM:SS`.
 const WHOLE_SECONDS_LEN: usize = 19;
 
+/// Seconds from the Unix epoch to 0000-01-01T00:00:00Z.
+const YEAR_ZERO_SECS: i64 = -62_167_219_200;
+
 /// Read date-time text in the form the module doc names.
 ///
 /// Fraction digits past nine are dropped, as `ClickHouse` drops them.
@@ -36,7 +39,8 @@ const WHOLE_SECONDS_LEN: usize = 19;
 /// # Errors
 ///
 /// What is wrong with text that is not that form, names a date or time that
-/// does not exist, or carries an offset past 23:59.
+/// does not exist, carries an offset past 23:59, or names an instant before
+/// 0000-01-01T00:00:00Z.
 pub fn parse(text: &str) -> Result<UtcInstant, &'static str> {
     const INVALID: &str = "invalid DateTime string";
     let b = text.as_bytes();
@@ -116,8 +120,13 @@ pub fn parse(text: &str) -> Result<UtcInstant, &'static str> {
     let year = i32::try_from(year).map_err(|_| INVALID)?;
     let local =
         civil_days_from_epoch(year, month, day) * 86_400 + i64::from(hour * 3600 + min * 60 + sec);
+    let secs = local - offset.unwrap_or(0);
+    // Before year 0 the instant renders as a signed year, which the insert cannot read.
+    if secs < YEAR_ZERO_SECS {
+        return Err(INVALID);
+    }
     Ok(UtcInstant {
-        secs: local - offset.unwrap_or(0),
+        secs,
         nanos,
         zoned: offset.is_some(),
     })
@@ -132,6 +141,14 @@ impl UtcInstant {
             .ok()
             .map(|ts| utc_text(&ts))
     }
+}
+
+/// Whether an instant is in year 0 or later, the range `utc_fields` renders without a sign.
+///
+/// `jiff::Timestamp` already refuses years past 9999, so only the lower bound is checked here.
+#[must_use]
+pub fn is_text_year(at: &Timestamp) -> bool {
+    *at >= Timestamp::constant(YEAR_ZERO_SECS, 0)
 }
 
 /// The ingest time, cut to the millisecond.
@@ -221,7 +238,7 @@ pub fn normalise_zoned(value: &mut Value) {
 /// A numeric epoch as an instant, its unit told by magnitude as the encoder
 /// tells it: seconds, then milliseconds past 10^12, microseconds past 10^15 and
 /// nanoseconds past 10^18. A whole float is told the same way, and a fractional
-/// number is seconds.
+/// number is seconds. An instant before year 0 is `None`, as text cannot hold it.
 #[must_use]
 pub fn epoch_instant(n: &serde_json::Number) -> Option<Timestamp> {
     if let Some(ts) = whole_epoch(n) {
@@ -232,7 +249,9 @@ pub fn epoch_instant(n: &serde_json::Number) -> Option<Timestamp> {
             _ => 1,
         };
         let nanos = ts.rem_euclid(per_second) * (1_000_000_000 / per_second);
-        return Timestamp::new(ts.div_euclid(per_second), i32::try_from(nanos).ok()?).ok();
+        return Timestamp::new(ts.div_euclid(per_second), i32::try_from(nanos).ok()?)
+            .ok()
+            .filter(is_text_year);
     }
     let secs = n.as_f64().filter(|f| f.is_finite())?;
     let whole = secs.floor();
@@ -241,7 +260,7 @@ pub fn epoch_instant(n: &serde_json::Number) -> Option<Timestamp> {
         reason = "the whole part is range-checked by Timestamp::new, the fraction is in [0, 1)"
     )]
     let (whole_secs, nanos) = (whole as i64, ((secs - whole) * 1e9) as i32);
-    Timestamp::new(whole_secs, nanos).ok()
+    Timestamp::new(whole_secs, nanos).ok().filter(is_text_year)
 }
 
 /// The number as the encoder takes an epoch: an integer, or a whole float in `i64` range.
@@ -367,6 +386,7 @@ mod tests {
             "2026-04-07 07:03:00+1",
             "2026-04-07 07:03:00+10:00 ",
             "2026-04-07 07:03:00 UTC",
+            "0000-01-01T00:30:00+01:00",
             "2026-1\u{e9}-7 07:03:00",
             "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
         ] {
@@ -388,7 +408,8 @@ mod tests {
                 "2026-04-07T17:03:00.123456789+10:00",
                 "2026-04-07T07:03:00.123456789Z",
             ),
-            ("0000-01-01T00:00:00+01:00", "-0001-12-31T23:00:00.000Z"),
+            ("0000-01-01T01:00:00+01:00", "0000-01-01T00:00:00.000Z"),
+            ("0000-01-01T12:00:00-05:00", "0000-01-01T17:00:00.000Z"),
         ] {
             assert_eq!(instant(text).utc_text().as_deref(), Some(utc), "{text}");
         }
