@@ -208,7 +208,7 @@ mod tests {
     use crate::pipeline::types::{AbsentTables, ProcessedMessage};
     use crate::transform::ComputedColumnCache;
 
-    use super::{BatchCoordinator, BatchOutcome};
+    use super::{BatchCoordinator, BatchOutcome, record_dlq_routed};
 
     fn make_kafka_message(
         payload: &[u8],
@@ -328,8 +328,51 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
+    /// Stands in for the global subscriber scalo's logger installs at startup.
+    ///
+    /// Without one, tracing-core computes a callsite's interest from the calling
+    /// thread alone while a single scoped dispatcher is registered. A callsite
+    /// first hit on a thread with no dispatcher is then cached as never, and a
+    /// capture on another thread never sees it.
+    struct ProcessDispatcher;
+
+    impl tracing::Subscriber for ProcessDispatcher {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn install_process_dispatcher() {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(ProcessDispatcher);
+        });
+    }
+
     #[test]
     fn dlq_routed_event_names_the_record_location() {
+        install_process_dispatcher();
         let guard = MemoryGuard::new(MemoryGuardConfig {
             limit_bytes: 1_073_741_824,
             ..Default::default()
@@ -373,6 +416,29 @@ mod tests {
         );
         let reason = events[0].get("reason").map(String::as_str).unwrap_or("");
         assert!(reason.contains("format rejected"), "{events:?}");
+    }
+
+    /// The DLQ security callsite is shared by the whole process. A first hit on
+    /// a thread with no dispatcher must not hide a later hit from this capture.
+    #[test]
+    fn dlq_event_reaches_capture_after_first_hit_on_another_thread() {
+        install_process_dispatcher();
+        let capture = DlqEventCapture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    record_dlq_routed("processing", "first hit", "topic=t partition=0 offset=1");
+                });
+            });
+            record_dlq_routed("processing", "second hit", "topic=t partition=0 offset=2");
+        });
+
+        let events = capture.events.lock().expect("capture lock");
+        assert_eq!(
+            events.len(),
+            1,
+            "the second hit must reach the capture: {events:?}"
+        );
     }
 
     // ---- BatchOutcome tests ----
