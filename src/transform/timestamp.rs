@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use jiff::fmt::strtime;
 use jiff::tz::Offset;
 
-use crate::datetime::utc_fields;
+use crate::datetime::{is_text_year, utc_fields};
 
 /// Minimum timestamp for `ClickHouse` `DateTime64` (1900-01-01 00:00:00 UTC)
 pub const MIN_DATETIME64_MS: i64 = -2_208_988_800_000;
@@ -118,16 +118,16 @@ impl TimestampValidator {
     }
 
     /// Text with a `Z` or a numeric offset, as jiff reads it, else zone-less
-    /// `YYYY-MM-DD HH:MM:SS[.f]` read as UTC.
+    /// `YYYY-MM-DD HH:MM:SS[.f]` read as UTC. An instant before year 0 is `None`.
     fn parse_timestamp(&self, ts: &str) -> Option<Timestamp> {
         if let Ok(at) = ts.parse::<Timestamp>() {
-            return Some(at);
+            return Some(at).filter(is_text_year);
         }
         let civil = strtime::parse("%Y-%m-%d %H:%M:%S%.f", ts)
             .ok()?
             .to_datetime()
             .ok()?;
-        Offset::UTC.to_timestamp(civil).ok()
+        Offset::UTC.to_timestamp(civil).ok().filter(is_text_year)
     }
 
     /// Check bounds with a pre-cached current time (avoids syscall in hot path)
@@ -169,7 +169,7 @@ impl TimestampValidator {
         // Known bad: space instead of T separator with timezone
         if ts.contains(' ') && !ts.contains('T') {
             let fixed = ts.replacen(' ', "T", 1);
-            return fixed.parse::<Timestamp>().ok();
+            return fixed.parse::<Timestamp>().ok().filter(is_text_year);
         }
 
         None
