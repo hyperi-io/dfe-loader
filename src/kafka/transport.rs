@@ -1290,8 +1290,7 @@ mod backend_tests {
 
 #[cfg(test)]
 mod discovery_tests {
-    use regex::Regex;
-    use scalo::transport::kafka::topic_resolver::{apply_suppression_rules, passes_filters};
+    use scalo::transport::kafka::topic_resolver::{TopicFilters, apply_suppression_rules};
 
     use super::*;
     use crate::config::DlqConfig;
@@ -1315,22 +1314,13 @@ mod discovery_tests {
     /// The subscription scalo's `TopicResolver::resolve` computes, run over a
     /// fixed broker topic list instead of a live metadata fetch.
     fn resolve(cfg: &TransportKafkaConfig, broker_topics: &[&str]) -> Vec<String> {
-        let compile = |patterns: &[String]| -> Vec<Regex> {
-            patterns
-                .iter()
-                .map(|p| Regex::new(p).expect("topic filter compiles"))
-                .collect()
-        };
-        let include = compile(&cfg.topic_include);
-        let exclude = compile(&cfg.topic_exclude);
+        let filters = TopicFilters::new(&cfg.topic_include, &cfg.topic_exclude)
+            .expect("topic filters compile");
         let topics = apply_suppression_rules(
             broker_topics.iter().map(|t| (*t).to_string()).collect(),
             &cfg.topic_suppression_rules,
         );
-        let mut resolved: Vec<String> = topics
-            .into_iter()
-            .filter(|t| passes_filters(t, &include, &exclude))
-            .collect();
+        let mut resolved: Vec<String> = topics.into_iter().filter(|t| filters.passes(t)).collect();
         resolved.sort();
         resolved
     }
@@ -1521,10 +1511,11 @@ mod discovery_tests {
         ];
         for (pattern, loaded, let_through) in cases {
             let original = regex::Regex::new(pattern).expect("the exclude compiles");
+            // Compiled as scalo compiles a subscription's excludes.
             let narrowed = exclude_except(pattern, loaded)
-                .map(|p| regex::Regex::new(&p).expect("the narrowed exclude compiles"));
+                .map(|p| TopicFilters::new(&[], &[p]).expect("the narrowed exclude compiles"));
             for topic in &candidates {
-                let excluded = narrowed.as_ref().is_some_and(|re| re.is_match(topic));
+                let excluded = narrowed.as_ref().is_some_and(|f| !f.passes(topic));
                 let want = original.is_match(topic) && !(let_through && loaded.contains(topic));
                 assert_eq!(excluded, want, "{pattern} on {topic:?}");
             }
