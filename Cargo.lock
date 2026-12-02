@@ -3631,7 +3631,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "log",
  "multimap",
  "petgraph",
@@ -3652,7 +3652,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4500,9 +4500,9 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.61"
+version = "2.14.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bbb68189bffb831330002c1a7f51f6f91aec7c96b935ef22889d9bbf7a34858"
+checksum = "1511eb1fcddf5cde31eedbd73c44841bace98abc537ce809adda4568fc4623e0"
 dependencies = [
  "aes-gcm",
  "arc-swap",
