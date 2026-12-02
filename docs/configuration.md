@@ -124,7 +124,7 @@ scalo's cascade, which builds the scaling engine KEDA reads, takes the `--config
 | Setting | Values | Effect |
 |---------|--------|--------|
 | `clickhouse.protocol` | `http` (default), `native` | HTTP (8123), HTTPS (8443), or the native protocol (9000, 9440 with TLS) through `dfe_clickhouse::TcpClient` |
-| `clickhouse.insert_format` | `row_binary` (default), `json_each_row` | binary, so the server parses no row text, vs self-describing JSON |
+| `clickhouse.insert_format` | `row_binary` (default), `json_each_row` | binary, so the server parses only JSON columns' text, vs self-describing JSON |
 | `clickhouse.hosts` | list | `native` fails over across every host, round-robin. `http` uses the first host alone. With TLS, `native` verifies each host against its name |
 | `clickhouse.database` | string, `dfe` (default) | database the connection opens on, and the one the readiness probe reads `system.tables` and `system.columns` for |
 
