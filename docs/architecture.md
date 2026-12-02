@@ -149,7 +149,7 @@ The released chart scales on CPU, with its Kafka lag trigger off, because raw co
 
 **The insert is dynamic.** The `clickhouse` crate keeps insertion typed, with a compile-time schema, and that is the right upstream default. A loader that takes any table can't know its columns at compile time. So rows are `Map<String,Value>`, encoded against the schema read from `system.columns` at runtime by `dfe-clickhouse`'s `dynamic` module.
 
-**RowBinary is the default.** The rows go to ClickHouse already typed, so the server parses no row text. JSONEachRow stays as an HTTP fallback.
+**RowBinary is the default.** The rows go to ClickHouse already typed, so the server parses no row text except a JSON column's value, which travels as JSON text. JSONEachRow stays as an HTTP fallback.
 
 **A rejection is read by its code, never its words.** A parse rejection echoes the offending row back, so the message text can carry anything. The loader reads the server's exception code and keeps at most 1 MiB of any error text.
 
