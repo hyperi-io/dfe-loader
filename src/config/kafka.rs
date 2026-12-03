@@ -97,6 +97,11 @@ pub struct GrpcConfig {
     /// deployment contract declares, so the Service and the listener agree.
     pub listen: Option<String>,
 
+    /// TLS for `listen`: scalo's server `tls` section, with its profile,
+    /// certificate, key, client CAs and `client_auth`. Unset, the listener
+    /// serves plaintext.
+    pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
+
     /// Receive buffer size (messages buffered from incoming RPCs).
     pub recv_buffer_size: usize,
 
@@ -142,6 +147,7 @@ impl Default for GrpcConfig {
     fn default() -> Self {
         Self {
             listen: Some("0.0.0.0:6000".to_string()),
+            listen_tls: None,
             recv_buffer_size: 10_000,
             recv_timeout_ms: 100,
             max_message_size: 16 * 1024 * 1024,

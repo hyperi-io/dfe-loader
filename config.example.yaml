@@ -63,6 +63,10 @@ kafka:
 # Direct Push listener, used with `transport: grpc`.
 # grpc:
 #   listen: "0.0.0.0:6000"
+#   listen_tls:          # unset serves plaintext
+#     profile: cnsa2
+#     cert_file: /etc/tls/tls.crt
+#     key_file: /etc/tls/tls.key
 #   # enabled: true (default) answers each Push only once its rows are in
 #   # ClickHouse or the DLQ. A failure answers UNAVAILABLE and the sender retries.
 #   acknowledgements:

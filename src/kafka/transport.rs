@@ -545,14 +545,7 @@ impl GrpcTransportAdapter {
         governor: Option<&SelfRegulationGovernor>,
         memory_guard: Option<&Arc<MemoryGuard>>,
     ) -> Result<Self> {
-        let transport_config = TransportGrpcConfig {
-            listen: config.listen.clone(),
-            endpoint: None, // receive-only
-            recv_buffer_size: config.recv_buffer_size,
-            recv_timeout_ms: config.recv_timeout_ms,
-            max_message_size: config.max_message_size,
-            ..Default::default()
-        };
+        let transport_config = Self::transport_config(config);
 
         // Armed here, never later: a Push answered before arming is lost on a crash.
         let mut builder = GrpcTransport::builder(&transport_config)
@@ -574,6 +567,19 @@ impl GrpcTransportAdapter {
             transport,
             default_topic: std::sync::Arc::from(config.default_topic.as_str()),
         })
+    }
+
+    /// scalo's receive-only transport config for the loader's `grpc` section.
+    fn transport_config(config: &crate::config::GrpcConfig) -> TransportGrpcConfig {
+        TransportGrpcConfig {
+            listen: config.listen.clone(),
+            listen_tls: config.listen_tls.clone(),
+            endpoint: None,
+            recv_buffer_size: config.recv_buffer_size,
+            recv_timeout_ms: config.recv_timeout_ms,
+            max_message_size: config.max_message_size,
+            ..Default::default()
+        }
     }
 
     /// Receive a batch from incoming gRPC Push RPCs as a `WorkBatch`, reshaped
@@ -1024,6 +1030,36 @@ mod backend_tests {
         TransportBackend::from_config(&config, None, None)
             .await
             .expect("gRPC backend binds on an ephemeral port")
+    }
+
+    /// `grpc.listen_tls` from the config file reaches scalo's Push listener.
+    #[test]
+    fn grpc_listen_tls_reaches_the_transport_config() {
+        use scalo::tls::{ClientAuth, CryptoProfile, ServerTlsConfig};
+
+        let yaml = "transport: grpc\ngrpc:\n  listen: 0.0.0.0:6000\n  listen_tls:\n    \
+                    profile: cnsa2\n    cert_file: /etc/tls/tls.crt\n    key_file: /etc/tls/tls.key\n    \
+                    ca_files: /etc/tls/ca.crt\n    client_auth: required\n";
+        let config: crate::config::Config =
+            scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config)
+                .expect("a listen_tls section loads");
+        let expected = ServerTlsConfig {
+            profile: CryptoProfile::Cnsa2,
+            ca_files: vec!["/etc/tls/ca.crt".into()],
+            client_auth: ClientAuth::Required,
+            ..ServerTlsConfig::from_files("/etc/tls/tls.crt", "/etc/tls/tls.key")
+        };
+        assert_eq!(config.grpc.listen_tls.as_ref(), Some(&expected));
+
+        let transport = GrpcTransportAdapter::transport_config(&config.grpc);
+        assert_eq!(transport.listen.as_deref(), Some("0.0.0.0:6000"));
+        assert_eq!(transport.listen_tls, Some(expected));
+        assert_eq!(
+            GrpcTransportAdapter::transport_config(&crate::config::GrpcConfig::default())
+                .listen_tls,
+            None,
+            "no section serves plaintext"
+        );
     }
 
     #[tokio::test]

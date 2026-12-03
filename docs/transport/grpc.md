@@ -144,15 +144,15 @@ The loader's `grpc` block is `GrpcConfig` in `src/config/kafka.rs`, which `GrpcT
 | Key | Meaning |
 |---|---|
 | `listen` | Server address. The default binds port 6000, the push port the deployment contract declares |
+| `listen_tls` | TLS for `listen`, scalo's server `tls` section: `profile`, `cert_file`, `key_file`, `ca_files`, `client_auth` and the rest in scalo-rs `docs/api/tls.md`. Unset, the listener serves plaintext |
 | `recv_buffer_size` | Messages buffered from incoming RPCs before a Push is refused |
 | `recv_timeout_ms` | How long a receive waits for messages, 0 for non-blocking |
 | `max_message_size` | Largest message in bytes, sent or received |
-| `compression` | gzip on gRPC messages |
 | `default_topic` | Routing key for a Push that names no topic |
 | `acknowledgements.enabled` | Answer a Push when its rows land (`true`) or when they are queued (`false`) |
 | `max_hold_ms` | Longest a Push waits for its answer before it is told to retry. Keep it below the sender's send timeout and above the flush delay |
 
-The block has no TLS settings.
+The listener reads every codec scalo compiles in, so the block takes no `compression` key.
 
 The deployment contract (`src/config/loader.rs`) declares the `push` port 6000 only when `config.transport` is `grpc`, bound from `grpc.listen`, with `appProtocol: kubernetes.io/h2c`. Liveness and readiness are scalo's `/livez` and `/readyz` on the metrics port, not the gRPC health protocol. The contract's KEDA block comes from `KedaConfig` (`src/config/pipeline.rs`) with the Kafka lag trigger off, because raw consumer-group lag rises when a downstream stage breaks.
 
