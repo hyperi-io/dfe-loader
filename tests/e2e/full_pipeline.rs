@@ -121,6 +121,7 @@ async fn test_full_pipeline_e2e() {
             topic: Arc::from("test-topic"),
             partition: 0,
             offset: idx as i64,
+            token: None,
         };
         buffer_manager.push(&destination, output.data, Some(offset), None);
     }

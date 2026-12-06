@@ -20,6 +20,7 @@ use crate::transform::{ComputedColumnCache, FieldMappingCache};
 use super::capture::CaptureOverrides;
 use super::pending_schema::{EnqueueOutcome, PendingOverflow, PendingSchemaBuffer};
 use super::types::{AbsentTables, ProcessedMessage};
+use super::unsettled::DeadLetter;
 
 /// Emit the `data.dlq_routed` security event, naming what was dead-lettered.
 ///
@@ -35,13 +36,15 @@ pub(crate) fn record_dlq_routed(action: &str, reason: &str, resource: &str) {
         .emit();
 }
 
-/// The DLQ entry for a message only the DLQ can take, naming where it came from.
-pub(crate) fn dead_letter(msg: &KafkaMessage, reason: impl Into<String>) -> DlqEntry {
-    DlqEntry::new("loader", reason, msg.payload.clone()).with_source(DlqSource::kafka(
+/// The dead letter for a message only the DLQ can take, naming where it came
+/// from and keeping the token it was received with.
+pub(crate) fn dead_letter(msg: &KafkaMessage, reason: impl Into<String>) -> DeadLetter {
+    let entry = DlqEntry::new("loader", reason, msg.payload.clone()).with_source(DlqSource::kafka(
         &*msg.topic,
         msg.partition,
         msg.offset,
-    ))
+    ));
+    DeadLetter::new(entry, msg.token.clone())
 }
 
 /// Counters returned from `apply_results` for the orchestrator to update stats.
@@ -56,7 +59,7 @@ pub struct BatchOutcome {
     pub needs_resolution: Vec<String>,
     /// Messages only the DLQ can take, for the orchestrator to hand over and
     /// hold until it does.
-    pub dead_letters: Vec<DlqEntry>,
+    pub(crate) dead_letters: Vec<DeadLetter>,
 }
 
 /// Applies parallel processing results to mutable state.
@@ -223,6 +226,7 @@ mod tests {
             offset,
             key: None,
             timestamp_ms: None,
+            token: None,
         }
     }
 
@@ -246,6 +250,7 @@ mod tests {
                 topic: Arc::from("test-topic"),
                 partition: 0,
                 offset: 1,
+                token: None,
             },
             fell_back_from: None,
         }
@@ -588,8 +593,12 @@ mod tests {
             &mut pending,
         );
 
+        let received = scalo::transport::KafkaToken::new(Arc::from("topic"), 0, 10);
         let messages = vec![
-            make_kafka_message(b"bad1", "topic", 0, 10),
+            KafkaMessage {
+                token: Some(received.clone()),
+                ..make_kafka_message(b"bad1", "topic", 0, 10)
+            },
             make_kafka_message(b"bad2", "topic", 0, 11),
         ];
         let results: Vec<crate::Result<ProcessedMessage>> = vec![
@@ -612,6 +621,14 @@ mod tests {
             .expect("a dead letter names its source");
         assert_eq!(source.topic.as_deref(), Some("topic"));
         assert_eq!((source.partition, source.offset), (Some(0), Some(10)));
+        let token = first
+            .token
+            .as_ref()
+            .expect("the dead letter keeps its token");
+        assert!(
+            Arc::ptr_eq(&token.topic, &received.topic),
+            "the dead letter rebuilt the token recv handed out"
+        );
 
         assert!(outcome.dead_letters[1].reason.contains("missing field"));
     }

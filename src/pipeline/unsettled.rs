@@ -22,9 +22,50 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use scalo::backoff::{Backoff, Delays};
 use scalo::dlq::DlqEntry;
 use scalo::sink_stack::SinkStackConfig;
+use scalo::transport::KafkaToken;
 use tokio::time::Instant;
 
 use crate::buffer::{FlushBatch, KafkaOffset, Purged};
+
+/// A DLQ entry, with the token `recv` handed out with the Kafka record it
+/// came from, which its offset commits with once the DLQ holds it.
+#[derive(Debug, Clone)]
+pub(crate) struct DeadLetter {
+    pub(crate) entry: DlqEntry,
+    /// `None` for an entry no Kafka receive read.
+    pub(crate) token: Option<KafkaToken>,
+}
+
+impl DeadLetter {
+    /// `entry`, with the token its record was received with.
+    pub(crate) fn new(entry: DlqEntry, token: Option<KafkaToken>) -> Self {
+        Self { entry, token }
+    }
+
+    /// The Kafka offset the entry came from, with its token. An
+    /// inbound-filter reject names none.
+    pub(crate) fn kafka_offset(&self) -> Option<KafkaOffset> {
+        let source = self.entry.source.as_ref()?;
+        let mut offset =
+            KafkaOffset::new(source.topic.as_deref()?, source.partition?, source.offset?);
+        offset.token.clone_from(&self.token);
+        Some(offset)
+    }
+}
+
+impl From<DlqEntry> for DeadLetter {
+    fn from(entry: DlqEntry) -> Self {
+        Self { entry, token: None }
+    }
+}
+
+impl std::ops::Deref for DeadLetter {
+    type Target = DlqEntry;
+
+    fn deref(&self) -> &DlqEntry {
+        &self.entry
+    }
+}
 
 /// Topic, partition and offset of a batch's first row.
 type FirstRow = (Arc<str>, i32, i64);
@@ -41,7 +82,7 @@ pub(crate) struct Unsettled {
     /// When each held batch was first held, by the offset of its first row,
     /// which another attempt keeps.
     first_held: FxHashMap<FirstRow, Instant>,
-    dead_letters: Vec<DlqEntry>,
+    dead_letters: Vec<DeadLetter>,
     /// The lowest offset per partition of rows this process no longer holds,
     /// which only a re-read from Kafka after a restart can place.
     awaiting_reread: Vec<KafkaOffset>,
@@ -55,7 +96,7 @@ pub(crate) struct Held {
     /// Batches to insert into `ClickHouse` again.
     pub(crate) batches: Vec<FlushBatch>,
     /// Rows `ClickHouse` rejected for good, to hand to the DLQ again.
-    pub(crate) dead_letters: Vec<DlqEntry>,
+    pub(crate) dead_letters: Vec<DeadLetter>,
 }
 
 impl Held {
@@ -66,24 +107,14 @@ impl Held {
 }
 
 /// Payload bytes across `dead_letters`.
-pub(crate) fn payload_bytes(dead_letters: &[DlqEntry]) -> u64 {
+pub(crate) fn payload_bytes(dead_letters: &[DeadLetter]) -> u64 {
     dead_letters.iter().map(|e| e.payload.len() as u64).sum()
-}
-
-/// The Kafka offset a dead letter came from; an inbound-filter reject names none.
-fn kafka_source(entry: &DlqEntry) -> Option<KafkaOffset> {
-    let source = entry.source.as_ref()?;
-    Some(KafkaOffset::new(
-        source.topic.as_deref()?,
-        source.partition?,
-        source.offset?,
-    ))
 }
 
 /// Remove every dead letter read from `topic`/`partition`, adding each to
 /// `purged`. An entry that names no Kafka source stays.
 pub(crate) fn purge_dead_letters(
-    dead_letters: &mut Vec<DlqEntry>,
+    dead_letters: &mut Vec<DeadLetter>,
     topic: &str,
     partition: i32,
     purged: &mut Purged,
@@ -178,7 +209,7 @@ impl Unsettled {
     }
 
     /// Hold dead letters the DLQ did not prove written.
-    pub(crate) fn hold_dead_letters(&mut self, dead_letters: Vec<DlqEntry>) {
+    pub(crate) fn hold_dead_letters(&mut self, dead_letters: Vec<DeadLetter>) {
         self.dead_letters.extend(dead_letters);
     }
 
@@ -203,8 +234,11 @@ impl Unsettled {
     /// held dead letters and rows awaiting a re-read: a commit must stop below
     /// each until its row lands.
     pub(crate) fn offsets(&self) -> Vec<KafkaOffset> {
-        let dead_letters: Vec<KafkaOffset> =
-            self.dead_letters.iter().filter_map(kafka_source).collect();
+        let dead_letters: Vec<KafkaOffset> = self
+            .dead_letters
+            .iter()
+            .filter_map(DeadLetter::kafka_offset)
+            .collect();
         lowest_per_partition(
             self.batches
                 .iter()
@@ -295,6 +329,11 @@ mod tests {
         DlqEntry::new("loader", "clickhouse_permanent_reject", payload.to_vec())
     }
 
+    /// `entries` as dead letters no Kafka receive read.
+    fn letters<const N: usize>(entries: [DlqEntry; N]) -> Vec<DeadLetter> {
+        entries.into_iter().map(DeadLetter::from).collect()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn nothing_held_is_never_due() {
         let mut held = Unsettled::new(Duration::from_secs(5));
@@ -349,7 +388,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_held_dead_letter_pauses_intake_and_comes_due() {
         let mut held = Unsettled::new(Duration::from_secs(5));
-        held.hold_dead_letters(vec![dead_letter(b"{\"id\":1}"), dead_letter(b"{\"id\":2}")]);
+        held.hold_dead_letters(letters([
+            dead_letter(b"{\"id\":1}"),
+            dead_letter(b"{\"id\":2}"),
+        ]));
         assert!(
             !held.is_empty(),
             "a dead letter the DLQ refused left intake open"
@@ -386,11 +428,11 @@ mod tests {
     fn a_held_dead_letter_from_kafka_names_the_offset_a_commit_stops_below() {
         let mut held = Unsettled::new(Duration::from_secs(5));
         assert!(!held.holds_dead_letters());
-        held.hold_dead_letters(vec![
+        held.hold_dead_letters(letters([
             dead_letter(b"{}").with_source(scalo::dlq::DlqSource::kafka("t", 2, 41)),
             // An inbound-filter reject carries no source and names no offset.
             dead_letter(b"{}"),
-        ]);
+        ]));
         assert!(held.holds_dead_letters());
         assert_eq!(floors(&held), vec![("t".to_string(), 2, 41)]);
 
@@ -405,9 +447,9 @@ mod tests {
         held.hold(batch_at("t", 0, 107..112));
         held.hold(batch_at("t", 0, 100..105));
         held.hold(batch_at("t", 1, 9..12));
-        held.hold_dead_letters(vec![
-            dead_letter(b"{}").with_source(scalo::dlq::DlqSource::kafka("t", 1, 4)),
-        ]);
+        held.hold_dead_letters(letters([
+            dead_letter(b"{}").with_source(scalo::dlq::DlqSource::kafka("t", 1, 4))
+        ]));
         assert_eq!(
             floors(&held),
             vec![("t".to_string(), 0, 100), ("t".to_string(), 1, 4)]
@@ -454,12 +496,12 @@ mod tests {
         let mut held = Unsettled::new(Duration::from_secs(5));
         held.hold(batch_at("t", 0, 100..103));
         held.hold(batch_at("t", 1, 7..9));
-        held.hold_dead_letters(vec![
+        held.hold_dead_letters(letters([
             dead_letter(b"12345").with_source(scalo::dlq::DlqSource::kafka("t", 0, 41)),
             dead_letter(b"678").with_source(scalo::dlq::DlqSource::kafka("t", 1, 42)),
             // An inbound-filter reject carries no source, so no partition claims it.
             dead_letter(b"9"),
-        ]);
+        ]));
         held.await_reread(&[KafkaOffset::new("t", 0, 20), KafkaOffset::new("t", 3, 8)]);
 
         let mut purged = Purged::default();
@@ -488,12 +530,12 @@ mod tests {
 
     #[test]
     fn purge_dead_letters_matches_topic_and_partition_both() {
-        let mut dead_letters = vec![
+        let mut dead_letters = letters([
             dead_letter(b"a").with_source(scalo::dlq::DlqSource::kafka("t", 0, 1)),
             dead_letter(b"b").with_source(scalo::dlq::DlqSource::kafka("u", 0, 2)),
             dead_letter(b"c").with_source(scalo::dlq::DlqSource::kafka("t", 1, 3)),
             dead_letter(b"d").with_source(scalo::dlq::DlqSource::kafka("t", 0, 1)),
-        ];
+        ]);
 
         let mut purged = Purged::default();
         purge_dead_letters(&mut dead_letters, "t", 0, &mut purged);
@@ -508,7 +550,7 @@ mod tests {
     fn taking_hands_back_batches_and_dead_letters_together() {
         let mut held = Unsettled::new(Duration::from_secs(5));
         held.hold(batch(3));
-        held.hold_dead_letters(vec![dead_letter(b"12345"), dead_letter(b"678")]);
+        held.hold_dead_letters(letters([dead_letter(b"12345"), dead_letter(b"678")]));
         assert_eq!(held.rows(), 5);
 
         let taken = held.take();

@@ -65,7 +65,7 @@ use super::enrichment::EnrichmentPipeline;
 use super::leases::Leases;
 use super::pending_schema::{ExpireReason, OnFull, PendingSchemaBuffer, PendingSchemaConfig};
 use super::types::{SchemaResolution, TableResolutionResult};
-use super::unsettled::{Held, Unsettled, purge_dead_letters};
+use super::unsettled::{DeadLetter, Held, Unsettled, purge_dead_letters};
 
 /// Orchestrates the Kafka → `ClickHouse` pipeline
 pub struct Orchestrator {
@@ -101,7 +101,7 @@ pub struct Orchestrator {
     unsettled: Unsettled,
     /// Dead letters not yet offered to the DLQ. The next flush hands them over
     /// before it commits, so no offset is committed past one.
-    dead_letters: Vec<DlqEntry>,
+    dead_letters: Vec<DeadLetter>,
     /// Offsets of dead letters the DLQ has confirmed written, committed with
     /// the cycle's other offsets. A partition carrying only rejected records
     /// has no batch to commit them with otherwise.
@@ -893,7 +893,9 @@ impl Orchestrator {
                             let filtered = batch
                                 .dlq_entries
                                 .into_iter()
-                                .map(|entry| DlqEntry::new("loader", entry.reason, entry.payload))
+                                .map(|entry| {
+                                    DeadLetter::from(DlqEntry::new("loader", entry.reason, entry.payload))
+                                })
                                 .collect();
                             self.queue_dead_letters(filtered);
                             let mut messages = batch.messages;
@@ -1637,7 +1639,7 @@ impl Orchestrator {
         &mut self,
         transport: &TransportBackend,
         dlq: Option<&Arc<Dlq>>,
-        dead_letters: Vec<DlqEntry>,
+        dead_letters: Vec<DeadLetter>,
         cycle_deadline: tokio::time::Instant,
     ) {
         let kept = self.screen_dead_letters(dlq, dead_letters);
@@ -1661,8 +1663,8 @@ impl Orchestrator {
     fn screen_dead_letters<'d>(
         &mut self,
         dlq: Option<&'d Arc<Dlq>>,
-        dead_letters: Vec<DlqEntry>,
-    ) -> Option<(&'d Arc<Dlq>, Vec<DlqEntry>)> {
+        dead_letters: Vec<DeadLetter>,
+    ) -> Option<(&'d Arc<Dlq>, Vec<DeadLetter>)> {
         let dead_letters = self.drop_loaded_dead_letters(dead_letters);
         if dead_letters.is_empty() {
             return None;
@@ -1693,7 +1695,7 @@ impl Orchestrator {
     fn held_retry_expiry(
         &self,
         transport: &TransportBackend,
-        dead_letters: &[DlqEntry],
+        dead_letters: &[DeadLetter],
         cycle_deadline: tokio::time::Instant,
     ) -> tokio::time::Instant {
         let now = tokio::time::Instant::now();
@@ -1722,7 +1724,7 @@ impl Orchestrator {
     async fn place_or_hold(
         &mut self,
         dlq: &Arc<Dlq>,
-        dead_letters: Vec<DlqEntry>,
+        dead_letters: Vec<DeadLetter>,
         expiry: tokio::time::Instant,
     ) {
         if self.holds_answers {
@@ -1771,7 +1773,7 @@ impl Orchestrator {
     }
 
     /// Queue dead letters for the next flush, tracking their bytes until then.
-    fn queue_dead_letters(&mut self, dead_letters: Vec<DlqEntry>) {
+    fn queue_dead_letters(&mut self, dead_letters: Vec<DeadLetter>) {
         if dead_letters.is_empty() {
             return;
         }
@@ -1831,18 +1833,19 @@ impl Orchestrator {
         msg: crate::kafka::KafkaMessage,
         action: &str,
         reason: String,
-    ) -> DlqEntry {
+    ) -> DeadLetter {
         // The ledger ignores a settle for a row it never admitted.
         if self.holds_answers {
             self.acks.admit(seq_of(msg.offset));
         }
         super::coordinator::record_dlq_routed(action, &reason, &msg.location());
         let source = scalo::dlq::DlqSource::kafka(&*msg.topic, msg.partition, msg.offset);
-        DlqEntry::new("loader", reason, msg.payload).with_source(source)
+        let entry = DlqEntry::new("loader", reason, msg.payload).with_source(source);
+        DeadLetter::new(entry, msg.token)
     }
 
     /// Take every queued dead letter, releasing the bytes it was tracked under.
-    fn take_queued_dead_letters(&mut self) -> Vec<DlqEntry> {
+    fn take_queued_dead_letters(&mut self) -> Vec<DeadLetter> {
         let dead_letters = std::mem::take(&mut self.dead_letters);
         self.memory_guard
             .release(super::unsettled::payload_bytes(&dead_letters));
@@ -1978,7 +1981,7 @@ impl Orchestrator {
 
     /// Hold dead letters for another attempt, tracking their bytes until they
     /// land.
-    fn strand_dead_letters(&mut self, dead_letters: Vec<DlqEntry>) {
+    fn strand_dead_letters(&mut self, dead_letters: Vec<DeadLetter>) {
         self.memory_guard
             .add_bytes(super::unsettled::payload_bytes(&dead_letters));
         self.unsettled.hold_dead_letters(dead_letters);
@@ -2139,7 +2142,7 @@ impl Orchestrator {
     /// Drop dead letters no DLQ can take: counted lost and under `reason`,
     /// and released `Dropped` to a sender waiting on them, since a retry
     /// would fail the same way at every hop.
-    fn drop_dead_letters(&mut self, dead_letters: &[DlqEntry], reason: &'static str) {
+    fn drop_dead_letters(&mut self, dead_letters: &[DeadLetter], reason: &'static str) {
         self.record_rows_lost(dead_letters.len());
         crate::metrics::count_dead_letters_dropped(reason, dead_letters.len() as u64);
         if self.holds_answers {
@@ -2149,7 +2152,7 @@ impl Orchestrator {
 
     /// Drop dead letters the DLQ's broker refused for their size once every
     /// delivery report was in, so no retry can land them.
-    fn drop_broker_refused(&mut self, dropped: &[DlqEntry]) {
+    fn drop_broker_refused(&mut self, dropped: &[DeadLetter]) {
         warn!(
             rows = dropped.len(),
             "The DLQ's broker refused dead letters for their size -- dropped, counted in pipeline_dead_letters_dropped_total and dfe_loader_rows_lost_total"
@@ -2162,9 +2165,9 @@ impl Orchestrator {
     /// Dead-lettering one again would feed it back to the topic it was read
     /// from. Each is counted under `dlq_load` and its offset committed, and the
     /// record stays on its DLQ topic until retention.
-    fn drop_loaded_dead_letters(&mut self, dead_letters: Vec<DlqEntry>) -> Vec<DlqEntry> {
+    fn drop_loaded_dead_letters(&mut self, dead_letters: Vec<DeadLetter>) -> Vec<DeadLetter> {
         let dlq_load = &self.dlq_load;
-        let (dropped, kept): (Vec<DlqEntry>, Vec<DlqEntry>) =
+        let (dropped, kept): (Vec<DeadLetter>, Vec<DeadLetter>) =
             dead_letters.into_iter().partition(|entry| {
                 entry
                     .source
@@ -2220,14 +2223,14 @@ impl Orchestrator {
 
     /// Drop every dead letter no backend of `dlq` can ever hold, and return
     /// the rest.
-    fn drop_refused(&mut self, dlq: &Dlq, dead_letters: Vec<DlqEntry>) -> Vec<DlqEntry> {
+    fn drop_refused(&mut self, dlq: &Dlq, dead_letters: Vec<DeadLetter>) -> Vec<DeadLetter> {
         let mut kept = Vec::with_capacity(dead_letters.len());
-        let mut refused: Vec<(DlqEntry, DeadLetterReason)> = Vec::new();
-        for entry in dead_letters {
-            let entry = dlq.cap(entry);
-            match dlq.refusal(&entry) {
-                Some(reason) => refused.push((entry, reason)),
-                None => kept.push(entry),
+        let mut refused: Vec<(DeadLetter, DeadLetterReason)> = Vec::new();
+        for DeadLetter { entry, token } in dead_letters {
+            let letter = DeadLetter::new(dlq.cap(entry), token);
+            match dlq.refusal(&letter) {
+                Some(reason) => refused.push((letter, reason)),
+                None => kept.push(letter),
             }
         }
         if refused.is_empty() {
@@ -2248,7 +2251,7 @@ impl Orchestrator {
     }
 
     /// Count dead letters the DLQ proved written.
-    fn count_placed(&mut self, dead_letters: &[DlqEntry]) {
+    fn count_placed(&mut self, dead_letters: &[DeadLetter]) {
         self.stats.messages_dlq += dead_letters.len() as u64;
         if let Some(ref m) = self.metrics {
             for _ in dead_letters {
@@ -2258,7 +2261,7 @@ impl Orchestrator {
     }
 
     /// Settle the row each dead letter came from with `status`.
-    fn settle_dead_letters_as(&mut self, dead_letters: &[DlqEntry], status: DeliveryStatus) {
+    fn settle_dead_letters_as(&mut self, dead_letters: &[DeadLetter], status: DeliveryStatus) {
         for entry in dead_letters {
             if let Some(offset) = entry.source.as_ref().and_then(|s| s.offset) {
                 self.acks.settle(seq_of(offset), status);
@@ -2272,7 +2275,7 @@ impl Orchestrator {
     async fn place_held(
         &mut self,
         dlq: &Arc<Dlq>,
-        dead_letters: Vec<DlqEntry>,
+        dead_letters: Vec<DeadLetter>,
         expiry: tokio::time::Instant,
     ) {
         match place_dead_letters(dlq, &dead_letters, expiry, &self.shutdown).await {
@@ -2973,7 +2976,7 @@ fn seq_of(offset: i64) -> u64 {
 fn received_offsets(messages: &[crate::kafka::KafkaMessage]) -> Vec<KafkaOffset> {
     messages
         .iter()
-        .map(|m| KafkaOffset::with_shared_topic(Arc::clone(&m.topic), m.partition, m.offset))
+        .map(crate::kafka::KafkaMessage::kafka_offset)
         .collect()
 }
 
@@ -3207,16 +3210,10 @@ fn pending_reason_label(reason: &super::pending_schema::ExpireReason) -> &'stati
     }
 }
 
-/// The Kafka offsets the dead letters came from, for those that carry one.
-fn placed_offsets(dead_letters: &[DlqEntry]) -> impl Iterator<Item = KafkaOffset> + '_ {
-    dead_letters.iter().filter_map(|entry| {
-        let source = entry.source.as_ref()?;
-        Some(KafkaOffset::new(
-            source.topic.as_deref()?,
-            source.partition?,
-            source.offset?,
-        ))
-    })
+/// The Kafka offsets the dead letters came from, for those that carry one,
+/// each with the token its record was received with.
+fn placed_offsets(dead_letters: &[DeadLetter]) -> impl Iterator<Item = KafkaOffset> + '_ {
+    dead_letters.iter().filter_map(DeadLetter::kafka_offset)
 }
 
 /// Whether the DLQ takes what it is handed.
@@ -3266,17 +3263,20 @@ fn attach_row_offsets(failed: &mut [FailedRow], offsets: &[KafkaOffset]) {
 ///
 /// The reason names the table and column but never a value: scalo logs it, and
 /// the payload already carries the row.
-fn rejected_entry(table: &str, payloads: &[Arc<[u8]>], row: &FailedRow) -> Option<DlqEntry> {
+fn rejected_entry(table: &str, payloads: &[Arc<[u8]>], row: &FailedRow) -> Option<DeadLetter> {
     let payload = rejected_payload(payloads, row)?;
     let reason = format!("clickhouse_permanent_reject table={table}: {}", row.reason);
     let entry = DlqEntry::new("loader", reason, payload).with_destination(table);
     Some(match &row.offset {
-        Some(offset) => entry.with_source(scalo::dlq::DlqSource::kafka(
-            &*offset.topic,
-            offset.partition,
-            offset.offset,
-        )),
-        None => entry,
+        Some(offset) => DeadLetter::new(
+            entry.with_source(scalo::dlq::DlqSource::kafka(
+                &*offset.topic,
+                offset.partition,
+                offset.offset,
+            )),
+            offset.token.clone(),
+        ),
+        None => DeadLetter::from(entry),
     })
 }
 
@@ -3286,7 +3286,7 @@ fn queue_rejected<'a>(
     table: &str,
     payloads: &[Arc<[u8]>],
     failed: &'a [FailedRow],
-    dead_letters: &mut Vec<DlqEntry>,
+    dead_letters: &mut Vec<DeadLetter>,
 ) -> Vec<&'a FailedRow> {
     let mut unplaceable = Vec::new();
     for row in failed {
@@ -3306,8 +3306,8 @@ enum Placement {
     /// The Kafka-only DLQ's broker holds `placed` and refused `dropped` for
     /// their size: no retry can land those, so they are dropped.
     Refused {
-        dropped: Vec<DlqEntry>,
-        placed: Vec<DlqEntry>,
+        dropped: Vec<DeadLetter>,
+        placed: Vec<DeadLetter>,
     },
     /// The DLQ's drain has exited, so no retry can land them.
     Closed,
@@ -3340,40 +3340,39 @@ const DLQ_RETRY_MAX_MS: u64 = 1_000;
 /// retry, never a gap.
 async fn place_dead_letters(
     dlq: &Dlq,
-    dead_letters: &[DlqEntry],
+    dead_letters: &[DeadLetter],
     expiry: tokio::time::Instant,
     shutdown: &CancellationToken,
 ) -> Placement {
     let mut schedule = dlq_retry_schedule();
     let mut failures = 0_u32;
     loop {
-        let error =
-            match tokio::time::timeout_at(expiry, dlq.write_confirmed(dead_letters.to_vec())).await
-            {
-                Ok(Ok(())) => {
-                    if failures > 0 {
-                        info!(failures, "DLQ took the dead letters it had refused");
-                    }
-                    return Placement::Written;
+        let entries: Vec<DlqEntry> = dead_letters.iter().map(|d| d.entry.clone()).collect();
+        let error = match tokio::time::timeout_at(expiry, dlq.write_confirmed(entries)).await {
+            Ok(Ok(())) => {
+                if failures > 0 {
+                    info!(failures, "DLQ took the dead letters it had refused");
                 }
-                Ok(Err(scalo::dlq::DlqError::Closed)) => return Placement::Closed,
-                Ok(Err(scalo::dlq::DlqError::Refused(refused))) => {
-                    let (dropped, placed) = split_refused(dead_letters, |entry| {
-                        refused.contains(&dlq.cap(entry.clone()))
-                    });
-                    return if dropped.is_empty() {
-                        Placement::Written
-                    } else {
-                        Placement::Refused { dropped, placed }
-                    };
-                }
-                Ok(Err(e)) => e.to_string(),
-                Err(_elapsed) => {
-                    return Placement::GaveUp(
-                        "DLQ write did not complete within the deadline".to_string(),
-                    );
-                }
-            };
+                return Placement::Written;
+            }
+            Ok(Err(scalo::dlq::DlqError::Closed)) => return Placement::Closed,
+            Ok(Err(scalo::dlq::DlqError::Refused(refused))) => {
+                let (dropped, placed) = split_refused(dead_letters, |letter| {
+                    refused.contains(&dlq.cap(letter.entry.clone()))
+                });
+                return if dropped.is_empty() {
+                    Placement::Written
+                } else {
+                    Placement::Refused { dropped, placed }
+                };
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(_elapsed) => {
+                return Placement::GaveUp(
+                    "DLQ write did not complete within the deadline".to_string(),
+                );
+            }
+        };
         failures = failures.saturating_add(1);
         crate::metrics::count_retry(DLQ_STAGE);
         if failures == 1 {
@@ -3394,13 +3393,13 @@ async fn place_dead_letters(
 
 /// Split `dead_letters` into those `is_refused` names and the rest.
 fn split_refused(
-    dead_letters: &[DlqEntry],
-    is_refused: impl Fn(&DlqEntry) -> bool,
-) -> (Vec<DlqEntry>, Vec<DlqEntry>) {
+    dead_letters: &[DeadLetter],
+    is_refused: impl Fn(&DeadLetter) -> bool,
+) -> (Vec<DeadLetter>, Vec<DeadLetter>) {
     dead_letters
         .iter()
         .cloned()
-        .partition(|entry| is_refused(entry))
+        .partition(|letter| is_refused(letter))
 }
 
 /// The `stage` label a DLQ write retry is counted under, as scalo's pipeline
@@ -3562,6 +3561,7 @@ fn split_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
                     offset: msg.offset,
                     key: msg.key.clone(),
                     timestamp_ms: msg.timestamp_ms,
+                    token: msg.token.clone(),
                 }),
         );
     }
@@ -3577,7 +3577,7 @@ fn expire_pending(
     metrics: &Option<Metrics>,
     msg: crate::kafka::KafkaMessage,
     reason: &ExpireReason,
-) -> DlqEntry {
+) -> DeadLetter {
     let reason_str = format_pending_reason(reason);
     super::coordinator::record_dlq_routed(
         pending_reason_label(reason),
@@ -3589,7 +3589,8 @@ fn expire_pending(
     }
     memory_guard.release(msg.payload.len() as u64);
     let source = scalo::dlq::DlqSource::kafka(&*msg.topic, msg.partition, msg.offset);
-    DlqEntry::new("loader", reason_str, msg.payload).with_source(source)
+    let entry = DlqEntry::new("loader", reason_str, msg.payload).with_source(source);
+    DeadLetter::new(entry, msg.token)
 }
 
 #[cfg(test)]
@@ -3744,15 +3745,22 @@ mod tests {
             offset,
             key: Some(b"k".to_vec()),
             timestamp_ms: Some(1_700_000_000_000),
+            token: Some(scalo::transport::KafkaToken::new(
+                Arc::from("dfe.events"),
+                3,
+                offset,
+            )),
         }
     }
 
     #[test]
     fn a_batched_array_becomes_one_message_per_record() {
-        let fan = fan_out_batched_records(vec![msg_at(
+        let source = msg_at(
             7,
             br#"[{"_source": "syslog", "n": 1}, {"_source": "syslog", "n": 2}]"#,
-        )]);
+        );
+        let received = Arc::clone(&source.token.as_ref().expect("msg_at carries a token").topic);
+        let fan = fan_out_batched_records(vec![source]);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -3765,6 +3773,11 @@ mod tests {
             assert_eq!(m.offset, 7, "a batch commits as one unit");
             assert_eq!(m.key.as_deref(), Some(b"k".as_slice()));
             assert_eq!(m.timestamp_ms, Some(1_700_000_000_000));
+            let token = m.token.as_ref().expect("each record keeps a token");
+            assert!(
+                Arc::ptr_eq(&token.topic, &received),
+                "each record commits with the token recv handed out"
+            );
         }
     }
 
@@ -4064,6 +4077,7 @@ mod tests {
                     topic: Arc::from("dfe-events"),
                     partition: 0,
                     offset: 10 + i as i64,
+                    token: None,
                 }),
                 reason: reason.to_string(),
                 row_json: None,
@@ -4076,6 +4090,7 @@ mod tests {
             topic: Arc::from(topic),
             partition,
             offset,
+            token: None,
         }
     }
 
@@ -4138,7 +4153,7 @@ mod tests {
     }
 
     /// The DLQ entries the flush path builds for a batch's rejected rows.
-    fn rejected_entries(payloads: &[Arc<[u8]>], failed: &[FailedRow]) -> Vec<DlqEntry> {
+    fn rejected_entries(payloads: &[Arc<[u8]>], failed: &[FailedRow]) -> Vec<DeadLetter> {
         failed
             .iter()
             .filter_map(|row| rejected_entry("dfe.main", payloads, row))
@@ -4176,6 +4191,58 @@ mod tests {
             committed.iter().all(|o| o.offset < 11),
             "a held offset bounds the commit: {committed:?}"
         );
+        dlq.shutdown().await.expect("stop the DLQ");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record refused at intake and a row ClickHouse rejected each commit,
+    /// once the DLQ holds them, with the token recv handed out with the record:
+    /// every token below has its own topic allocation, so a rebuilt one would
+    /// not share it.
+    #[tokio::test]
+    async fn a_placed_dead_letter_commits_with_the_token_recv_handed_out() {
+        let dir = dlq_dir("dlqtoken");
+        let dlq = file_dlq(&dir);
+        let mut orchestrator = Orchestrator::new(Config::default());
+        let refused = scalo::transport::KafkaToken::new(Arc::from("dfe-events"), 2, 40);
+        let rejected = scalo::transport::KafkaToken::new(Arc::from("dfe-events"), 3, 70);
+        orchestrator.dead_letter_duplicate_header(vec![(
+            crate::kafka::KafkaMessage {
+                payload: b"{}".to_vec(),
+                topic: Arc::from("dfe-events"),
+                partition: 2,
+                offset: 40,
+                key: None,
+                timestamp_ms: None,
+                token: Some(refused.clone()),
+            },
+            "_org_id",
+        )]);
+        let mut dead_letters = orchestrator.take_queued_dead_letters();
+        let row = FailedRow {
+            row_index: 0,
+            offset: Some(KafkaOffset {
+                token: Some(rejected.clone()),
+                ..offset("dfe-events", 3, 70)
+            }),
+            reason: "code 117".to_string(),
+            row_json: None,
+        };
+        dead_letters.extend(rejected_entries(&[Arc::from(&b"{}"[..])], &[row]));
+        settle(&mut orchestrator, Some(&dlq), dead_letters, in_30s()).await;
+
+        let mut committed = orchestrator.dlq_commit(Vec::new());
+        committed.sort_by_key(|o| o.partition);
+        assert_eq!(committed.len(), 2, "{committed:?}");
+        for (placed, received) in committed.iter().zip([&refused, &rejected]) {
+            let token = placed.commit_token();
+            assert_eq!(token, *received);
+            assert!(
+                Arc::ptr_eq(&token.topic, &received.topic),
+                "partition {} committed with a rebuilt token",
+                placed.partition
+            );
+        }
         dlq.shutdown().await.expect("stop the DLQ");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4250,7 +4317,7 @@ mod tests {
     async fn settle(
         orchestrator: &mut Orchestrator,
         dlq: Option<&Arc<Dlq>>,
-        dead_letters: Vec<DlqEntry>,
+        dead_letters: Vec<DeadLetter>,
         expiry: tokio::time::Instant,
     ) {
         if let Some((dlq, kept)) = orchestrator.screen_dead_letters(dlq, dead_letters) {
@@ -4261,7 +4328,7 @@ mod tests {
     /// Place `dead_letters` with no shutdown in sight.
     async fn place(
         dlq: &Dlq,
-        dead_letters: &[DlqEntry],
+        dead_letters: &[DeadLetter],
         expiry: tokio::time::Instant,
     ) -> Placement {
         place_dead_letters(dlq, dead_letters, expiry, &CancellationToken::new()).await
@@ -4571,6 +4638,7 @@ mod tests {
                 topic: Arc::from("dfe-events"),
                 partition: 3,
                 offset: 77,
+                token: None,
             }),
             reason: "RowBinary encode: encoding error for column 'source_ip': invalid IP address"
                 .to_string(),
@@ -4715,11 +4783,11 @@ mod tests {
 
         std::fs::remove_file(&service).expect("remove the planted file");
         std::fs::create_dir_all(&service).expect("restore the DLQ directory");
-        let dead_letters = vec![DlqEntry::new(
+        let dead_letters = vec![DeadLetter::from(DlqEntry::new(
             "loader",
             "clickhouse_permanent_reject",
             b"{\"kept\":1}".to_vec(),
-        )];
+        ))];
         assert!(
             matches!(
                 place(&dlq, &dead_letters, in_30s()).await,
@@ -4740,13 +4808,13 @@ mod tests {
     async fn dead_letters_the_dlq_writes_are_placed() {
         let dir = dlq_dir("placed");
         let dlq = file_dlq(&dir);
-        let dead_letters: Vec<DlqEntry> = (0..3)
+        let dead_letters: Vec<DeadLetter> = (0..3)
             .map(|n| {
-                DlqEntry::new(
+                DeadLetter::from(DlqEntry::new(
                     "loader",
                     "clickhouse_permanent_reject",
                     format!("{{\"n\":{n}}}").into_bytes(),
-                )
+                ))
             })
             .collect();
 
@@ -4763,11 +4831,11 @@ mod tests {
         let dir = dlq_dir("refused");
         let dlq = file_dlq(&dir);
         dlq.shutdown().await.expect("stop the drain");
-        let dead_letters = vec![DlqEntry::new(
+        let dead_letters = vec![DeadLetter::from(DlqEntry::new(
             "loader",
             "clickhouse_permanent_reject",
             b"{}".to_vec(),
-        )];
+        ))];
 
         let started = std::time::Instant::now();
         assert!(
@@ -4826,9 +4894,10 @@ mod tests {
 
     /// A dead letter for the gRPC record `seq`, with `bytes` of binary payload,
     /// which the DLQ writes as base64.
-    fn dead_letter_for(seq: i64, bytes: usize) -> DlqEntry {
+    fn dead_letter_for(seq: i64, bytes: usize) -> DeadLetter {
         DlqEntry::new("loader", "clickhouse_permanent_reject", vec![0xff; bytes])
             .with_source(scalo::dlq::DlqSource::kafka("main_land", 0, seq))
+            .into()
     }
 
     #[tokio::test]
@@ -4897,8 +4966,8 @@ mod tests {
     /// stood in for by the predicate `split_refused` takes.
     #[test]
     fn the_entries_a_refusal_names_split_from_the_rest() {
-        let entries: Vec<DlqEntry> = (1..=4).map(|seq| dead_letter_for(seq, 8)).collect();
-        let named = |entry: &DlqEntry| {
+        let entries: Vec<DeadLetter> = (1..=4).map(|seq| dead_letter_for(seq, 8)).collect();
+        let named = |entry: &DeadLetter| {
             entry
                 .source
                 .as_ref()
@@ -4946,13 +5015,14 @@ mod tests {
     }
 
     /// A dead letter of the record read from `topic` at `offset`.
-    fn dead_letter_on(topic: &str, offset: i64) -> DlqEntry {
+    fn dead_letter_on(topic: &str, offset: i64) -> DeadLetter {
         DlqEntry::new(
             "loader",
             "clickhouse_permanent_reject table=dfe.dlq",
             b"{}".to_vec(),
         )
         .with_source(scalo::dlq::DlqSource::kafka(topic, 0, offset))
+        .into()
     }
 
     #[tokio::test]
@@ -4972,6 +5042,7 @@ mod tests {
             offset: 5,
             key: None,
             timestamp_ms: None,
+            token: None,
         }]);
         assert_eq!(
             offsets(&fan.too_deep),
@@ -4988,6 +5059,7 @@ mod tests {
                 offset: 3,
                 key: None,
                 timestamp_ms: None,
+                token: None,
             },
             ExpireReason::AgeExceeded {
                 age_ms: 30_000,
@@ -6093,6 +6165,7 @@ mod tests {
             offset: off,
             key: None,
             timestamp_ms: None,
+            token: None,
         };
         pending
             .enqueue("dfe.unresolved".into(), msg)
@@ -6140,8 +6213,8 @@ mod tests {
         let mut orchestrator = Orchestrator::new(Config::default());
         let before = orchestrator.memory_guard().reserved_bytes();
         orchestrator.queue_dead_letters(vec![
-            DlqEntry::new("loader", "processing", b"12345".to_vec()),
-            DlqEntry::new("loader", "processing", b"678".to_vec()),
+            DlqEntry::new("loader", "processing", b"12345".to_vec()).into(),
+            DlqEntry::new("loader", "processing", b"678".to_vec()).into(),
         ]);
         assert_eq!(orchestrator.memory_guard().reserved_bytes(), before + 8);
 
@@ -6157,7 +6230,7 @@ mod tests {
         settle(
             &mut orchestrator,
             None,
-            vec![DlqEntry::new("loader", "processing", b"{}".to_vec())],
+            vec![DlqEntry::new("loader", "processing", b"{}".to_vec()).into()],
             in_30s(),
         )
         .await;
@@ -6173,16 +6246,14 @@ mod tests {
         let dir = dlq_dir("joinhold");
         let dlq = file_dlq(&dir);
         let mut orchestrator = Orchestrator::new(Config::default());
-        orchestrator.unsettled.hold_dead_letters(vec![DlqEntry::new(
-            "loader",
-            "processing",
-            b"{}".to_vec(),
-        )]);
+        orchestrator.unsettled.hold_dead_letters(vec![
+            DlqEntry::new("loader", "processing", b"{}".to_vec()).into(),
+        ]);
 
         settle(
             &mut orchestrator,
             Some(&dlq),
-            vec![DlqEntry::new("loader", "processing", b"{}".to_vec())],
+            vec![DlqEntry::new("loader", "processing", b"{}".to_vec()).into()],
             in_30s(),
         )
         .await;
@@ -6309,9 +6380,10 @@ mod tests {
     }
 
     /// A dead letter read from `dfe-events`/`partition` at `off`.
-    fn read_dead_letter(partition: i32, off: i64) -> DlqEntry {
+    fn read_dead_letter(partition: i32, off: i64) -> DeadLetter {
         DlqEntry::new("loader", "processing", READ_PAYLOAD.to_vec())
             .with_source(scalo::dlq::DlqSource::kafka("dfe-events", partition, off))
+            .into()
     }
 
     fn offsets_of(batches: &[FlushBatch]) -> Vec<(i32, i64)> {
@@ -6438,6 +6510,7 @@ mod tests {
             offset: off,
             key: None,
             timestamp_ms: None,
+            token: None,
         };
         let mut messages = vec![message(0, 1), message(1, 2), message(0, 3)];
         let lost = PartitionRead {

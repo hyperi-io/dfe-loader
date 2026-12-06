@@ -17,7 +17,6 @@
 //! has answered, so a new table's first poll batch waits for its schema.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
@@ -173,9 +172,7 @@ impl PendingSchemaBuffer {
         }
         lowest
             .into_values()
-            .map(|msg| {
-                KafkaOffset::with_shared_topic(Arc::clone(&msg.topic), msg.partition, msg.offset)
-            })
+            .map(KafkaMessage::kafka_offset)
             .collect()
     }
 
@@ -428,6 +425,7 @@ mod tests {
             offset: 0,
             key: None,
             timestamp_ms: None,
+            token: None,
         }
     }
 

@@ -277,6 +277,7 @@ fn test_stress_buffer_high_volume() {
             topic: topic.clone(),
             partition: (i % 10),
             offset: i as i64,
+            token: None,
         };
 
         buffer_manager.push("test.events", data, Some(offset), None);
@@ -331,6 +332,7 @@ fn test_stress_buffer_multi_table() {
             topic: topic.clone(),
             partition: (i % 5) as i32,
             offset: i as i64,
+            token: None,
         };
 
         buffer_manager.push(&destination, data, Some(offset), None);
@@ -374,6 +376,7 @@ fn test_stress_offset_tracking() {
             topic: topic.clone(),
             partition: (i % partition_count),
             offset: (i / partition_count) as i64,
+            token: None,
         };
         buffer_manager.push("test.events", data, Some(offset), None);
     }
@@ -420,6 +423,7 @@ fn test_stress_large_payloads() {
             topic: topic.clone(),
             partition: 0,
             offset: i as i64,
+            token: None,
         };
 
         buffer_manager.push("test.large", data, Some(offset), None);
@@ -467,6 +471,7 @@ fn test_stress_rapid_flush_cycles() {
                 topic: topic.clone(),
                 partition: 0,
                 offset: (cycle * 10 + i) as i64,
+                token: None,
             };
             buffer_manager.push("test.rapid", data, Some(offset), None);
         }

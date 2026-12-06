@@ -724,15 +724,11 @@ async fn kafka_cases(target: &KafkaTarget, topic: &str, group: &str) -> Result<(
     if payloads != want {
         return Err(format!("received {payloads:?}, want {want:?}"));
     }
+    // The last message handled: the transport commits the one after it.
     let offsets: Vec<KafkaOffset> = got
         .iter()
         .take(3)
-        .map(|m| KafkaOffset {
-            topic: m.topic.clone(),
-            partition: m.partition,
-            // The last message handled: the transport commits the one after it.
-            offset: m.offset,
-        })
+        .map(dfe_loader::kafka::KafkaMessage::kafka_offset)
         .collect();
     first
         .commit(&offsets)
