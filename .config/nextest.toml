@@ -28,6 +28,12 @@ own-containers = { max-threads = 2 }
 filter = 'test(/^integration::broker_startup::/) or test(/^integration::(grpc_outage|kafka_offset_floor)::a_clickhouse_restart_/) or test(=integration::kafka_transport_e2e::test_auto_discovery_subscribes_only_land_and_load_topics) or test(/^integration::kafka_tls_startup::/) or test(=integration::container_hygiene::a_started_container_carries_the_name_and_label_then_goes_away)'
 test-group = 'own-containers'
 
+# Its own waits add up to 375 s once its broker is up, past the default 300 s.
+[[profile.default.overrides]]
+filter = 'test(=integration::kafka_topic_lifecycle::a_removed_source_does_not_stop_consumption)'
+test-group = 'own-containers'
+slow-timeout = { period = "60s", terminate-after = 8 }
+
 # The shared-instance tests print which rung and which containers this run used.
 [[profile.default.overrides]]
 filter = 'test(/^integration::shared_services::/)'
