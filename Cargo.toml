@@ -28,7 +28,8 @@ tokio = { version = ">=1.54.1, <2", features = ["full"] }
 tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 
 # The grippo 0.4.0 branch of scalo, whose manifest has the 0.0.0 placeholder a `[patch]` can't match.
-scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "0e15a94fee8574e1b3cb78bfebf4cb22a7091791", features = ["config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download"] }
+# `grippo-json` reads a record's top-level keys for the repeated-header check.
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "0e15a94fee8574e1b3cb78bfebf4cb22a7091791", features = ["grippo-json", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download"] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order", "indexmap2"] }
