@@ -223,6 +223,7 @@ mod tests {
             offset,
             key: None,
             timestamp_ms: None,
+            token: None,
         }
     }
 
@@ -246,6 +247,7 @@ mod tests {
                 topic: Arc::from("test-topic"),
                 partition: 0,
                 offset: 1,
+                token: None,
             },
             fell_back_from: None,
         }

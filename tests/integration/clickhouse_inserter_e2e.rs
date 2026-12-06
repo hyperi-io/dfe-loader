@@ -1851,6 +1851,7 @@ async fn test_inserter_with_offset_commit() {
             topic: Arc::from("events"),
             partition: 0,
             offset: 1000 + i,
+            token: None,
         })
         .collect();
 

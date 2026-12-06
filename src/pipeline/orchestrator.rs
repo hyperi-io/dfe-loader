@@ -2973,7 +2973,7 @@ fn seq_of(offset: i64) -> u64 {
 fn received_offsets(messages: &[crate::kafka::KafkaMessage]) -> Vec<KafkaOffset> {
     messages
         .iter()
-        .map(|m| KafkaOffset::with_shared_topic(Arc::clone(&m.topic), m.partition, m.offset))
+        .map(crate::kafka::KafkaMessage::kafka_offset)
         .collect()
 }
 
@@ -3562,6 +3562,7 @@ fn split_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
                     offset: msg.offset,
                     key: msg.key.clone(),
                     timestamp_ms: msg.timestamp_ms,
+                    token: msg.token.clone(),
                 }),
         );
     }
@@ -3744,15 +3745,22 @@ mod tests {
             offset,
             key: Some(b"k".to_vec()),
             timestamp_ms: Some(1_700_000_000_000),
+            token: Some(scalo::transport::KafkaToken::new(
+                Arc::from("dfe.events"),
+                3,
+                offset,
+            )),
         }
     }
 
     #[test]
     fn a_batched_array_becomes_one_message_per_record() {
-        let fan = fan_out_batched_records(vec![msg_at(
+        let source = msg_at(
             7,
             br#"[{"_source": "syslog", "n": 1}, {"_source": "syslog", "n": 2}]"#,
-        )]);
+        );
+        let received = Arc::clone(&source.token.as_ref().expect("msg_at carries a token").topic);
+        let fan = fan_out_batched_records(vec![source]);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -3765,6 +3773,11 @@ mod tests {
             assert_eq!(m.offset, 7, "a batch commits as one unit");
             assert_eq!(m.key.as_deref(), Some(b"k".as_slice()));
             assert_eq!(m.timestamp_ms, Some(1_700_000_000_000));
+            let token = m.token.as_ref().expect("each record keeps a token");
+            assert!(
+                Arc::ptr_eq(&token.topic, &received),
+                "each record commits with the token recv handed out"
+            );
         }
     }
 
@@ -4064,6 +4077,7 @@ mod tests {
                     topic: Arc::from("dfe-events"),
                     partition: 0,
                     offset: 10 + i as i64,
+                    token: None,
                 }),
                 reason: reason.to_string(),
                 row_json: None,
@@ -4076,6 +4090,7 @@ mod tests {
             topic: Arc::from(topic),
             partition,
             offset,
+            token: None,
         }
     }
 
@@ -4571,6 +4586,7 @@ mod tests {
                 topic: Arc::from("dfe-events"),
                 partition: 3,
                 offset: 77,
+                token: None,
             }),
             reason: "RowBinary encode: encoding error for column 'source_ip': invalid IP address"
                 .to_string(),
@@ -4972,6 +4988,7 @@ mod tests {
             offset: 5,
             key: None,
             timestamp_ms: None,
+            token: None,
         }]);
         assert_eq!(
             offsets(&fan.too_deep),
@@ -4988,6 +5005,7 @@ mod tests {
                 offset: 3,
                 key: None,
                 timestamp_ms: None,
+                token: None,
             },
             ExpireReason::AgeExceeded {
                 age_ms: 30_000,
@@ -6093,6 +6111,7 @@ mod tests {
             offset: off,
             key: None,
             timestamp_ms: None,
+            token: None,
         };
         pending
             .enqueue("dfe.unresolved".into(), msg)
@@ -6438,6 +6457,7 @@ mod tests {
             offset: off,
             key: None,
             timestamp_ms: None,
+            token: None,
         };
         let mut messages = vec![message(0, 1), message(1, 2), message(0, 3)];
         let lost = PartitionRead {

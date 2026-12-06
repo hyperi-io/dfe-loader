@@ -410,6 +410,7 @@ impl TransportAdapter {
                     offset: token.offset,
                     key: None, // Transport doesn't preserve the partition key — OK for our use case
                     timestamp_ms: record.metadata.timestamp_ms,
+                    token: Some(token),
                 }
             })
             .collect();
@@ -447,16 +448,15 @@ impl TransportAdapter {
 
     /// Commit offsets for processed messages.
     ///
-    /// Converts local `KafkaOffset` to `KafkaToken` for commit.
+    /// Each offset commits with the token `recv` handed out with its record,
+    /// which is how scalo tells a copy read before a rebalance from one read
+    /// after it.
     pub async fn commit(&self, offsets: &[KafkaOffset]) -> Result<()> {
         if offsets.is_empty() {
             return Ok(());
         }
 
-        let tokens: Vec<KafkaToken> = offsets
-            .iter()
-            .map(|off| KafkaToken::new(off.topic.clone(), off.partition, off.offset))
-            .collect();
+        let tokens: Vec<KafkaToken> = offsets.iter().map(KafkaOffset::commit_token).collect();
 
         debug!(count = tokens.len(), "Committing Kafka offsets");
 
@@ -620,6 +620,7 @@ impl GrpcTransportAdapter {
                 offset: token.seq as i64,
                 key: None,
                 timestamp_ms: record.metadata.timestamp_ms,
+                token: None,
             })
             .collect();
 
@@ -792,6 +793,7 @@ mod memory_adapter {
                     offset: token.seq as i64,
                     key: record.key.map(|k| k.to_string().into_bytes()),
                     timestamp_ms: record.metadata.timestamp_ms,
+                    token: None,
                 })
                 .collect())
         }
@@ -1866,6 +1868,7 @@ mod tests {
             topic: std::sync::Arc::from("closed-commit"),
             partition: 0,
             offset: 5,
+            token: None,
         }];
         adapter
             .commit(&offsets)
@@ -1931,11 +1934,13 @@ mod tests {
                 topic: std::sync::Arc::from("commit-offsets"),
                 partition: 0,
                 offset: 10,
+                token: None,
             },
             KafkaOffset {
                 topic: std::sync::Arc::from("commit-offsets"),
                 partition: 0,
                 offset: 20,
+                token: None,
             },
         ];
         adapter.commit(&offsets).await.expect("commit offsets");

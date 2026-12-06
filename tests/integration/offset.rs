@@ -20,6 +20,7 @@ fn test_kafka_offset_creation() {
         topic: Arc::from("test-topic"),
         partition: 0,
         offset: 100,
+        token: None,
     };
 
     assert_eq!(offset.topic.as_ref(), "test-topic");
@@ -36,12 +37,14 @@ fn test_kafka_offset_arc_sharing() {
         topic: topic.clone(),
         partition: 0,
         offset: 100,
+        token: None,
     };
 
     let offset2 = KafkaOffset {
         topic: topic.clone(),
         partition: 1,
         offset: 200,
+        token: None,
     };
 
     // Verify Arc sharing (same pointer)
@@ -56,21 +59,25 @@ fn test_offset_grouping_by_partition() {
             topic: Arc::from("topic-a"),
             partition: 0,
             offset: 100,
+            token: None,
         },
         KafkaOffset {
             topic: Arc::from("topic-a"),
             partition: 0,
             offset: 150,
+            token: None,
         },
         KafkaOffset {
             topic: Arc::from("topic-a"),
             partition: 1,
             offset: 50,
+            token: None,
         },
         KafkaOffset {
             topic: Arc::from("topic-b"),
             partition: 0,
             offset: 200,
+            token: None,
         },
     ];
 
@@ -108,16 +115,19 @@ fn test_offset_ordering() {
             topic: Arc::from("topic"),
             partition: 0,
             offset: 300,
+            token: None,
         },
         KafkaOffset {
             topic: Arc::from("topic"),
             partition: 0,
             offset: 100,
+            token: None,
         },
         KafkaOffset {
             topic: Arc::from("topic"),
             partition: 0,
             offset: 200,
+            token: None,
         },
     ];
 
@@ -151,6 +161,7 @@ fn test_offset_plus_one_for_commit() {
         topic: Arc::from("topic"),
         partition: 0,
         offset: 99,
+        token: None,
     };
 
     // When committing, we add 1 to get the next offset to consume
@@ -169,31 +180,37 @@ fn test_multi_topic_offset_tracking() {
             topic: topic1.clone(),
             partition: 0,
             offset: 1000,
+            token: None,
         },
         KafkaOffset {
             topic: topic1.clone(),
             partition: 1,
             offset: 2000,
+            token: None,
         },
         KafkaOffset {
             topic: topic2.clone(),
             partition: 0,
             offset: 500,
+            token: None,
         },
         KafkaOffset {
             topic: topic3.clone(),
             partition: 0,
             offset: 100,
+            token: None,
         },
         KafkaOffset {
             topic: topic3.clone(),
             partition: 1,
             offset: 200,
+            token: None,
         },
         KafkaOffset {
             topic: topic3.clone(),
             partition: 2,
             offset: 300,
+            token: None,
         },
     ];
 
@@ -235,6 +252,7 @@ fn test_offset_batch_collection() {
             topic: topic.clone(),
             partition: i % 3, // Distribute across 3 partitions
             offset: 1000 + i as i64,
+            token: None,
         });
     }
 
@@ -290,6 +308,7 @@ fn test_buffer_offset_accumulation() {
             topic: topic.clone(),
             partition: 0,
             offset: 100 + i as i64,
+            token: None,
         };
         buffer_manager.push("test.events", data, Some(offset), None);
     }
@@ -331,6 +350,7 @@ fn test_buffer_mixed_offset_tracking() {
             topic: topic.clone(),
             partition: 0,
             offset: i as i64,
+            token: None,
         };
         buffer_manager.push("default.auth", data, Some(offset), None);
     }
@@ -344,6 +364,7 @@ fn test_buffer_mixed_offset_tracking() {
             topic: topic.clone(),
             partition: 1,
             offset: 100 + i as i64,
+            token: None,
         };
         buffer_manager.push("default.api", data, Some(offset), None);
     }

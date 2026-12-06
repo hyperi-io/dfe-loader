@@ -191,11 +191,13 @@ async fn commit_non_empty_offsets_is_ok() {
             topic: Arc::from("t1"),
             partition: 0,
             offset: 100,
+            token: None,
         },
         KafkaOffset {
             topic: Arc::from("t1"),
             partition: 1,
             offset: 200,
+            token: None,
         },
     ];
     let result = transport.commit(&offsets).await;

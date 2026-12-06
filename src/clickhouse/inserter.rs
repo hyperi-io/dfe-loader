@@ -2032,6 +2032,7 @@ mod tests {
             topic: Arc::from("events"),
             partition: 3,
             offset: 12345,
+            token: None,
         };
         let row = FailedRow {
             row_index: 7,

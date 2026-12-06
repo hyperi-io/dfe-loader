@@ -38,7 +38,8 @@ use rdkafka::producer::{FutureProducer, FutureRecord};
 
 use dfe_loader::buffer::KafkaOffset;
 use dfe_loader::config::{Config, DlqConfig, KafkaConfig, RoutingConfig};
-use dfe_loader::kafka::{TransportAdapter, TransportBackend};
+use dfe_loader::kafka::{KafkaMessage, TransportAdapter, TransportBackend};
+use scalo::transport::KafkaToken;
 
 use crate::common::containers::TestInfrastructure;
 
@@ -380,17 +381,30 @@ async fn test_kafka_transport_commit_offset() {
     );
 
     // Commit only the first 3 — the consumer acknowledges up to offset of msg[2].
+    // The transport commits the offset after the last message handled, as the
+    // orchestrator relies on.
     let offsets: Vec<KafkaOffset> = first_batch
         .iter()
         .take(3)
-        .map(|m| KafkaOffset {
-            topic: m.topic.clone(),
-            partition: m.partition,
-            // The offset of the last message handled: the transport commits
-            // the one after it, as the orchestrator relies on.
-            offset: m.offset,
-        })
+        .map(KafkaMessage::kafka_offset)
         .collect();
+
+    // Debug shows the assignment recv stamped, which equality ignores: a
+    // rebuilt token would show none.
+    for (offset, message) in offsets.iter().zip(&first_batch) {
+        let received = message.token.as_ref().expect("recv hands out a token");
+        let rebuilt = KafkaToken::new(message.topic.clone(), message.partition, message.offset);
+        assert_eq!(
+            format!("{:?}", offset.commit_token()),
+            format!("{received:?}"),
+            "the commit token is the one recv handed out"
+        );
+        assert_ne!(
+            format!("{received:?}"),
+            format!("{rebuilt:?}"),
+            "recv stamps the assignment that read the record"
+        );
+    }
 
     adapter_a
         .commit(&offsets)

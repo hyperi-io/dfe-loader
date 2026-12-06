@@ -16,7 +16,6 @@ use std::sync::Arc;
 use serde_json::Value;
 use tracing::{debug, error, trace, warn};
 
-use crate::buffer::KafkaOffset;
 use crate::clickhouse::SharedSchemaCache;
 use crate::clickhouse::TableSchema;
 use crate::column_meta::ColumnMetaCache;
@@ -524,8 +523,7 @@ impl MessageProcessor<'_> {
         }
 
         // Build offset for commit tracking
-        let kafka_offset =
-            KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
+        let kafka_offset = msg.kafka_offset();
 
         debug!(table = %table, fields = data.len(), "Message processed");
         Ok(ProcessedMessage {
@@ -667,6 +665,7 @@ mod tests {
                 offset: 1,
                 key: None,
                 timestamp_ms: Some(1700000000000),
+                token: None,
             }
         }
 

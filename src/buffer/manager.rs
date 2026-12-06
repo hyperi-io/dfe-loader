@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use rustc_hash::{FxHashMap, FxHashSet};
+use scalo::transport::KafkaToken;
 use serde_json::{Map, Value};
 use tracing::debug;
 
@@ -41,6 +42,10 @@ pub struct KafkaOffset {
     pub topic: Arc<str>,
     pub partition: i32,
     pub offset: i64,
+    /// The token the Kafka receive handed out with the record, which knows the
+    /// partition assignment that read it. `None` for a record no Kafka receive
+    /// read.
+    pub token: Option<KafkaToken>,
 }
 
 impl KafkaOffset {
@@ -51,6 +56,7 @@ impl KafkaOffset {
             topic: topic.into(),
             partition,
             offset,
+            token: None,
         }
     }
 
@@ -61,7 +67,18 @@ impl KafkaOffset {
             topic,
             partition,
             offset,
+            token: None,
         }
+    }
+
+    /// The token to commit this offset with: the one its receive handed out,
+    /// else one built from the offset, which scalo takes as read under the
+    /// partition's current assignment.
+    #[must_use]
+    pub fn commit_token(&self) -> KafkaToken {
+        self.token.clone().unwrap_or_else(|| {
+            KafkaToken::new(Arc::clone(&self.topic), self.partition, self.offset)
+        })
     }
 
     /// Whether this offset was read from `topic`/`partition`.

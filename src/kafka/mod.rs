@@ -11,6 +11,10 @@ pub mod transport;
 
 use std::sync::Arc;
 
+use scalo::transport::KafkaToken;
+
+use crate::buffer::KafkaOffset;
+
 pub use transport::{TransportAdapter, TransportBackend};
 
 #[cfg(feature = "transport-memory")]
@@ -27,6 +31,9 @@ pub struct KafkaMessage {
     pub offset: i64,
     pub key: Option<Vec<u8>>,
     pub timestamp_ms: Option<i64>,
+    /// The token the Kafka receive handed out with this record, committed in
+    /// place of one rebuilt from the offset. `None` off Kafka.
+    pub token: Option<KafkaToken>,
 }
 
 impl KafkaMessage {
@@ -45,6 +52,19 @@ impl KafkaMessage {
             offset: self.offset,
             key: self.key.clone(),
             timestamp_ms: self.timestamp_ms,
+            token: self.token.clone(),
+        }
+    }
+
+    /// The offset to commit this record at, with the token its receive
+    /// handed out.
+    #[must_use]
+    pub fn kafka_offset(&self) -> KafkaOffset {
+        KafkaOffset {
+            topic: Arc::clone(&self.topic),
+            partition: self.partition,
+            offset: self.offset,
+            token: self.token.clone(),
         }
     }
 
@@ -56,5 +76,55 @@ impl KafkaMessage {
             "topic={} partition={} offset={}",
             self.topic, self.partition, self.offset
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record read from `events`/2 at 40, its token's topic a separate
+    /// allocation so a test can tell the token recv handed out from a rebuilt one.
+    fn received() -> KafkaMessage {
+        KafkaMessage {
+            payload: b"{}".to_vec(),
+            topic: Arc::from("events"),
+            partition: 2,
+            offset: 40,
+            key: None,
+            timestamp_ms: None,
+            token: Some(KafkaToken::new(Arc::from("events"), 2, 40)),
+        }
+    }
+
+    #[test]
+    fn a_received_record_commits_with_the_token_recv_handed_out() {
+        let message = received();
+        let handed_out = message
+            .token
+            .clone()
+            .expect("a received record has a token");
+        for carried in [
+            message.kafka_offset(),
+            message.clone_for_pending().kafka_offset(),
+        ] {
+            let commit = carried.commit_token();
+            assert_eq!(commit, handed_out);
+            assert!(
+                Arc::ptr_eq(&commit.topic, &handed_out.topic),
+                "the commit rebuilt the token instead of passing recv's back"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_with_no_token_commits_at_its_own_offset() {
+        let message = KafkaMessage {
+            token: None,
+            ..received()
+        };
+        let commit = message.kafka_offset().commit_token();
+        assert_eq!(commit, KafkaToken::new(Arc::from("events"), 2, 40));
+        assert!(Arc::ptr_eq(&commit.topic, &message.topic));
     }
 }
