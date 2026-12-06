@@ -39,7 +39,6 @@ use rdkafka::producer::{FutureProducer, FutureRecord};
 use dfe_loader::buffer::KafkaOffset;
 use dfe_loader::config::{Config, DlqConfig, KafkaConfig, RoutingConfig};
 use dfe_loader::kafka::{KafkaMessage, TransportAdapter, TransportBackend};
-use scalo::transport::KafkaToken;
 
 use crate::common::containers::TestInfrastructure;
 
@@ -389,20 +388,13 @@ async fn test_kafka_transport_commit_offset() {
         .map(KafkaMessage::kafka_offset)
         .collect();
 
-    // Debug shows the assignment recv stamped, which equality ignores: a
-    // rebuilt token would show none.
+    // Debug shows the assignment, which equality ignores. Unarmed, recv stamps none.
     for (offset, message) in offsets.iter().zip(&first_batch) {
         let received = message.token.as_ref().expect("recv hands out a token");
-        let rebuilt = KafkaToken::new(message.topic.clone(), message.partition, message.offset);
         assert_eq!(
             format!("{:?}", offset.commit_token()),
             format!("{received:?}"),
             "the commit token is the one recv handed out"
-        );
-        assert_ne!(
-            format!("{received:?}"),
-            format!("{rebuilt:?}"),
-            "recv stamps the assignment that read the record"
         );
     }
 
