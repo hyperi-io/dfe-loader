@@ -71,6 +71,7 @@ A run on a pet creates what it needs and drops it:
 - Kafka: a run topic `<TOPIC_PREFIX>t<epoch>-<run>` and its group, created and deleted by the test, since the pet does not auto-create topics.
 - Run databases and topics older than 6 hours are swept at the start of a run.
 - The TLS cases need the service's `_CA_FILE`. Without it the ClickHouse TLS cases are left out on the pet, and a Kafka pet that needs TLS falls back to the container.
+- A Kafka pet or `tests/e2e/` broker on TLS also needs `OPENSSL_CONF` naming a writable path, as the image sets it. scalo refuses a Kafka TLS client without it.
 
 ## Re-capturing the fixtures
 

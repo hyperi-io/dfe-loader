@@ -90,12 +90,16 @@ clickhouse:
     - api_events
     - admin_events
     - error_events
-  # TLS (required for ClickHouse Cloud). `enabled` is the ONLY honoured key --
-  # it selects https against the system trust store. ca_paths / client_cert_path /
-  # client_key_path / skip_verify and the other tls keys are startup errors: mount
-  # a private CA instead.
+  # TLS (required for ClickHouse Cloud): scalo's client tls section.
+  # server_name and skip_verify are startup errors.
   # tls:
   #   enabled: true
+  #   trust: bundle                    # native adds ca_paths to the OS store, bundle trusts them alone
+  #   ca_paths: [/certs/clickhouse-ca.pem]
+  #   exception:                       # for a server cnsa2 can't verify or agree with
+  #     name: clickhouse-rsa
+  #     reason: the cluster's CA signs with RSA-2048
+  #     signatures: public_pki
 
 # Example using env vars (uncomment to use):
 # clickhouse:
@@ -112,6 +116,8 @@ clickhouse:
 #   username: default
 #   password: env:CLICKHOUSE_CLOUD_PASSWORD
 #   protocol: http
+#   # Hosts under clickhouse.cloud take the clickhouse-cloud TLS exception
+#   # (public_pki signatures, x25519) unless tls.exception names another.
 #   tls:
 #     enabled: true
 #   tables:
