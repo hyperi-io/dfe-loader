@@ -1681,7 +1681,10 @@ mod tests {
     fn profile_tls_server(
         profile: scalo::tls::CryptoProfile,
         chain: &P384Chain,
-    ) -> (SocketAddr, std::thread::JoinHandle<Option<rustls::NamedGroup>>) {
+    ) -> (
+        SocketAddr,
+        std::thread::JoinHandle<Option<rustls::NamedGroup>>,
+    ) {
         let settings = scalo::tls::ProfileSettings::new(
             profile,
             &scalo::tls::TlsProfiles::default(),
@@ -1728,16 +1731,15 @@ mod tests {
     }
 
     /// The client takes its profile from `clickhouse.tls`: the group it agrees
-    /// follows the client's profile, and `cnsa2-strict` refuses a P-384 server.
-    #[test_case::test_case("standard", "standard", Some(rustls::NamedGroup::X25519MLKEM768) ; "standard_to_standard")]
-    #[test_case::test_case("cnsa2", "standard", Some(rustls::NamedGroup::MLKEM1024) ; "cnsa2_to_standard")]
-    #[test_case::test_case("cnsa2", "cnsa2", Some(rustls::NamedGroup::MLKEM1024) ; "cnsa2_to_cnsa2")]
-    #[test_case::test_case("cnsa2-strict", "cnsa2", None ; "cnsa2_strict_to_p384_server")]
+    /// follows the client's profile.
+    #[test_case::test_case("standard", "standard", rustls::NamedGroup::X25519MLKEM768 ; "standard_to_standard")]
+    #[test_case::test_case("cnsa2", "standard", rustls::NamedGroup::MLKEM1024 ; "cnsa2_to_standard")]
+    #[test_case::test_case("cnsa2", "cnsa2", rustls::NamedGroup::MLKEM1024 ; "cnsa2_to_cnsa2")]
     #[tokio::test]
     async fn the_client_handshakes_on_its_configured_profile(
         client_profile: &str,
         server_profile: &str,
-        agreed: Option<rustls::NamedGroup>,
+        agreed: rustls::NamedGroup,
     ) {
         let chain = p384_chain();
         let (addr, server) = profile_tls_server(server_profile.parse().unwrap(), &chain);
@@ -1755,8 +1757,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(server_saw, agreed, "{client_profile} -> {server_profile}");
-        assert_eq!(checked.is_ok(), agreed.is_some(), "{checked:?}");
+        assert_eq!(
+            server_saw,
+            Some(agreed),
+            "{client_profile} -> {server_profile}"
+        );
+        assert!(checked.is_ok(), "{checked:?}");
     }
 
     #[test]

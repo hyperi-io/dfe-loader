@@ -109,14 +109,14 @@ flowchart TB
 |---------|--------|
 | `clickhouse.tls.enabled` | TLS for the connection: HTTPS, or native TLS |
 | `clickhouse.tls` absent | TLS turns on for a host on 8443 or 9440, or under `clickhouse.cloud` |
-| `clickhouse.tls.profile` | `standard` (default), `cnsa2` or `cnsa2-strict` |
+| `clickhouse.tls.profile` | `standard` (default) or `cnsa2` |
 | `clickhouse.tls.trust`, `ca_paths` | `native` (default) trusts the system store, `bundle` the CA files alone |
 | `clickhouse.tls.client_cert_path`, `client_key_path` | A client certificate, for a server that asks for one |
 | `clickhouse.allow_insecure_transport` | Lets a host off loopback run without TLS in production |
 
 A host off loopback without TLS is refused at startup in production (`APP_ENV=production`) unless `clickhouse.allow_insecure_transport` is set. In development it runs as configured.
 
-`cnsa2` agrees with a ClickHouse that offers ML-KEM-1024, SecP384r1MLKEM1024 or P-384 and holds a P-384 certificate. `cnsa2-strict` needs the server to hold an ML-DSA-87 certificate chain, and fails the handshake against a P-384 or RSA one.
+`cnsa2` agrees with a ClickHouse that offers ML-KEM-1024, SecP384r1MLKEM1024 or P-384, and accepts only ECDSA P-384 and ML-DSA-87 signatures. So `cnsa2` fails against a ClickHouse on an RSA or P-256 certificate, as public CAs issue.
 
 The SNI name and the name checked against the certificate are the host in `clickhouse.hosts`, so connect by a name (or IP) the certificate lists.
 

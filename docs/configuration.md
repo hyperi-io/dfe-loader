@@ -150,7 +150,7 @@ HTTPS and native TLS take their settings from scalo's client `tls` section under
 | Setting | Values | Effect |
 |---------|--------|--------|
 | `clickhouse.tls.enabled` | bool | TLS for the connection: HTTPS, or native TLS. When `clickhouse.tls` is absent, a host on 8443/9440 or under `clickhouse.cloud` turns it on |
-| `clickhouse.tls.profile` | `standard` (default), `cnsa2`, `cnsa2-strict` | The scalo TLS profile: versions, suites, key-exchange groups and signatures |
+| `clickhouse.tls.profile` | `standard` (default), `cnsa2` | The scalo TLS profile: versions, suites, key-exchange groups and signatures |
 | `clickhouse.tls.trust`, `ca_paths` | `native` (default), `platform`, `bundle` | Where the server's CA comes from. A private CA is `trust: bundle` with `ca_paths` |
 | `clickhouse.tls.client_cert_path`, `client_key_path`, `pin_sha256`, `key_share` | -- | As scalo's client `tls` section |
 | `clickhouse.tls.server_name`, `skip_verify` | -- | refused at startup: the host in `clickhouse.hosts` is the name checked |

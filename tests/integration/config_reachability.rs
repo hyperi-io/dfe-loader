@@ -355,7 +355,10 @@ fn clickhouse_tls_reaches_the_client_and_refuses_what_it_cannot_apply() {
             (Ok(()), None) => {}
             (Err(e), Some(needle)) => {
                 let err = e.to_string();
-                assert!(err.contains(needle), "{label}: expected {needle}, got: {err}");
+                assert!(
+                    err.contains(needle),
+                    "{label}: expected {needle}, got: {err}"
+                );
             }
             (result, _) => panic!("{label}: {result:?}, expected refused: {refused:?}"),
         }
@@ -376,29 +379,29 @@ fn clickhouse_without_tls_is_refused_off_loopback_in_production() {
         config.clickhouse.allow_insecure_transport = opted_in;
         config.clickhouse
     };
-    for (label, clickhouse, production, refused) in [
-        ("http, production", with(&["ch.internal:8123"], false, false), true, true),
-        ("http, development", with(&["ch.internal:8123"], false, false), false, false),
-        ("https, production", with(&["ch.internal:8443"], true, false), true, false),
-        ("opted in, production", with(&["ch.internal:8123"], false, true), true, false),
-        ("localhost, production", with(&["localhost:8123"], false, false), true, false),
-        ("127.0.0.1, production", with(&["127.0.0.1:9000"], false, false), true, false),
-        ("[::1], production", with(&["[::1]:8123"], false, false), true, false),
-        (
-            "one host off loopback, production",
-            with(&["127.0.0.1:9000", "ch-2.internal:9000"], false, false),
-            true,
-            true,
-        ),
-    ] {
+    let refused = |clickhouse: dfe_loader::config::ClickHouseConfig, production| {
         let result = clickhouse.check_transport(production);
-        assert_eq!(result.is_err(), refused, "{label}: {result:?}");
-        if let Err(e) = result {
+        if let Err(e) = &result {
             let err = e.to_string();
-            assert!(err.contains("not permitted in production"), "{label}: {err}");
-            assert!(err.contains("allow_insecure_transport"), "{label}: {err}");
+            assert!(err.contains("not permitted in production"), "{err}");
+            assert!(err.contains("allow_insecure_transport"), "{err}");
         }
+        result.is_err()
+    };
+    let remote = ["ch.internal:8123"];
+
+    assert!(refused(with(&remote, false, false), true));
+    assert!(!refused(with(&remote, false, false), false));
+    assert!(!refused(with(&["ch.internal:8443"], true, false), true));
+    assert!(!refused(with(&remote, false, true), true));
+    for loopback in ["localhost:8123", "127.0.0.1:9000", "[::1]:8123"] {
+        assert!(
+            !refused(with(&[loopback], false, false), true),
+            "{loopback}"
+        );
     }
+    let mixed = ["127.0.0.1:9000", "ch-2.internal:9000"];
+    assert!(refused(with(&mixed, false, false), true));
 }
 
 /// Every TLS key the `tls` section replaced fails the load, naming the key to

@@ -726,7 +726,8 @@ impl Config {
                 ));
             }
         }
-        self.clickhouse.check_transport(scalo::env::is_production())?;
+        self.clickhouse
+            .check_transport(scalo::env::is_production())?;
         match self.clickhouse.protocol.to_lowercase().as_str() {
             "http" | "native" => {}
             other => {
