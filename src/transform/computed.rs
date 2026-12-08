@@ -12,7 +12,6 @@
 //! 2. Config global (`columns.column`)
 //! 3. `ClickHouse` column COMMENT `@computed:` directive
 
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use metrics::Counter;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use scalo::expression::ExpressionResult;
 use tracing::{debug, warn};
 
 use crate::config::ComputedColumnsConfig;
@@ -64,13 +64,11 @@ pub enum ComputedOrigin {
 struct CompiledColumn {
     /// Destination column name
     destination: String,
-    /// Pre-compiled CEL program
-    program: cel::Program,
+    /// Pre-compiled CEL expression
+    expression: scalo::expression::Expression,
     /// Origin for precedence resolution
     _origin: ComputedOrigin,
-    /// Failures building the CEL context the expression reads.
-    context_failures: StageCounter,
-    /// Failures executing the expression.
+    /// Failures evaluating the expression.
     eval_failures: StageCounter,
     /// Set at the first failure, so later ones cost one load instead of a lock.
     logged: AtomicBool,
@@ -124,34 +122,19 @@ impl TableComputedColumns {
             return;
         }
 
-        // Build CEL context from current data
-        let hash_data: HashMap<String, serde_json::Value> =
-            data.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let context = match scalo::expression::build_context(&hash_data) {
-            Ok(context) => context,
-            Err(e) => {
-                for col in &self.columns {
-                    if !data.contains_key(&col.destination) {
-                        col.record_failure(&self.table, &col.context_failures, &e);
-                    }
+        // Every expression reads the record as it arrived, never another column's result.
+        let results: Vec<(&CompiledColumn, ExpressionResult<serde_json::Value>)> = self
+            .columns
+            .iter()
+            .filter(|col| !data.contains_key(&col.destination))
+            .map(|col| (col, col.expression.evaluate(&*data)))
+            .collect();
+        for (col, result) in results {
+            match result {
+                Ok(value) if !value.is_null() => {
+                    data.insert(col.destination.clone(), value);
                 }
-                return;
-            }
-        };
-
-        for col in &self.columns {
-            // Don't overwrite existing source data
-            if data.contains_key(&col.destination) {
-                continue;
-            }
-
-            match col.program.execute(&context) {
-                Ok(value) => {
-                    let json_val = cel_to_json(&value);
-                    if !json_val.is_null() {
-                        data.insert(col.destination.clone(), json_val);
-                    }
-                }
+                Ok(_) => {}
                 Err(e) => col.record_failure(&self.table, &col.eval_failures, &e),
             }
         }
@@ -254,14 +237,22 @@ impl ComputedColumnCache {
         }
 
         let mut columns = Vec::with_capacity(exprs.len());
+        let mut inputs: Vec<String> = Vec::new();
         for (destination, expr) in &exprs {
             match scalo::expression::compile(expr) {
-                Ok(program) => {
+                Ok(expression) => {
+                    // scalo compiles only text cel's parser accepts, so this parse succeeds.
+                    if let Ok(program) = cel::Program::compile(expr) {
+                        for variable in program.references().variables() {
+                            if !inputs.iter().any(|input| input == variable) {
+                                inputs.push(variable.to_string());
+                            }
+                        }
+                    }
                     columns.push(CompiledColumn {
                         destination: destination.clone(),
-                        program,
+                        expression,
                         _origin: ComputedOrigin::ColumnComment,
-                        context_failures: StageCounter::new(table, destination, "context"),
                         eval_failures: StageCounter::new(table, destination, "eval"),
                         logged: AtomicBool::new(false),
                     });
@@ -285,14 +276,6 @@ impl ComputedColumnCache {
             debug!(table = %table, count = columns.len(), "Compiled computed columns");
         }
 
-        let mut inputs: Vec<String> = Vec::new();
-        for col in &columns {
-            for variable in col.program.references().variables() {
-                if !inputs.iter().any(|input| input == variable) {
-                    inputs.push(variable.to_string());
-                }
-            }
-        }
         self.tables.insert(
             table.to_string(),
             TableComputedColumns {
@@ -360,42 +343,6 @@ pub fn parse_computed_directive(comment: &str) -> Option<String> {
 }
 
 // ============================================================================
-// CEL Value → JSON Conversion
-// ============================================================================
-
-/// Convert a CEL evaluation result to a `serde_json::Value`.
-fn cel_to_json(value: &cel::Value) -> serde_json::Value {
-    match value {
-        cel::Value::Bool(b) => serde_json::Value::Bool(*b),
-        cel::Value::Int(n) => serde_json::json!(*n),
-        cel::Value::UInt(n) => serde_json::json!(*n),
-        cel::Value::Float(f) => serde_json::json!(*f),
-        cel::Value::String(s) => serde_json::Value::String(s.to_string()),
-        cel::Value::Null => serde_json::Value::Null,
-        cel::Value::List(items) => {
-            let arr: Vec<serde_json::Value> = items.iter().map(cel_to_json).collect();
-            serde_json::Value::Array(arr)
-        }
-        cel::Value::Map(map) => {
-            let obj: serde_json::Map<String, serde_json::Value> = map
-                .map
-                .iter()
-                .filter_map(|(k, v)| {
-                    if let cel::objects::Key::String(s) = k {
-                        Some((s.to_string(), cel_to_json(v)))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            serde_json::Value::Object(obj)
-        }
-        // Any other variant — return null (safe fallback)
-        _ => serde_json::Value::Null,
-    }
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
@@ -453,40 +400,6 @@ mod tests {
     #[test]
     fn test_parse_computed_whitespace_only() {
         assert_eq!(parse_computed_directive("@computed:   "), None);
-    }
-
-    // ========================================================================
-    // cel_to_json tests
-    // ========================================================================
-
-    #[test]
-    fn test_cel_to_json_bool() {
-        let v = cel::Value::Bool(true);
-        assert_eq!(cel_to_json(&v), serde_json::json!(true));
-    }
-
-    #[test]
-    fn test_cel_to_json_int() {
-        let v = cel::Value::Int(42);
-        assert_eq!(cel_to_json(&v), serde_json::json!(42));
-    }
-
-    #[test]
-    fn test_cel_to_json_float() {
-        let v = cel::Value::Float(1.234);
-        assert_eq!(cel_to_json(&v), serde_json::json!(1.234));
-    }
-
-    #[test]
-    fn test_cel_to_json_string() {
-        let v = cel::Value::String(std::sync::Arc::new("hello".to_string()));
-        assert_eq!(cel_to_json(&v), serde_json::json!("hello"));
-    }
-
-    #[test]
-    fn test_cel_to_json_null() {
-        let v = cel::Value::Null;
-        assert_eq!(cel_to_json(&v), serde_json::Value::Null);
     }
 
     // ========================================================================
@@ -784,6 +697,18 @@ mod tests {
                 failure_logs: 1,
             },
             EvalCase {
+                name: "a result JSON has no form for is counted, not stored as null",
+                column: "eval_case_nan",
+                tables: &[("db.cases", "zero / zero")],
+                record: json!({"zero": 0.0}),
+                builds: 1,
+                messages: 1,
+                want: None,
+                failed_stage: "eval",
+                failures: 1,
+                failure_logs: 1,
+            },
+            EvalCase {
                 name: "two tables failing on one column at once each log and count apart",
                 column: "eval_case_shared",
                 tables: &[
@@ -1022,7 +947,7 @@ mod tests {
     }
 
     // ========================================================================
-    // cel_to_json: all CEL value types
+    // evaluate: each result type as JSON
     // ========================================================================
 
     #[test]
