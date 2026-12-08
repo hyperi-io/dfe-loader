@@ -574,6 +574,7 @@ impl GrpcTransportAdapter {
         TransportGrpcConfig {
             listen: config.listen.clone(),
             listen_tls: config.listen_tls.clone(),
+            allow_insecure_transport: config.allow_insecure_transport,
             endpoint: None,
             recv_buffer_size: config.recv_buffer_size,
             recv_timeout_ms: config.recv_timeout_ms,
@@ -1062,6 +1063,36 @@ mod backend_tests {
             None,
             "no section serves plaintext"
         );
+    }
+
+    /// Production refuses a plaintext listener off loopback until
+    /// `grpc.allow_insecure_transport` opts in.
+    #[tokio::test]
+    #[allow(
+        unsafe_code,
+        reason = "sets APP_ENV, and nextest runs each test in a process of its own"
+    )]
+    async fn a_production_plaintext_listener_binds_only_with_the_opt_in() {
+        let plaintext = |allow_insecure_transport| crate::config::GrpcConfig {
+            listen: Some("0.0.0.0:0".to_string()),
+            allow_insecure_transport,
+            ..Default::default()
+        };
+        unsafe { std::env::set_var("APP_ENV", "production") };
+        let refused = GrpcTransportAdapter::new(&plaintext(false), None, None).await;
+        let opted_in = GrpcTransportAdapter::new(&plaintext(true), None, None).await;
+        unsafe { std::env::remove_var("APP_ENV") };
+
+        let error = refused
+            .err()
+            .expect("production refuses a plaintext listener off loopback")
+            .to_string();
+        assert!(error.contains("allow_insecure_transport"), "{error}");
+        opted_in
+            .expect("the opt-in binds")
+            .close()
+            .await
+            .expect("close the gRPC server");
     }
 
     #[tokio::test]

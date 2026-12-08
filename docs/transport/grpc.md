@@ -145,6 +145,7 @@ The loader's `grpc` block is `GrpcConfig` in `src/config/kafka.rs`, which `GrpcT
 |---|---|
 | `listen` | Server address. The default binds port 6000, the push port the deployment contract declares |
 | `listen_tls` | TLS for `listen`, scalo's server `tls` section: `profile`, `cert_file`, `key_file`, `ca_files`, `client_auth` and the rest in scalo-rs `docs/api/tls.md`. Unset, the listener serves plaintext |
+| `allow_insecure_transport` | Default `false`. In production (`APP_ENV=production`) a `listen` off loopback with no `listen_tls` fails startup unless this is `true`. Env `DFE_LOADER_GRPC__ALLOW_INSECURE_TRANSPORT` |
 | `recv_buffer_size` | Messages buffered from incoming RPCs before a Push is refused |
 | `recv_timeout_ms` | How long a receive waits for messages, 0 for non-blocking |
 | `max_message_size` | Largest message in bytes, sent or received |

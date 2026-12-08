@@ -474,6 +474,15 @@ fn env_cascade_forms_reach_the_config() {
         unsafe { std::env::remove_var("DFE_LOADER__SCALING__WEIGHT_KAFKA_LAG") };
         assert!((config.scaling.weight_kafka_lag - 0.45).abs() < f64::EPSILON);
     }
+
+    // The plaintext Push listener's production opt-in, in DFE_LOADER_GRPC__LISTEN's form.
+    {
+        unsafe { std::env::set_var("DFE_LOADER_GRPC__ALLOW_INSECURE_TRANSPORT", "true") };
+        let config = Config::load(None).expect("config loads");
+        unsafe { std::env::remove_var("DFE_LOADER_GRPC__ALLOW_INSECURE_TRANSPORT") };
+        assert!(config.grpc.allow_insecure_transport);
+        assert!(!Config::default().grpc.allow_insecure_transport);
+    }
 }
 
 /// `config-check` run by the binary from `dir`, returning what it printed.
