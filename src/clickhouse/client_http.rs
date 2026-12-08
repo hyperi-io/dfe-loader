@@ -32,7 +32,6 @@ use std::time::Duration;
 
 use dfe_clickhouse::TcpClient;
 use dfe_clickhouse::native::DecodedBlock;
-use dfe_clickhouse::tls::TlsTrust;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -300,11 +299,21 @@ where
     }
 }
 
-/// The HTTP client a `clickhouse::Client` sends through.
-///
-/// HTTPS verifies the server's certificate and host name against the system
-/// trust store, which honours `SSL_CERT_FILE` and `SSL_CERT_DIR`.
-fn http_transport(config: &ClickHouseConfig) -> Result<clickhouse::Client> {
+/// The rustls config `clickhouse.tls` names: scalo's profile, trust and CA
+/// files, with every file read now so a bad one fails startup.
+fn client_tls(config: &ClickHouseConfig) -> Result<Arc<rustls::ClientConfig>> {
+    config
+        .client_tls
+        .client_tls()
+        .and_then(|tls| scalo::tls::build_client_tls(&tls))
+        .map_err(|e| ClickHouseError::Connection(format!("clickhouse.tls: {e}")))
+}
+
+/// The HTTP client a `clickhouse::Client` sends through, HTTPS on `tls`.
+fn http_transport(
+    config: &ClickHouseConfig,
+    tls: Option<Arc<rustls::ClientConfig>>,
+) -> clickhouse::Client {
     let mut connector = HttpConnector::new();
     connector.set_keepalive(Some(TCP_KEEPALIVE));
     connector.set_connect_timeout(Some(config.connect_timeout()));
@@ -313,21 +322,16 @@ fn http_transport(config: &ClickHouseConfig) -> Result<clickhouse::Client> {
     // hyper-util evicts idle connections only when the pool has a timer.
     pool.pool_timer(TokioTimer::new())
         .pool_idle_timeout(POOL_IDLE_TIMEOUT);
-    if !config.tls {
+    let Some(tls) = tls else {
         let connector = AtEndpoint {
             endpoint,
             inner: connector,
         };
-        return Ok(clickhouse::Client::with_http_client(pool.build(connector)));
-    }
+        return clickhouse::Client::with_http_client(pool.build(connector));
+    };
     connector.enforce_http(false);
     let https = HttpsConnectorBuilder::new()
-        .with_provider_and_native_roots(rustls::crypto::aws_lc_rs::default_provider())
-        .map_err(|e| {
-            ClickHouseError::Connection(format!(
-                "no CA certificate could be read from the system trust store: {e}"
-            ))
-        })?
+        .with_tls_config(Arc::unwrap_or_clone(tls))
         .https_only()
         .enable_http1()
         .wrap_connector(connector);
@@ -335,7 +339,7 @@ fn http_transport(config: &ClickHouseConfig) -> Result<clickhouse::Client> {
         endpoint,
         inner: https,
     };
-    Ok(clickhouse::Client::with_http_client(pool.build(https)))
+    clickhouse::Client::with_http_client(pool.build(https))
 }
 
 /// Connection-pool statistics for the `clickhouse_pool_*` gauges.
@@ -359,19 +363,25 @@ pub struct PoolStats {
 ///
 /// # Errors
 ///
-/// Returns an error if the config has no hosts, names the native transport,
-/// or has TLS on and no CA certificate can be read from the system trust store.
+/// Returns an error if the config has no hosts, or has TLS on and its TLS
+/// section can't be built: a CA or certificate file that can't be read, or a
+/// trust store with nothing in it.
 pub fn build_client(config: &ClickHouseConfig) -> Result<ChClient> {
     use super::config::Transport;
 
     let endpoint = config
         .primary_endpoint()
         .ok_or_else(|| ClickHouseError::Connection("No ClickHouse hosts configured".into()))?;
+    let tls = if config.tls {
+        Some(client_tls(config)?)
+    } else {
+        None
+    };
 
     let client = match config.transport {
         Transport::Http => {
             let scheme = if config.tls { "https" } else { "http" };
-            let mut c = http_transport(config)?
+            let mut c = http_transport(config, tls)
                 .with_url(format!("{scheme}://{endpoint}"))
                 .with_user(&config.username)
                 .with_database(&config.database);
@@ -380,24 +390,24 @@ pub fn build_client(config: &ClickHouseConfig) -> Result<ChClient> {
             }
             ChClient::Http(c)
         }
-        Transport::Native => ChClient::Native(native_transport(config, &endpoint)),
+        Transport::Native => ChClient::Native(native_transport(config, &endpoint, tls)),
     };
 
     Ok(client)
 }
 
-/// The native-protocol client: the same credentials, database and bounds as
-/// HTTP, every configured host in its failover list, and with TLS on, each
-/// host verified against its own name and the system trust store only, as
-/// HTTPS is.
-fn native_transport(config: &ClickHouseConfig, endpoint: &str) -> TcpClient {
-    let mut client = if config.tls {
-        let mut trust = TlsTrust::default();
-        trust.webpki_roots = false;
+/// The native-protocol client: the same credentials, database, bounds and
+/// TLS config as HTTP, every configured host in its failover list, and with
+/// TLS on, each host verified against its own name.
+fn native_transport(
+    config: &ClickHouseConfig,
+    endpoint: &str,
+    tls: Option<Arc<rustls::ClientConfig>>,
+) -> TcpClient {
+    let mut client = match tls {
         // Its own host as the name makes the client verify each host against its own.
-        TcpClient::new_tls(endpoint, endpoint_host(endpoint)).with_tls_trust(trust)
-    } else {
-        TcpClient::new(endpoint)
+        Some(tls) => TcpClient::new_tls(endpoint, endpoint_host(endpoint)).with_tls_config(tls),
+        None => TcpClient::new(endpoint),
     };
     if config.hosts.len() > 1 {
         let port = config.default_port();
@@ -1633,5 +1643,135 @@ mod tests {
         assert!(text.contains("invalid peer certificate"), "{text}");
         assert!(!text.contains("dns error"), "{text}");
         assert!(!text.contains("Connection refused"), "{text}");
+    }
+
+    // ============================================================
+    // TLS profile, against a loopback HTTPS server
+    // ============================================================
+
+    /// A P-384 CA in a PEM file, and a P-384 leaf for 127.0.0.1 it signed.
+    struct P384Chain {
+        ca_file: tempfile::NamedTempFile,
+        leaf: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    }
+
+    fn p384_chain() -> P384Chain {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let mut ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut ca_file, ca.pem().as_bytes()).unwrap();
+        P384Chain {
+            ca_file,
+            leaf: leaf.der().clone(),
+            key: rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+        }
+    }
+
+    /// An HTTPS server on scalo's `profile` that answers one request with 200,
+    /// returning the group it agreed, or `None` when the handshake failed.
+    fn profile_tls_server(
+        profile: scalo::tls::CryptoProfile,
+        chain: &P384Chain,
+    ) -> (SocketAddr, std::thread::JoinHandle<Option<rustls::NamedGroup>>) {
+        let settings = scalo::tls::ProfileSettings::new(
+            profile,
+            &scalo::tls::TlsProfiles::default(),
+            scalo::tls::KeyShare::default(),
+        );
+        let tls = Arc::new(
+            rustls::ServerConfig::builder_with_provider(settings.provider())
+                .with_protocol_versions(settings.versions())
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut conn = rustls::ServerConnection::new(tls).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).ok()?;
+            }
+            let group = conn
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name);
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = std::io::Read::read(&mut stream, &mut chunk).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .ok()?;
+            group
+        });
+        (addr, server)
+    }
+
+    /// The client takes its profile from `clickhouse.tls`: the group it agrees
+    /// follows the client's profile, and `cnsa2-strict` refuses a P-384 server.
+    #[test_case::test_case("standard", "standard", Some(rustls::NamedGroup::X25519MLKEM768) ; "standard_to_standard")]
+    #[test_case::test_case("cnsa2", "standard", Some(rustls::NamedGroup::MLKEM1024) ; "cnsa2_to_standard")]
+    #[test_case::test_case("cnsa2", "cnsa2", Some(rustls::NamedGroup::MLKEM1024) ; "cnsa2_to_cnsa2")]
+    #[test_case::test_case("cnsa2-strict", "cnsa2", None ; "cnsa2_strict_to_p384_server")]
+    #[tokio::test]
+    async fn the_client_handshakes_on_its_configured_profile(
+        client_profile: &str,
+        server_profile: &str,
+        agreed: Option<rustls::NamedGroup>,
+    ) {
+        let chain = p384_chain();
+        let (addr, server) = profile_tls_server(server_profile.parse().unwrap(), &chain);
+        let mut config = http_config(addr, 2_000, 5_000);
+        config.tls = true;
+        config.client_tls.profile = client_profile.parse().unwrap();
+        config.client_tls.trust = scalo::tls::TrustChoice::Bundle;
+        config.client_tls.ca_paths = vec![chain.ca_file.path().to_path_buf()];
+        let client = ClickHouseQueryClient::new(&config).unwrap();
+
+        let checked = tokio::time::timeout(Duration::from_secs(20), client.health_check())
+            .await
+            .expect("the health check ran past 20 s");
+        let server_saw = tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(server_saw, agreed, "{client_profile} -> {server_profile}");
+        assert_eq!(checked.is_ok(), agreed.is_some(), "{checked:?}");
+    }
+
+    #[test]
+    fn a_ca_file_that_cannot_be_read_fails_the_build() {
+        let mut config = ClickHouseConfig::default();
+        config.tls = true;
+        config.client_tls.trust = scalo::tls::TrustChoice::Bundle;
+        config.client_tls.ca_paths = vec!["/nonexistent/ca.pem".into()];
+
+        let Err(e) = build_client(&config) else {
+            panic!("a missing CA file built a client")
+        };
+
+        let text = e.to_string();
+        assert!(text.contains("clickhouse.tls"), "{text}");
+        assert!(text.contains("/nonexistent/ca.pem"), "{text}");
     }
 }

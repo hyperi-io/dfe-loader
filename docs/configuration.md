@@ -145,12 +145,16 @@ See [clickhouse/insert-formats.md](clickhouse/insert-formats.md).
 
 ### Transport security (TLS, private CAs)
 
-HTTPS verifies the server's certificate and host name against the container's system trust store. A private CA is trusted by adding it to that store, or by pointing `SSL_CERT_FILE` (or `SSL_CERT_DIR`) at a bundle that holds it -- there is no CA path in the loader config and no way to turn verification off.
+HTTPS and native TLS take their settings from scalo's client `tls` section under `clickhouse.tls`: the profile, the trust store and CA files, and a client certificate for mutual TLS. Both verify the server's certificate and host name, and there is no way to turn verification off.
 
 | Setting | Values | Effect |
 |---------|--------|--------|
 | `clickhouse.tls.enabled` | bool | TLS for the connection: HTTPS, or native TLS. When `clickhouse.tls` is absent, a host on 8443/9440 or under `clickhouse.cloud` turns it on |
-| `clickhouse.tls.ca_paths`, `client_cert_path`, `client_key_path`, `skip_verify` and the other `tls` keys | -- | refused at startup: no client reads them |
+| `clickhouse.tls.profile` | `standard` (default), `cnsa2`, `cnsa2-strict` | The scalo TLS profile: versions, suites, key-exchange groups and signatures |
+| `clickhouse.tls.trust`, `ca_paths` | `native` (default), `platform`, `bundle` | Where the server's CA comes from. A private CA is `trust: bundle` with `ca_paths` |
+| `clickhouse.tls.client_cert_path`, `client_key_path`, `pin_sha256`, `key_share` | -- | As scalo's client `tls` section |
+| `clickhouse.tls.server_name`, `skip_verify` | -- | refused at startup: the host in `clickhouse.hosts` is the name checked |
+| `clickhouse.allow_insecure_transport` | bool, default `false` | Lets a host off loopback run without TLS in production. Without it, production refuses that config at startup |
 
 See [clickhouse/tls.md](clickhouse/tls.md).
 

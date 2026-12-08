@@ -61,6 +61,7 @@
         "insert_format": "rowbinary",
         "tables": [],
         "tls": null,
+        "allow_insecure_transport": false,
         "connect_timeout_ms": 5000,
         "request_timeout_ms": 60000,
         "insert_timeout_ms": 60000
@@ -1009,6 +1010,11 @@
             }
           ],
           "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "Let the loader reach a host off loopback without TLS in production.\nDefault `false`: production refuses it at startup.",
+          "type": "boolean",
+          "default": false
         },
         "connect_timeout_ms": {
           "description": "Bound on opening a TCP connection to `ClickHouse`, in milliseconds.",
