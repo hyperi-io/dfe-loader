@@ -282,32 +282,43 @@ fn mechanisms_with_no_wiring_are_rejected() {
 // ClickHouse TLS
 // ============================================================================
 
-/// Only `clickhouse.tls.enabled` reaches the client. The other fields were
-/// accepted and dropped, so a private-CA bundle or skip_verify read as applied.
+/// Every key of scalo's client `tls` section reaches the client. `skip_verify`
+/// and `server_name` have no reader, and settings with TLS off would run
+/// without it, so all three fail the load naming the key.
 #[test]
-fn clickhouse_tls_fields_with_no_reader_are_rejected() {
-    for (label, tls) in [
+fn clickhouse_tls_reaches_the_client_and_refuses_what_it_cannot_apply() {
+    let client = |client: scalo::tls_config::ClientTlsConfig| TlsConfig {
+        enabled: true,
+        client,
+        ..TlsConfig::default()
+    };
+    for (label, tls, refused) in [
+        ("enabled", client(Default::default()), None),
         (
             "ca_paths",
-            TlsConfig {
-                enabled: true,
-                client: scalo::tls_config::ClientTlsConfig {
-                    ca_paths: vec!["/certs/ca.pem".into()],
-                    ..Default::default()
-                },
-                ..TlsConfig::default()
-            },
+            client(scalo::tls_config::ClientTlsConfig {
+                trust: scalo::tls_config::TrustChoice::Bundle,
+                ca_paths: vec!["/certs/ca.pem".into()],
+                ..Default::default()
+            }),
+            None,
+        ),
+        (
+            "profile",
+            client(scalo::tls_config::ClientTlsConfig {
+                profile: scalo::tls::CryptoProfile::Cnsa2,
+                ..Default::default()
+            }),
+            None,
         ),
         (
             "client_cert_path",
-            TlsConfig {
-                enabled: true,
-                client: scalo::tls_config::ClientTlsConfig {
-                    client_cert_path: Some("/certs/client.pem".into()),
-                    ..Default::default()
-                },
-                ..TlsConfig::default()
-            },
+            client(scalo::tls_config::ClientTlsConfig {
+                client_cert_path: Some("/certs/client.pem".into()),
+                client_key_path: Some("/certs/client.key".into()),
+                ..Default::default()
+            }),
+            None,
         ),
         (
             "skip_verify",
@@ -316,26 +327,81 @@ fn clickhouse_tls_fields_with_no_reader_are_rejected() {
                 skip_verify: true,
                 ..TlsConfig::default()
             },
+            Some("clickhouse.tls.skip_verify"),
+        ),
+        (
+            "server_name",
+            client(scalo::tls_config::ClientTlsConfig {
+                server_name: Some("ch.internal".into()),
+                ..Default::default()
+            }),
+            Some("clickhouse.tls.server_name"),
+        ),
+        (
+            "profile with TLS off",
+            TlsConfig {
+                client: scalo::tls_config::ClientTlsConfig {
+                    profile: scalo::tls::CryptoProfile::Cnsa2,
+                    ..Default::default()
+                },
+                ..TlsConfig::default()
+            },
+            Some("clickhouse.tls.enabled off"),
         ),
     ] {
         let mut config = Config::default();
         config.clickhouse.tls = Some(tls);
-        let err = config.validate().expect_err("must fail").to_string();
+        match (config.validate(), refused) {
+            (Ok(()), None) => {}
+            (Err(e), Some(needle)) => {
+                let err = e.to_string();
+                assert!(
+                    err.contains(needle),
+                    "{label}: expected {needle}, got: {err}"
+                );
+            }
+            (result, _) => panic!("{label}: {result:?}, expected refused: {refused:?}"),
+        }
+    }
+}
+
+/// A host off loopback without TLS is refused in production and allowed in
+/// development, on either protocol, unless `allow_insecure_transport` opts in.
+#[test]
+fn clickhouse_without_tls_is_refused_off_loopback_in_production() {
+    let with = |hosts: &[&str], tls: bool, opted_in: bool| {
+        let mut config = Config::default();
+        config.clickhouse.hosts = hosts.iter().map(ToString::to_string).collect();
+        config.clickhouse.tls = Some(TlsConfig {
+            enabled: tls,
+            ..TlsConfig::default()
+        });
+        config.clickhouse.allow_insecure_transport = opted_in;
+        config.clickhouse
+    };
+    let refused = |clickhouse: dfe_loader::config::ClickHouseConfig, production| {
+        let result = clickhouse.check_transport(production);
+        if let Err(e) = &result {
+            let err = e.to_string();
+            assert!(err.contains("not permitted in production"), "{err}");
+            assert!(err.contains("allow_insecure_transport"), "{err}");
+        }
+        result.is_err()
+    };
+    let remote = ["ch.internal:8123"];
+
+    assert!(refused(with(&remote, false, false), true));
+    assert!(!refused(with(&remote, false, false), false));
+    assert!(!refused(with(&["ch.internal:8443"], true, false), true));
+    assert!(!refused(with(&remote, false, true), true));
+    for loopback in ["localhost:8123", "127.0.0.1:9000", "[::1]:8123"] {
         assert!(
-            err.contains(&format!("clickhouse.tls.{label}")),
-            "expected clickhouse.tls.{label} to be named as unread, got: {err}"
+            !refused(with(&[loopback], false, false), true),
+            "{loopback}"
         );
     }
-
-    // enabled on its own is honoured and must stay accepted.
-    let mut config = Config::default();
-    config.clickhouse.tls = Some(TlsConfig {
-        enabled: true,
-        ..TlsConfig::default()
-    });
-    config
-        .validate()
-        .expect("clickhouse.tls.enabled alone is honoured");
+    let mixed = ["127.0.0.1:9000", "ch-2.internal:9000"];
+    assert!(refused(with(&mixed, false, false), true));
 }
 
 /// Every TLS key the `tls` section replaced fails the load, naming the key to

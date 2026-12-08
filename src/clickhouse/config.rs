@@ -148,6 +148,10 @@ pub struct ClickHouseConfig {
     #[serde(default)]
     pub tls: bool,
 
+    /// The client TLS section: profile, trust and CA files, read when `tls` is on.
+    #[serde(default)]
+    pub client_tls: scalo::tls_config::ClientTlsConfig,
+
     /// Bound on opening a TCP connection to `ClickHouse`, in milliseconds.
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_ms: u64,
@@ -239,6 +243,7 @@ impl Default for ClickHouseConfig {
             username: "default".to_string(),
             password: SensitiveString::default(),
             tls: false,
+            client_tls: scalo::tls_config::ClientTlsConfig::default(),
             connect_timeout_ms: default_connect_timeout(),
             request_timeout_ms: default_request_timeout(),
             insert_timeout_ms: default_insert_timeout(),

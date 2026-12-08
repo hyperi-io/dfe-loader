@@ -192,6 +192,9 @@ pub struct ClickHouseConfig {
     pub insert_format: crate::clickhouse::InsertFormat,
     pub tables: Vec<String>,
     pub tls: Option<TlsConfig>,
+    /// Let the loader reach a host off loopback without TLS in production.
+    /// Default `false`: production refuses it at startup.
+    pub allow_insecure_transport: bool,
     /// Bound on opening a TCP connection to `ClickHouse`, in milliseconds.
     pub connect_timeout_ms: u64,
     /// Starting bound on a query, which doubles after each timed-out query up to
@@ -214,11 +217,61 @@ impl Default for ClickHouseConfig {
             insert_format: crate::clickhouse::InsertFormat::default(),
             tables: Vec::new(),
             tls: None,
+            allow_insecure_transport: false,
             connect_timeout_ms: crate::clickhouse::config::default_connect_timeout(),
             request_timeout_ms: crate::clickhouse::config::default_request_timeout(),
             insert_timeout_ms: crate::clickhouse::config::default_insert_timeout(),
         }
     }
+}
+
+impl ClickHouseConfig {
+    /// Whether the connection runs TLS: `tls.enabled`, or with no `tls`
+    /// section, whether a host looks like a TLS-only endpoint.
+    #[must_use]
+    pub fn tls_enabled(&self) -> bool {
+        match self.tls.as_ref() {
+            Some(tls) => tls.enabled,
+            None => self
+                .hosts
+                .iter()
+                .any(|host| crate::clickhouse::host_implies_tls(host)),
+        }
+    }
+
+    /// Refuse a connection without TLS to a host off loopback when
+    /// `is_production`, unless `allow_insecure_transport` opts in.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Config`] naming the first such host.
+    pub fn check_transport(&self, is_production: bool) -> Result<()> {
+        if !is_production || self.allow_insecure_transport || self.tls_enabled() {
+            return Ok(());
+        }
+        match self.hosts.iter().find(|host| !is_loopback_host(host)) {
+            Some(host) => Err(crate::Error::Config(format!(
+                "clickhouse: {host} without TLS sends rows and the password unencrypted, which \
+                 is not permitted in production -- set clickhouse.tls.enabled, or set \
+                 clickhouse.allow_insecure_transport to opt in (e.g. mesh-encrypted in-cluster \
+                 traffic)"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether `host` (`host`, `host:port`, `[v6]:port` or an IP) is a loopback
+/// address or `localhost`, so traffic to it never leaves the machine.
+fn is_loopback_host(host: &str) -> bool {
+    if let Ok(addr) = host.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    name.eq_ignore_ascii_case("localhost")
 }
 
 impl From<&ClickHouseConfig> for crate::clickhouse::ClickHouseConfig {
@@ -228,17 +281,6 @@ impl From<&ClickHouseConfig> for crate::clickhouse::ClickHouseConfig {
             "native" => crate::clickhouse::Transport::Native,
             _ => crate::clickhouse::Transport::Http,
         };
-        // Explicit tls config wins; when unset (None), auto-detect a secure
-        // endpoint from the host so bare cloud configs still connect over TLS.
-        // Mirrors dfe-hunt-runner's `secure` sentinel (None -> auto-detect).
-        let tls = match cfg.tls.as_ref() {
-            Some(t) => t.enabled,
-            None => cfg
-                .hosts
-                .iter()
-                .any(|h| crate::clickhouse::host_implies_tls(h)),
-        };
-
         crate::clickhouse::ClickHouseConfig {
             hosts: cfg.hosts.clone(),
             transport,
@@ -246,7 +288,12 @@ impl From<&ClickHouseConfig> for crate::clickhouse::ClickHouseConfig {
             database: cfg.database.clone(),
             username: cfg.username.clone(),
             password: cfg.password.clone(),
-            tls,
+            tls: cfg.tls_enabled(),
+            client_tls: cfg
+                .tls
+                .as_ref()
+                .map(|tls| tls.client.clone())
+                .unwrap_or_default(),
             connect_timeout_ms: cfg.connect_timeout_ms,
             request_timeout_ms: cfg.request_timeout_ms,
             insert_timeout_ms: cfg.insert_timeout_ms,
@@ -655,34 +702,32 @@ impl Config {
                 )));
             }
         }
-        // Of the borrowed Kafka TlsConfig shape only `enabled` reaches a client.
         if let Some(ref tls) = self.clickhouse.tls {
-            let unset = scalo::tls_config::ClientTlsConfig::default();
-            let client = &tls.client;
-            let ignored: Vec<&str> = [
-                ("profile", client.profile != unset.profile),
-                ("trust", client.trust != unset.trust),
-                ("ca_paths", !client.ca_paths.is_empty()),
-                ("client_cert_path", client.client_cert_path.is_some()),
-                ("client_key_path", client.client_key_path.is_some()),
-                ("pin_sha256", !client.pin_sha256.is_empty()),
-                ("server_name", client.server_name.is_some()),
-                ("key_share", client.key_share != unset.key_share),
+            let unread: Vec<&str> = [
+                ("server_name", tls.client.server_name.is_some()),
                 ("skip_verify", tls.skip_verify),
             ]
             .into_iter()
             .filter_map(|(name, set)| set.then_some(name))
             .collect();
-            if !ignored.is_empty() {
+            if !unread.is_empty() {
                 return Err(crate::Error::Config(format!(
-                    "clickhouse.tls.{} reaches no ClickHouse client -- only \
-                     clickhouse.tls.enabled is honoured (it selects the https scheme, \
-                     verified against the system trust store). Mount a private CA into \
-                     the container's trust store instead.",
-                    ignored.join(", clickhouse.tls.")
+                    "clickhouse.tls.{} reaches no ClickHouse client -- the host in \
+                     clickhouse.hosts is the name checked, and the certificate is always \
+                     verified. Trust a private CA with clickhouse.tls.ca_paths.",
+                    unread.join(", clickhouse.tls.")
                 )));
             }
+            if !tls.enabled && tls.client != scalo::tls_config::ClientTlsConfig::default() {
+                return Err(crate::Error::Config(
+                    "clickhouse.tls sets client TLS settings with clickhouse.tls.enabled off, \
+                     so the connection would run without TLS -- set clickhouse.tls.enabled"
+                        .into(),
+                ));
+            }
         }
+        self.clickhouse
+            .check_transport(scalo::env::is_production())?;
         match self.clickhouse.protocol.to_lowercase().as_str() {
             "http" | "native" => {}
             other => {

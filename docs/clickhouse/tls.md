@@ -10,9 +10,7 @@
 
 # TLS and private CAs
 
-With TLS on the loader speaks HTTPS (`clickhouse.protocol: http`, usually 8443) or native TLS (`native`, usually 9440), and either verifies the server's certificate and host name against the container's system trust store. Native TLS trusts the system store alone, not a compiled-in root bundle, so both protocols accept the same servers.
-
-Turning TLS on is one key, and trust comes from the system store alone, so a private CA is added there rather than set in config.
+With TLS on the loader speaks HTTPS (`clickhouse.protocol: http`, usually 8443) or native TLS (`native`, usually 9440). Both build one client config from scalo's client `tls` section under `clickhouse.tls`, so both protocols offer the same profile and accept the same servers. The section's keys and the profiles are scalo's: [TLS profiles](https://github.com/hyperi-io/scalo-rs/blob/main/docs/tls-profiles.md) and [client trust](https://github.com/hyperi-io/scalo-rs/blob/main/docs/api/tls.md).
 
 ```mermaid
 ---
@@ -65,14 +63,14 @@ config:
 ---
 flowchart TB
     accTitle: L4 Detail -- TLS trust
-    accDescr: clickhouse.tls.enabled turns TLS on. The system trust store, the image bundle or the file SSL_CERT_FILE or SSL_CERT_DIR names, supplies the CA certificates. The loader verifies the server's certificate chain and host name against them before it opens HTTPS or native TLS to ClickHouse.
+    accDescr: clickhouse.tls.enabled turns TLS on. The system trust store or the ca_paths files supply the CA certificates. The loader verifies the server's certificate chain and host name against them, on the clickhouse.tls profile, before it opens HTTPS or native TLS to ClickHouse.
 
     subgraph tls["TLS to ClickHouse"]
         direction TB
         subgraph R1["1 Verify"]
             direction LR
             enabled("<b>clickhouse.tls.enabled</b>")
-            store("<b>System trust store</b>")
+            store("<b>Trust store<br/>or ca_paths</b>")
             verify("<b>Verify chain<br/>and host name</b>")
             enabled -->|on| verify
             store -->|CA certs| verify
@@ -105,36 +103,41 @@ flowchart TB
   style R2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail -- TLS trust. The store is the image bundle, or what `SSL_CERT_FILE` or `SSL_CERT_DIR` names.* Up: [ClickHouse insert layer](README.md).
+*Figure 1. L4 Detail -- TLS trust. The store is the system trust store, or the `ca_paths` files with `trust: bundle`.* Up: [ClickHouse insert layer](README.md).
 
 | Setting | Effect |
 |---------|--------|
 | `clickhouse.tls.enabled` | TLS for the connection: HTTPS, or native TLS |
 | `clickhouse.tls` absent | TLS turns on for a host on 8443 or 9440, or under `clickhouse.cloud` |
+| `clickhouse.tls.profile` | `standard` (default) or `cnsa2` |
+| `clickhouse.tls.trust`, `ca_paths` | `native` (default) trusts the system store, `bundle` the CA files alone |
+| `clickhouse.tls.client_cert_path`, `client_key_path` | A client certificate, for a server that asks for one |
+| `clickhouse.allow_insecure_transport` | Lets a host off loopback run without TLS in production |
+
+A host off loopback without TLS is refused at startup in production (`APP_ENV=production`) unless `clickhouse.allow_insecure_transport` is set. In development it runs as configured.
+
+`cnsa2` agrees with a ClickHouse that offers ML-KEM-1024, SecP384r1MLKEM1024 or P-384, and accepts only ECDSA P-384 and ML-DSA-87 signatures. So `cnsa2` fails against a ClickHouse on an RSA or P-256 certificate, as public CAs issue.
 
 The SNI name and the name checked against the certificate are the host in `clickhouse.hosts`, so connect by a name (or IP) the certificate lists.
 
 ## Private / internal CAs
 
-A private CA is trusted the way the system trusts it: add it to the image's trust store, or point `SSL_CERT_FILE` at a PEM bundle that holds it (`SSL_CERT_DIR` at a directory of them). Either variable replaces the platform store rather than adding to it, so a bundle that must trust public CAs as well has to hold them.
+A private CA is `trust: bundle` with `ca_paths`, which trusts the files alone. With `trust: native` the CA files are trusted beside the system store, which honours `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 
-A trust store with no readable CA certificate fails the client at startup instead of connecting unverified.
+Every file is read at startup, so a missing CA file or a key that does not match its certificate fails the client before it connects. `skip_verify` and `server_name` are refused by `config-check` and at startup: verification is always on, and the host in `clickhouse.hosts` is the name checked.
 
-`clickhouse.tls.ca_paths`, `client_cert_path`, `client_key_path`, `skip_verify` and the other `tls` keys are refused by `config-check` and at startup: no client reads them. There is no skip-verify mode and no client-certificate (mTLS) auth.
-
-A private-CA cluster:
+A private-CA cluster on the `cnsa2` profile:
 
 ```yaml
 clickhouse:
   protocol: http
   tls:
     enabled: true
+    profile: cnsa2
+    trust: bundle
+    ca_paths: [/etc/dfe/clickhouse-ca.pem]
   hosts:
     - clickhouse.example.internal:8443
-```
-
-```text
-SSL_CERT_FILE=/etc/dfe/ca-bundle.pem   # the private CA plus any public roots still needed
 ```
 
 The CA bundle is non-secret and is distributed with the deployment. Keep the cluster password in a Secret, never in committed config: the chart fills `DFE_LOADER__CLICKHOUSE__PASSWORD` from the `clickhouse-password` key the deployment contract declares (`Config::secrets` in `src/config/loader.rs`). See [../configuration.md](../configuration.md) for the cascade.
