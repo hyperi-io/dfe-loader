@@ -99,8 +99,13 @@ pub struct GrpcConfig {
 
     /// TLS for `listen`: scalo's server `tls` section, with its profile,
     /// certificate, key, client CAs and `client_auth`. Unset, the listener
-    /// serves plaintext.
+    /// serves plaintext, which production refuses off loopback unless
+    /// `allow_insecure_transport` is set.
     pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
+
+    /// Let `listen` serve plaintext off loopback in production, for in-cluster
+    /// traffic a mesh already encrypts. Default `false`.
+    pub allow_insecure_transport: bool,
 
     /// Receive buffer size (messages buffered from incoming RPCs).
     pub recv_buffer_size: usize,
@@ -148,6 +153,7 @@ impl Default for GrpcConfig {
         Self {
             listen: Some("0.0.0.0:6000".to_string()),
             listen_tls: None,
+            allow_insecure_transport: false,
             recv_buffer_size: 10_000,
             recv_timeout_ms: 100,
             max_message_size: 16 * 1024 * 1024,

@@ -37,6 +37,7 @@
       "default": {
         "listen": "0.0.0.0:6000",
         "listen_tls": null,
+        "allow_insecure_transport": false,
         "recv_buffer_size": 10000,
         "recv_timeout_ms": 100,
         "max_message_size": 16777216,
@@ -795,7 +796,7 @@
           "default": "0.0.0.0:6000"
         },
         "listen_tls": {
-          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext.",
+          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext, which production refuses off loopback unless\n`allow_insecure_transport` is set.",
           "anyOf": [
             {
               "$ref": "#/$defs/ServerTlsConfig"
@@ -805,6 +806,11 @@
             }
           ],
           "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "Let `listen` serve plaintext off loopback in production, for in-cluster\ntraffic a mesh already encrypts. Default `false`.",
+          "type": "boolean",
+          "default": false
         },
         "recv_buffer_size": {
           "description": "Receive buffer size (messages buffered from incoming RPCs).",
