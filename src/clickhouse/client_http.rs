@@ -299,14 +299,43 @@ where
     }
 }
 
-/// The rustls config `clickhouse.tls` names: scalo's profile, trust and CA
-/// files, with every file read now so a bad one fails startup.
+/// The rustls config [`client_tls_settings`] names, with every file read now
+/// so a bad one fails startup.
 fn client_tls(config: &ClickHouseConfig) -> Result<Arc<rustls::ClientConfig>> {
-    config
-        .client_tls
-        .client_tls()
+    client_tls_settings(config)
         .and_then(|tls| scalo::tls::build_client_tls(&tls))
         .map_err(|e| ClickHouseError::Connection(format!("clickhouse.tls: {e}")))
+}
+
+/// What a ClickHouse Cloud endpoint needs beyond `cnsa2`.
+fn clickhouse_cloud_exception() -> scalo::tls::TlsException {
+    scalo::tls::TlsException::new(
+        "clickhouse-cloud",
+        "ClickHouse Cloud serves a public CA chain on RSA and offers only X25519 and P-256 \
+         key exchange",
+    )
+    .signatures(["public_pki"])
+    .groups(["x25519"])
+}
+
+/// scalo's client `tls` section from `clickhouse.tls`, named for the
+/// exception's startup log. It takes [`clickhouse_cloud_exception`] only when
+/// every host is a ClickHouse Cloud service and the section names no
+/// exception of its own, so an in-cluster host never runs it.
+fn client_tls_settings(
+    config: &ClickHouseConfig,
+) -> std::result::Result<scalo::tls::ClientTls, scalo::tls::TlsError> {
+    let mut tls = config.client_tls.client_tls()?;
+    let every_host_is_cloud = !config.hosts.is_empty()
+        && config
+            .hosts
+            .iter()
+            .all(|host| super::config::is_clickhouse_cloud_host(host));
+    if every_host_is_cloud && tls.exception.is_none() && tls.profile.takes_exceptions() {
+        tls = tls.with_exception(clickhouse_cloud_exception());
+    }
+    let endpoint = config.primary_endpoint().unwrap_or_default();
+    Ok(tls.with_connection(&format!("clickhouse {endpoint}")))
 }
 
 /// The HTTP client a `clickhouse::Client` sends through, HTTPS on `tls`.
@@ -1567,12 +1596,15 @@ mod tests {
             .to_string()
     }
 
-    /// A TLS server whose certificate no trust store holds, so a verifying
-    /// client refuses it mid-handshake.
+    /// A TLS server whose P-384 certificate no trust store holds, so a
+    /// verifying client refuses it mid-handshake.
     fn self_signed_tls_server() -> SocketAddr {
-        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-        let key =
-            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .self_signed(&signing_key)
+            .unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
         let tls = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
@@ -1580,7 +1612,7 @@ mod tests {
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![certified.cert.der().clone()], key.into())
+            .with_single_cert(vec![cert.der().clone()], key.into())
             .unwrap(),
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1649,55 +1681,71 @@ mod tests {
     // TLS profile, against a loopback HTTPS server
     // ============================================================
 
-    /// A P-384 CA in a PEM file, and a P-384 leaf for 127.0.0.1 it signed.
-    struct P384Chain {
+    /// A CA in a PEM file, and a leaf for 127.0.0.1 it signed, both on `alg`.
+    struct TestChain {
         ca_file: tempfile::NamedTempFile,
         leaf: rustls::pki_types::CertificateDer<'static>,
         key: rustls::pki_types::PrivateKeyDer<'static>,
     }
 
-    fn p384_chain() -> P384Chain {
-        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    fn test_chain(alg: &'static rcgen::SignatureAlgorithm) -> TestChain {
+        let ca_key = rcgen::KeyPair::generate_for(alg).unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = ca_params.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::new(ca_params, ca_key);
-        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(alg).unwrap();
         let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
             .unwrap()
             .signed_by(&leaf_key, &issuer)
             .unwrap();
         let mut ca_file = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut ca_file, ca.pem().as_bytes()).unwrap();
-        P384Chain {
+        TestChain {
             ca_file,
             leaf: leaf.der().clone(),
             key: rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
         }
     }
 
-    /// An HTTPS server on scalo's `profile` that answers one request with 200,
-    /// returning the group it agreed, or `None` when the handshake failed.
-    fn profile_tls_server(
+    /// A server config on scalo's `profile`, presenting `chain`'s leaf.
+    fn profile_server_config(
         profile: scalo::tls::CryptoProfile,
-        chain: &P384Chain,
+        chain: &TestChain,
+    ) -> rustls::ServerConfig {
+        let settings = scalo::tls::ProfileSettings::new(profile, scalo::tls::KeyShare::default());
+        rustls::ServerConfig::builder_with_provider(settings.provider())
+            .with_protocol_versions(&settings.versions())
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
+            .unwrap()
+    }
+
+    /// A TLS 1.3 server config that agrees X25519 alone, as ClickHouse Cloud
+    /// does, presenting `chain`'s leaf.
+    fn x25519_server_config(chain: &TestChain) -> rustls::ServerConfig {
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
+            .unwrap()
+    }
+
+    /// An HTTPS server on `tls` that answers one request with 200, returning
+    /// the group it agreed, or `None` when the handshake failed.
+    fn tls_server(
+        tls: rustls::ServerConfig,
     ) -> (
         SocketAddr,
         std::thread::JoinHandle<Option<rustls::NamedGroup>>,
     ) {
-        let settings = scalo::tls::ProfileSettings::new(
-            profile,
-            &scalo::tls::TlsProfiles::default(),
-            scalo::tls::KeyShare::default(),
-        );
-        let tls = Arc::new(
-            rustls::ServerConfig::builder_with_provider(settings.provider())
-                .with_protocol_versions(settings.versions())
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
-                .unwrap(),
-        );
+        let tls = Arc::new(tls);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1730,22 +1778,45 @@ mod tests {
         (addr, server)
     }
 
-    /// The client takes its profile from `clickhouse.tls`: the group it agrees
-    /// follows the client's profile.
-    #[test_case::test_case("standard", "standard", rustls::NamedGroup::X25519MLKEM768 ; "standard_to_standard")]
-    #[test_case::test_case("cnsa2", "standard", rustls::NamedGroup::MLKEM1024 ; "cnsa2_to_standard")]
-    #[test_case::test_case("cnsa2", "cnsa2", rustls::NamedGroup::MLKEM1024 ; "cnsa2_to_cnsa2")]
+    /// The servers the client is tried against.
+    #[derive(Debug, Clone, Copy)]
+    enum Server {
+        /// scalo's `cnsa2`, on a P-384 chain.
+        Cnsa2,
+        /// TLS 1.3 on X25519 alone, on a P-256 chain: what ClickHouse Cloud
+        /// offers, on an ECDSA chain in place of its RSA one.
+        X25519OnP256,
+    }
+
+    /// The client runs `cnsa2` widened by `clickhouse.tls.exception`: it
+    /// reaches an X25519-only server on a P-256 chain only through the
+    /// ClickHouse Cloud exception, and a `cnsa2` server on ML-KEM-1024.
+    #[test_case::test_case(Server::Cnsa2, None, Some(rustls::NamedGroup::MLKEM1024) ; "cnsa2_server")]
+    #[test_case::test_case(Server::Cnsa2, Some(clickhouse_cloud_exception()), Some(rustls::NamedGroup::MLKEM1024) ; "cnsa2_server_through_the_cloud_exception")]
+    #[test_case::test_case(Server::X25519OnP256, None, None ; "x25519_p256_server_without_an_exception")]
+    #[test_case::test_case(Server::X25519OnP256, Some(clickhouse_cloud_exception()), Some(rustls::NamedGroup::X25519) ; "x25519_p256_server_through_the_cloud_exception")]
     #[tokio::test]
-    async fn the_client_handshakes_on_its_configured_profile(
-        client_profile: &str,
-        server_profile: &str,
-        agreed: rustls::NamedGroup,
+    async fn the_client_handshakes_on_cnsa2_and_its_exception(
+        server: Server,
+        exception: Option<scalo::tls::TlsException>,
+        agreed: Option<rustls::NamedGroup>,
     ) {
-        let chain = p384_chain();
-        let (addr, server) = profile_tls_server(server_profile.parse().unwrap(), &chain);
+        let (chain, tls) = match server {
+            Server::Cnsa2 => {
+                let chain = test_chain(&rcgen::PKCS_ECDSA_P384_SHA384);
+                let tls = profile_server_config(scalo::tls::CryptoProfile::Cnsa2, &chain);
+                (chain, tls)
+            }
+            Server::X25519OnP256 => {
+                let chain = test_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+                let tls = x25519_server_config(&chain);
+                (chain, tls)
+            }
+        };
+        let (addr, handle) = tls_server(tls);
         let mut config = http_config(addr, 2_000, 5_000);
         config.tls = true;
-        config.client_tls.profile = client_profile.parse().unwrap();
+        config.client_tls.exception = exception;
         config.client_tls.trust = scalo::tls::TrustChoice::Bundle;
         config.client_tls.ca_paths = vec![chain.ca_file.path().to_path_buf()];
         let client = ClickHouseQueryClient::new(&config).unwrap();
@@ -1753,16 +1824,49 @@ mod tests {
         let checked = tokio::time::timeout(Duration::from_secs(20), client.health_check())
             .await
             .expect("the health check ran past 20 s");
-        let server_saw = tokio::task::spawn_blocking(move || server.join().unwrap())
+        let server_saw = tokio::task::spawn_blocking(move || handle.join().unwrap())
             .await
             .unwrap();
 
+        assert_eq!(server_saw, agreed, "{server:?}");
+        assert_eq!(checked.is_ok(), agreed.is_some(), "{server:?}: {checked:?}");
+    }
+
+    /// The ClickHouse Cloud exception reaches a config whose every host is a
+    /// ClickHouse Cloud service and that names no exception, and no other.
+    #[test_case::test_case(&["a1.us-west-2.aws.clickhouse.cloud:8443"], None, "cnsa2", Some("clickhouse-cloud") ; "cloud")]
+    #[test_case::test_case(&["a1.us-west-2.aws.clickhouse.cloud:9440", "a2.us-west-2.aws.clickhouse.cloud:9440"], None, "cnsa2", Some("clickhouse-cloud") ; "cloud_failover")]
+    #[test_case::test_case(&["a1.us-west-2.aws.clickhouse.cloud:9440", "clickhouse.dfe.svc:9440"], None, "cnsa2", None ; "cloud_beside_in_cluster")]
+    #[test_case::test_case(&["clickhouse.dfe.svc:8443"], None, "cnsa2", None ; "in_cluster")]
+    #[test_case::test_case(&["a1.us-west-2.aws.clickhouse.cloud:8443"], Some("operator-ca"), "cnsa2", Some("operator-ca") ; "a_configured_exception_wins")]
+    #[test_case::test_case(&["a1.us-west-2.aws.clickhouse.cloud:8443"], None, "cnsa2-strict", None ; "strict_takes_none")]
+    fn the_cloud_exception_reaches_only_clickhouse_cloud(
+        hosts: &[&str],
+        configured: Option<&str>,
+        profile: &str,
+        want: Option<&str>,
+    ) {
+        let mut config = ClickHouseConfig {
+            hosts: hosts.iter().map(ToString::to_string).collect(),
+            tls: true,
+            ..Default::default()
+        };
+        config.client_tls.profile = profile.parse().unwrap();
+        config.client_tls.exception = configured.map(|name| {
+            scalo::tls::TlsException::new(name, "the operator's CA signs with RSA")
+                .signatures(["public_pki"])
+        });
+
+        let tls = client_tls_settings(&config).unwrap();
+
         assert_eq!(
-            server_saw,
-            Some(agreed),
-            "{client_profile} -> {server_profile}"
+            tls.exception.as_ref().map(scalo::tls::TlsException::name),
+            want
         );
-        assert!(checked.is_ok(), "{checked:?}");
+        assert_eq!(
+            tls.connection.as_deref(),
+            Some(format!("clickhouse {}", hosts[0]).as_str())
+        );
     }
 
     #[test]

@@ -306,7 +306,21 @@ fn clickhouse_tls_reaches_the_client_and_refuses_what_it_cannot_apply() {
         (
             "profile",
             client(scalo::tls_config::ClientTlsConfig {
-                profile: scalo::tls::CryptoProfile::Cnsa2,
+                profile: scalo::tls::CryptoProfile::Cnsa2Strict,
+                ..Default::default()
+            }),
+            None,
+        ),
+        (
+            "exception",
+            client(scalo::tls_config::ClientTlsConfig {
+                exception: Some(
+                    scalo::tls::TlsException::new(
+                        "operator-ca",
+                        "the operator's CA signs with RSA",
+                    )
+                    .signatures(["public_pki"]),
+                ),
                 ..Default::default()
             }),
             None,
@@ -341,7 +355,7 @@ fn clickhouse_tls_reaches_the_client_and_refuses_what_it_cannot_apply() {
             "profile with TLS off",
             TlsConfig {
                 client: scalo::tls_config::ClientTlsConfig {
-                    profile: scalo::tls::CryptoProfile::Cnsa2,
+                    profile: scalo::tls::CryptoProfile::Cnsa2Strict,
                     ..Default::default()
                 },
                 ..TlsConfig::default()

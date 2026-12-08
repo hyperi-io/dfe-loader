@@ -50,7 +50,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -4513,9 +4512,9 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.70"
+version = "2.14.73"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f15befcebe1e0e68dfd5399800dbfcf83401a3b9463e4745b7fec828b529ad27"
+checksum = "12691383d399ed9b575049fde9588cc6bee2f1da7fcae3432d935f31e793d944"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -4534,6 +4533,7 @@ dependencies = [
  "grippo",
  "hkdf",
  "http",
+ "httpdate",
  "hyper-util",
  "jiff",
  "libc",
@@ -4559,6 +4559,7 @@ dependencies = [
  "rdkafka",
  "reqwest 0.13.5",
  "rmpv",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
@@ -5148,7 +5149,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

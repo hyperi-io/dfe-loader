@@ -109,14 +109,17 @@ flowchart TB
 |---------|--------|
 | `clickhouse.tls.enabled` | TLS for the connection: HTTPS, or native TLS |
 | `clickhouse.tls` absent | TLS turns on for a host on 8443 or 9440, or under `clickhouse.cloud` |
-| `clickhouse.tls.profile` | `standard` (default) or `cnsa2` |
+| `clickhouse.tls.profile` | `cnsa2` (default) or `cnsa2-strict` |
+| `clickhouse.tls.exception` | What the connection adds to `cnsa2` for a server that can't meet it, with a `name` and a `reason` |
 | `clickhouse.tls.trust`, `ca_paths` | `native` (default) trusts the system store, `bundle` the CA files alone |
 | `clickhouse.tls.client_cert_path`, `client_key_path` | A client certificate, for a server that asks for one |
 | `clickhouse.allow_insecure_transport` | Lets a host off loopback run without TLS in production |
 
 A host off loopback without TLS is refused at startup in production (`APP_ENV=production`) unless `clickhouse.allow_insecure_transport` is set. In development it runs as configured.
 
-`cnsa2` agrees with a ClickHouse that offers ML-KEM-1024, SecP384r1MLKEM1024 or P-384, and accepts only ECDSA P-384 and ML-DSA-87 signatures. So `cnsa2` fails against a ClickHouse on an RSA or P-256 certificate, as public CAs issue.
+`cnsa2` agrees with a ClickHouse that offers ML-KEM-1024, SecP384r1MLKEM1024 or P-384, and accepts only ECDSA P-384 and ML-DSA-87 signatures. So `cnsa2` fails against a ClickHouse on an RSA or P-256 certificate, as public CAs issue, unless `clickhouse.tls.exception` widens it. The exception's keys are scalo's: [exceptions](https://github.com/hyperi-io/scalo-rs/blob/main/docs/tls-profiles.md#exceptions).
+
+ClickHouse Cloud serves a public CA chain on RSA and offers only X25519 and P-256 key exchange. So when every host in `clickhouse.hosts` is under `clickhouse.cloud` and `clickhouse.tls` names no exception, the loader adds `clickhouse-cloud`, which takes `signatures: public_pki` and `groups: x25519`. A host outside `clickhouse.cloud` never gets it, and an exception in `clickhouse.tls` replaces it. scalo logs the exception in use when the client is built at startup.
 
 The SNI name and the name checked against the certificate are the host in `clickhouse.hosts`, so connect by a name (or IP) the certificate lists.
 

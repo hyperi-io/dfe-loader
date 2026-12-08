@@ -192,6 +192,18 @@ pub fn host_implies_tls(host: &str) -> bool {
         .is_some_and(|port| matches!(port, 8443 | 9440))
 }
 
+/// Whether `host` (`host` or `host:port`) is a ClickHouse Cloud service, a
+/// name under `clickhouse.cloud`.
+#[must_use]
+pub fn is_clickhouse_cloud_host(host: &str) -> bool {
+    const DOMAIN: &str = ".clickhouse.cloud";
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    name.len() > DOMAIN.len()
+        && name
+            .get(name.len() - DOMAIN.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(DOMAIN))
+}
+
 pub(crate) const fn default_connect_timeout() -> u64 {
     5000
 }
@@ -638,6 +650,17 @@ mod tests {
         assert!(!host_implies_tls("localhost:8123"));
         assert!(!host_implies_tls("ch.internal"));
         assert!(!host_implies_tls("clickhouse:9000"));
+    }
+
+    #[test_case::test_case("abc123.us-west-2.aws.clickhouse.cloud:8443", true ; "cloud_with_port")]
+    #[test_case::test_case("ABC123.Clickhouse.Cloud", true ; "cloud_any_case")]
+    #[test_case::test_case("clickhouse.cloud:8443", false ; "the_bare_domain")]
+    #[test_case::test_case("clickhouse.cloud.example.internal:8443", false ; "an_internal_name_holding_it")]
+    #[test_case::test_case("myclickhouse.cloud:9440", false ; "another_domain")]
+    #[test_case::test_case("clickhouse.dfe.svc:8443", false ; "in_cluster")]
+    #[test_case::test_case("[::1]:9440", false ; "loopback")]
+    fn a_clickhouse_cloud_host_is_a_name_under_its_domain(host: &str, cloud: bool) {
+        assert_eq!(is_clickhouse_cloud_host(host), cloud);
     }
 
     #[test]

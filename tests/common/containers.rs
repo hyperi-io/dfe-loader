@@ -197,19 +197,20 @@ mod testcontainers_impl {
         }
     }
 
-    /// A self-signed CA named `name`.
+    /// A self-signed P-384 CA named `name`, which the client's `cnsa2` profile verifies.
     #[must_use]
     pub fn private_ca(name: &str) -> CertifiedIssuer<'static, KeyPair> {
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.distinguished_name.push(DnType::CommonName, name);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        CertifiedIssuer::self_signed(params, KeyPair::generate().expect("CA key")).expect("CA cert")
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("CA key");
+        CertifiedIssuer::self_signed(params, key).expect("CA cert")
     }
 
-    /// A server certificate for `localhost` and `host`, as (cert, key) PEM.
+    /// A P-384 server certificate for `localhost` and `host`, as (cert, key) PEM.
     fn server_cert(ca: &CertifiedIssuer<'static, KeyPair>, host: &str) -> (String, String) {
-        let key = KeyPair::generate().expect("server key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("server key");
         let mut names = vec!["localhost".to_string()];
         if host != "localhost" && host.parse::<std::net::IpAddr>().is_err() {
             names.push(host.to_string());

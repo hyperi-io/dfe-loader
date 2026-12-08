@@ -326,6 +326,8 @@ async fn run_row(shared: Arc<Shared>, row: &'static Row) -> Result<String, Strin
         .arg(format!("127.0.0.1:{}", free_port()))
         // An empty directory, so no `.env` reaches the binary.
         .current_dir(dir.path())
+        // scalo refuses a Kafka TLS client without the OpenSSL floor file, which the image sets.
+        .env("OPENSSL_CONF", dir.path().join("openssl.cnf"))
         .env("DFE_LOADER_VERSION_CHECK__ENABLED", "false")
         .stdout(log.try_clone().map_err(|e| format!("log handle: {e}"))?)
         .stderr(log);
