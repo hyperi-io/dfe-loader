@@ -1642,13 +1642,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_does_not_resolve_is_reported_as_a_lookup_failure() {
-        // `.invalid` never resolves (RFC 6761), with or without network.
+        // `.invalid` never resolves (RFC 6761). A cluster resolver tries its
+        // search domains first, which can take longer than 2 s.
         let config = ClickHouseConfig {
             hosts: vec!["clickhouse.invalid:8123".to_string()],
             transport: super::super::config::Transport::Http,
             database: "default".to_string(),
-            connect_timeout_ms: 2_000,
-            request_timeout_ms: 2_000,
+            connect_timeout_ms: 15_000,
+            request_timeout_ms: 15_000,
             ..Default::default()
         };
 

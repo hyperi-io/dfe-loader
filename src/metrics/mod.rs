@@ -54,7 +54,7 @@ pub mod names {
     pub const DUPLICATE_HEADER_TOTAL: &str = name!("duplicate_header_total");
     pub const PERMANENT_REJECT_TOTAL: &str = name!("permanent_reject_total");
     pub const UNKNOWN_TABLE_FALLBACK_TOTAL: &str = name!("unknown_table_fallback_total");
-    /// Computed columns left unset, by `table`, `column` and `stage` (`compile`, `context`, `eval`).
+    /// Computed columns left unset, by `table`, `column` and `stage` (`compile`, `eval`).
     pub const COMPUTED_EVAL_FAILURES_TOTAL: &str = name!("computed_eval_failures_total");
 
     /// Date-time values the loader replaced (`_timestamp`, with the ingest time) or left out (any other
