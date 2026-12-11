@@ -1,0 +1,32 @@
+{
+  "control_copy_batch_b100": {
+    "records": 100,
+    "bytes": 34493,
+    "digest": "d68d7523fdf0f1e0"
+  },
+  "fan_out_batch_b100": {
+    "records": 100,
+    "bytes": 34493,
+    "digest": "d68d7523fdf0f1e0"
+  },
+  "process_batch_b100": {
+    "records": 100,
+    "bytes": 34493,
+    "digest": "13fad965b46da404"
+  },
+  "encode_batch_b100": {
+    "records": 100,
+    "bytes": 48381,
+    "digest": "b9fff1987f770c04"
+  },
+  "sink_batch_b100": {
+    "records": 100,
+    "bytes": 48381,
+    "digest": "b9fff1987f770c04"
+  },
+  "sink_only_batch_b100": {
+    "records": 100,
+    "bytes": 48381,
+    "digest": "b9fff1987f770c04"
+  }
+}

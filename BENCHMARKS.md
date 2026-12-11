@@ -12,6 +12,7 @@ The criterion benches in `benches/` measure the hot path's CPU cost. Run them on
 | `enrichment` | GeoIP, reputation and risk scoring lookups |
 | `json_depth` | the nesting-depth guard on the payloads `JSON_DEPTH_CORPUS` names |
 | `insert_bakeoff` | JSONEachRow against RowBinary inserts, against the ClickHouse its header's variables name |
+| `instr` | Instructions an operation of the Kafka batch and batched-message paths, through Gungraun. Not a Criterion bench: see [docs/performance.md](docs/performance.md) |
 
 ```bash
 cargo bench --bench pipeline

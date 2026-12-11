@@ -14,3 +14,4 @@ Where the time goes and how to get it back. dfe-loader splits performance work i
 
 - [overview.md](overview.md) -- what CI builds, the allocator, batch tuning, and CPU, heap and flame-graph profiling.
 - [history.md](history.md) -- why the loader's parser and insert encoding are the ones it uses.
+- [../performance.md](../performance.md) -- the `instr` bench's instruction counts, how to run them and the techniques that won or lost.

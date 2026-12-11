@@ -124,6 +124,10 @@ tempfile = ">=3.27.0, <4"
 # The repo's own .env for live-service tests and benches. The binary's .env is read by scalo's cascade.
 dotenvy = ">=0.15.7, <0.16"
 
+# Instruction counts for benches/instr only. Its perf mode runs on Linux alone.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gungraun = "0.20.1"
+
 [[bench]]
 name = "json_parsing"
 harness = false
@@ -159,6 +163,12 @@ harness = false
 [[bench]]
 name = "grippo_rows"
 harness = false
+
+[[bench]]
+name = "instr"
+path = "benches/instr/main.rs"
+harness = false
+required-features = ["jemalloc", "bench-internals"]
 
 [profile.release]
 lto = "thin"
@@ -242,3 +252,5 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 transport-memory = ["scalo/transport-memory"]
 testcontainers = []
 pgo-driver = ["dep:rdkafka"]
+# Crate-private hot paths, exposed to benches/instr and nothing else.
+bench-internals = []
