@@ -29,3 +29,117 @@ pub mod schema;
 pub mod transform;
 
 pub use error::{Error, Result};
+
+/// Crate-private hot paths for the instruction-count bench, never an API.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_internals {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::clickhouse::{SchemaCache, SharedSchemaCache, TableSchema};
+    use crate::column_meta::{ColumnDirectivesConfig, ColumnMetaCache};
+    use crate::config::Config;
+    use crate::kafka::KafkaMessage;
+    use crate::pipeline::capture::CaptureOverrides;
+    use crate::pipeline::enrichment::EnrichmentPipeline;
+    use crate::pipeline::orchestrator::{self, FanOut, Stages};
+    use crate::pipeline::processor::MessageProcessor;
+    use crate::pipeline::types::{AbsentTables, ProcessedMessage};
+    use crate::transform::ComputedColumnCache;
+
+    /// What the intake made of one received batch.
+    pub struct Intake {
+        /// The records, one message each.
+        pub messages: Vec<KafkaMessage>,
+        /// Records taken out for nesting too deep or a repeated header key.
+        pub rejected: usize,
+        /// Records the JSON-array and newline-separated messages expanded into.
+        pub expanded: u64,
+    }
+
+    impl From<FanOut> for Intake {
+        fn from(fan: FanOut) -> Self {
+            Self {
+                rejected: fan.too_deep.len() + fan.duplicated.len(),
+                expanded: fan.array_records + fan.ndjson_records,
+                messages: fan.messages,
+            }
+        }
+    }
+
+    /// The intake's split, depth guard and header-key check on a received batch.
+    #[inline]
+    pub fn fan_out(batch: Vec<KafkaMessage>) -> Intake {
+        orchestrator::fan_out_batched_records(batch).into()
+    }
+
+    /// The intake's split alone, before the depth guard and the header-key check.
+    #[inline]
+    pub fn split(batch: Vec<KafkaMessage>) -> Intake {
+        orchestrator::split_batched_records(batch).into()
+    }
+
+    /// The per-message stages as the event loop builds them: the router, the
+    /// extractor, the capture, and the table schemas already resolved.
+    pub struct Processor {
+        config: Config,
+        stages: Stages,
+        enrichment: EnrichmentPipeline,
+        schema_cache: SharedSchemaCache,
+        col_meta_cache: ColumnMetaCache,
+        computed_column_cache: ComputedColumnCache,
+        capture_overrides: CaptureOverrides,
+        absent_tables: AbsentTables,
+        json_primary_mode: bool,
+    }
+
+    impl Processor {
+        /// Build the stages from `config`, with `schemas` in the schema cache and
+        /// enrichment and field mapping off.
+        #[must_use]
+        pub fn new(config: Config, schemas: Vec<TableSchema>) -> Self {
+            let schema_cache: SharedSchemaCache = Arc::new(SchemaCache::new(86_400));
+            for schema in schemas {
+                schema_cache.insert(format!("{}.{}", schema.database, schema.table), schema);
+            }
+            Self {
+                stages: Stages::new(&config, &config.dlq_load),
+                enrichment: EnrichmentPipeline {
+                    ip_fields: config.enrichment.ip_fields.clone(),
+                    geoip: None,
+                    reputation: None,
+                    risk: None,
+                },
+                schema_cache,
+                col_meta_cache: ColumnMetaCache::new(ColumnDirectivesConfig::default()),
+                computed_column_cache: ComputedColumnCache::new(config.computed_columns.clone()),
+                capture_overrides: CaptureOverrides::new(&config.metadata),
+                absent_tables: AbsentTables::new(Duration::from_secs(60), 16),
+                json_primary_mode: config.payload.pipeline_mode != "legacy_flatten",
+                config,
+            }
+        }
+
+        /// One message through parse, route, extract and capture, as the event
+        /// loop's parallel phase runs it.
+        pub fn process(&self, msg: &KafkaMessage) -> crate::Result<ProcessedMessage> {
+            MessageProcessor {
+                config: &self.config,
+                router: &self.stages.router,
+                transformer: &self.stages.transformer,
+                extractor: &self.stages.extractor,
+                json_primary_mode: self.json_primary_mode,
+                enrichment: &self.enrichment,
+                schema_cache: &self.schema_cache,
+                col_meta_cache: &self.col_meta_cache,
+                field_mapping_cache: None,
+                computed_column_cache: &self.computed_column_cache,
+                capture_overrides: &self.capture_overrides,
+                absent_tables: &self.absent_tables,
+                default_table: &self.stages.default_table,
+            }
+            .process(msg)
+        }
+    }
+}

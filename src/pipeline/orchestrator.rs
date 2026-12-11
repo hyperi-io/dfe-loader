@@ -129,16 +129,16 @@ fn unsettled_for(config: &Config) -> Unsettled {
 }
 
 /// The per-record stages a config builds, rebuilt whole when it reloads.
-struct Stages {
-    router: Router,
-    transformer: Transformer,
-    extractor: HeaderExtractor,
+pub(crate) struct Stages {
+    pub(crate) router: Router,
+    pub(crate) transformer: Transformer,
+    pub(crate) extractor: HeaderExtractor,
     /// `db.table` a record that names no table, or an absent one, lands in.
-    default_table: String,
+    pub(crate) default_table: String,
 }
 
 impl Stages {
-    fn new(config: &Config, dlq_load: &DlqLoadConfig) -> Self {
+    pub(crate) fn new(config: &Config, dlq_load: &DlqLoadConfig) -> Self {
         Self {
             router: Router::with_metadata(&config.routing, &config.metadata)
                 .with_pinned_topics(&dlq_load.topics, &dlq_load.table),
@@ -3457,20 +3457,20 @@ enum BatchShape {
 
 /// What [`fan_out_batched_records`] made of a received batch.
 #[derive(Default)]
-struct FanOut {
-    messages: Vec<crate::kafka::KafkaMessage>,
+pub(crate) struct FanOut {
+    pub(crate) messages: Vec<crate::kafka::KafkaMessage>,
     /// Records nested too deeply to parse, taken out before any stage reads them.
-    too_deep: Vec<crate::kafka::KafkaMessage>,
+    pub(crate) too_deep: Vec<crate::kafka::KafkaMessage>,
     /// Records carrying a header key more than once, with that key, taken out the same way.
-    duplicated: Vec<(crate::kafka::KafkaMessage, &'static str)>,
+    pub(crate) duplicated: Vec<(crate::kafka::KafkaMessage, &'static str)>,
     /// Received messages that carried a batch of records as a JSON array.
-    arrays: u64,
+    pub(crate) arrays: u64,
     /// Records those arrays expanded into.
-    array_records: u64,
+    pub(crate) array_records: u64,
     /// Received messages that carried newline-separated JSON records.
-    ndjson: u64,
+    pub(crate) ndjson: u64,
     /// Records those messages expanded into.
-    ndjson_records: u64,
+    pub(crate) ndjson_records: u64,
 }
 
 /// Expand every batched message into one message per record, then take out
@@ -3480,7 +3480,7 @@ struct FanOut {
 /// processor both hand a record to sonic-rs, which recurses once per nesting
 /// level with no limit of its own. Every pipeline mode reads the batch after
 /// this, so none of them sees a record whose tenant or source is ambiguous.
-fn fan_out_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
+pub(crate) fn fan_out_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
     let mut fan = split_batched_records(batch);
     fan.too_deep = fan
         .messages
@@ -3508,7 +3508,7 @@ fn fan_out_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
 /// inherits its source message's topic, partition and offset, so a batch still
 /// commits as one unit and the memory guard counts the elements it will later
 /// release.
-fn split_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
+pub(crate) fn split_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
     if !batch.iter().any(|m| {
         crate::payload::opens_json_array(&m.payload)
             || crate::payload::has_ndjson_boundary(&m.payload)
