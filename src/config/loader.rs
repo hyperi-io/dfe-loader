@@ -486,7 +486,9 @@ fn apply_figment_env(config: &mut Config) -> Result<()> {
                 |figment, (key, value)| figment.merge(Serialized::default(key, value)),
             )
             .extract::<Config>()
-            .map_err(|e| crate::Error::Config(without_values(e)))
+            .map_err(|e| {
+                crate::Error::Config(super::autoparse::explain_duplicate(without_values(e)))
+            })
     });
 
     *config = extracted?;
@@ -598,8 +600,11 @@ fn collect_secret_keys(
 
 /// Read and parse the YAML config file at `path` with scalo's config rules.
 fn parse_config_file(path: &str) -> Result<Config> {
-    scalo::yaml::from_path(path, scalo::yaml::Profile::Config)
-        .map_err(|e| crate::Error::Config(format!("invalid config file: {e}")))
+    scalo::yaml::from_path(path, scalo::yaml::Profile::Config).map_err(|e| {
+        crate::Error::Config(super::autoparse::explain_duplicate(format!(
+            "invalid config file: {e}"
+        )))
+    })
 }
 
 impl Config {
@@ -830,9 +835,10 @@ impl Config {
         Ok(())
     }
 
-    /// Refuse an external-topic policy that names no topic, tenant or source, or
-    /// lists a topic twice: an empty value would let the replacement write a
-    /// record into no tenant, and a repeat would leave two policies for one topic.
+    /// Refuse an external-topic policy that names no topic, tenant or source,
+    /// lists a topic twice, or has an autoparse block that can't detect: an
+    /// empty value would let the replacement write a record into no tenant, and
+    /// a repeat would leave two policies for one topic.
     fn validate_external_topics(&self) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
         for (i, policy) in self.routing.external_topics.iter().enumerate() {
@@ -864,6 +870,10 @@ impl Config {
                     policy.topic
                 )));
             }
+            // Compiled here so a block that can't detect fails the load or the reload.
+            policy
+                .autoparse
+                .plan(&format!("{at}.autoparse"), &policy.topic)?;
         }
         Ok(())
     }
@@ -1882,10 +1892,11 @@ kafka:
                 allowed_org_ids: vec![],
                 source: "ext".into(),
                 allowed_sources: vec![],
+                autoparse: crate::config::AutoparseConfig::default(),
             }
         }
         type Break = fn(&mut Vec<ExternalTopic>);
-        let cases: [(&str, Break, Option<&str>); 8] = [
+        let cases: [(&str, Break, Option<&str>); 11] = [
             ("a complete policy", |_| {}, None),
             ("no topic", |p| p[0].topic.clear(), Some("[0].topic")),
             ("no org", |p| p[0].org_id.clear(), Some("[0].org_id")),
@@ -1914,6 +1925,23 @@ kafka:
                 },
                 None,
             ),
+            ("autoparse on", |p| p[0].autoparse.enabled = true, None),
+            (
+                "autoparse with no candidates",
+                |p| {
+                    p[0].autoparse.enabled = true;
+                    p[0].autoparse.candidates = Some(vec![]);
+                },
+                Some("[0].autoparse.candidates is empty"),
+            ),
+            (
+                "autoparse on a format it can't detect",
+                |p| {
+                    p[0].autoparse.enabled = true;
+                    p[0].autoparse.candidates = Some(vec!["kv".into()]);
+                },
+                Some("[0].autoparse.candidates: "),
+            ),
         ];
         for (name, tweak, want) in cases {
             let mut config = Config::default();
@@ -1923,6 +1951,68 @@ kafka:
                 (Ok(()), None) => {}
                 (Err(e), Some(text)) => assert!(e.to_string().contains(text), "{name}: {e}"),
                 (other, _) => panic!("{name}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// `autowash` reads as `autoparse` in a file, and both in one block fails
+    /// naming both. An environment override can only replace the whole topic
+    /// list, so it spells the block either way.
+    #[test]
+    fn autowash_is_autoparse_spelt_for_the_config_file() {
+        const TOPIC: &str = "routing:\n  external_topics:\n    - topic: fw_land\n      org_id: acme\n      source: fw\n";
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("config.yaml");
+        let load = |block: &str| {
+            std::fs::write(&file, format!("{TOPIC}{block}")).unwrap();
+            Config::load(Some(file.to_str().unwrap()))
+        };
+        let enabled = |config: &Config| config.routing.external_topics[0].autoparse.enabled;
+
+        assert!(enabled(
+            &load("      autowash:\n        enabled: true\n").unwrap()
+        ));
+        let both =
+            "      autoparse:\n        enabled: true\n      autowash:\n        enabled: true\n";
+        let err = load(both).unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate field `autoparse`") && err.contains("`autowash`"),
+            "{err}"
+        );
+
+        // (env var, value, whether the block ends up enabled, or the error text)
+        let cases: [(&str, &str, std::result::Result<bool, &str>); 4] = [
+            (
+                "DFE_LOADER_ROUTING__EXTERNAL_TOPICS",
+                "[{topic=fw_land,org_id=acme,source=fw,autowash={enabled=true}}]",
+                Ok(true),
+            ),
+            (
+                "DFE_LOADER_ROUTING__EXTERNAL_TOPICS",
+                "[{topic=fw_land,org_id=acme,source=fw,autoparse={enabled=true}}]",
+                Ok(true),
+            ),
+            (
+                "DFE_LOADER_ROUTING__EXTERNAL_TOPICS__0__AUTOWASH__ENABLED",
+                "true",
+                Err("routing.external_topics"),
+            ),
+            (
+                "DFE_LOADER_ROUTING__EXTERNAL_TOPICS",
+                "[{topic=fw_land,org_id=acme,source=fw,autoparse={enabled=true},autowash={enabled=true}}]",
+                Err("`autowash`"),
+            ),
+        ];
+        for (var, value, want) in cases {
+            unsafe { std::env::set_var(var, value) };
+            let got = load("      autoparse:\n        enabled: false\n");
+            unsafe { std::env::remove_var(var) };
+            match (got, want) {
+                (Ok(config), Ok(on)) => assert_eq!(enabled(&config), on, "{var}={value}"),
+                (Err(e), Err(text)) => {
+                    assert!(e.to_string().contains(text), "{var}={value}: {e}");
+                }
+                (got, want) => panic!("{var}={value}: got {got:?}, want {want:?}"),
             }
         }
     }

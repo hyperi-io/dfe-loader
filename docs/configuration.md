@@ -192,6 +192,7 @@ Precedence, highest wins: **DDL tag > per-table > global**.
 | `routing.org_id_field` / `default_org_id` | where the `_org_id` tenant is read from, and the tenant a record with none lands in (`default`) |
 | `routing.org_routes` | per-org database routing, keyed on the tenant |
 | `routing.external_topics` | topics an external pipeline writes directly. A record there keeps its `_org_id` and `_source` when they are the source's configured values or on the topic's allow-list, and has them replaced otherwise ([routing](pipeline/routing.md#external-pipeline-topics)) |
+| `routing.external_topics[].autoparse` | detect each record's format on that topic and load a record a format takes as its fields. Off by default ([autoparse](pipeline/routing.md#autoparse)) |
 
 ### Loading dead letters
 

@@ -133,6 +133,7 @@ struct Stages {
     router: Router,
     transformer: Transformer,
     extractor: HeaderExtractor,
+    autoparsers: super::autoparse::Autoparsers,
     /// `db.table` a record that names no table, or an absent one, lands in.
     default_table: String,
 }
@@ -153,6 +154,7 @@ impl Stages {
                 &config.routing,
                 &config.timestamp_dq,
             ),
+            autoparsers: super::autoparse::Autoparsers::new(config),
             default_table: format!(
                 "{}.{}",
                 config.routing.default_db, config.routing.default_table
@@ -975,6 +977,16 @@ impl Orchestrator {
                                 }
                             }
                             let mut fresh = fan.messages;
+                            // Before the guard, so the bytes admitted are the
+                            // bytes a parsed record later releases.
+                            let pool = self.batch_engine.as_ref().map(|e| e.pool())
+                                .or(self.worker_pool.as_ref());
+                            let parsed = stages.autoparsers.apply(&mut fresh, pool.map(Arc::as_ref));
+                            if let Some(ref m) = self.metrics
+                                && !parsed.is_empty()
+                            {
+                                m.record_autoparse(&parsed.hits, parsed.misses);
+                            }
                             for msg in &fresh {
                                 self.memory_guard.add_bytes(msg.payload.len() as u64);
                                 if self.holds_answers {

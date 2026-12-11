@@ -180,6 +180,7 @@ async fn an_external_topic_replaces_a_foreign_tenant_and_source() {
         allowed_org_ids: vec!["partner".to_string()],
         source: landing.clone(),
         allowed_sources: vec![],
+        autoparse: dfe_loader::config::AutoparseConfig::default(),
     }];
     let (shutdown, loader) = start_loader(config);
     let producer = make_producer(&bootstrap);

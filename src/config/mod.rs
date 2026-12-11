@@ -24,6 +24,7 @@
 //! let mut rx = shared.subscribe();
 //! ```
 
+pub mod autoparse;
 pub mod credentials;
 pub mod kafka;
 pub mod loader;
@@ -32,6 +33,7 @@ pub mod shared;
 pub mod watcher;
 
 // Re-export all config types — callers use `config::KafkaConfig` etc.
+pub use autoparse::AutoparseConfig;
 pub use kafka::{GrpcConfig, KafkaConfig, SaslConfig, SaslMechanism, TlsConfig};
 pub use loader::{
     BufferConfig, ClickHouseConfig, Config, HotReloadConfig, KedaConfig, LoggingConfig,
