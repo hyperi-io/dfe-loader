@@ -27,9 +27,10 @@ required-features = ["pgo-driver"]
 tokio = { version = ">=1.54.1, <2", features = ["full"] }
 tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 
-# The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-# `grippo-json` reads a record's top-level keys for the repeated-header check.
-scalo = { version = ">=2.14.74, <3", features = ["grippo-json", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls"] }
+# A scalo-rs commit until a scalo release carries grippo's public Fields::write_json.
+# Back on a version range, its floor moves with `release.helm.library` in .hyperi-ci.yaml.
+# `grippo-json` reads a record's top-level keys for the repeated-header check. Autoparse takes `parse`, `grippo-format-*` and `grippo-record`.
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", features = ["grippo-json", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order", "indexmap2"] }
@@ -101,7 +102,7 @@ test-case = ">=3.4.1, <4"
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["blocking", "rustls"] }
 
 # The Kafka tests' broker image pin and TLS/SASL broker fixture.
-scalo = { version = ">=2.14.74, <3", features = ["transport-kafka-test-support"] }
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", features = ["transport-kafka-test-support"] }
 
 # The status code a raw Push is refused with, through scalo's generated gRPC
 # client. Same range as the copy scalo resolves, so cargo unifies to one.
