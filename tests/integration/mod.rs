@@ -28,6 +28,7 @@ mod deployment;
 mod dlq;
 mod errors;
 mod field_mapping;
+mod fuzz_seeds;
 mod geoip_provisioning;
 #[cfg(feature = "testcontainers")]
 mod grpc_outage;

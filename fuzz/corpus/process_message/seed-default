@@ -1,0 +1,1 @@
+{"action":"login","user":{"name":"alice"},"src_ip":"10.0.0.1","count":3,"event":{"created":"2026-04-07T07:03:00.123Z"},"score":1.5,"flags":[1,2],"attrs":{"a":"b"}}
