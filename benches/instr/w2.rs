@@ -3,20 +3,27 @@
 
 //! W2, batched Kafka messages: each carries a JSON array or newline-separated
 //! records, which the intake splits into one message a record. Four messages
-//! of five records, two of each shape, repeat to B records, so each arm runs
-//! the split and then the guards the intake runs on every record it made.
+//! of five records, two of each shape, repeat to B records. Each arm adds, and
+//! drains to:
+//!
+//! - `control_copy_batch_b100`: a copy of each record, which no loader change touches. A copied record.
+//! - `split_batch_b100`: the owned batch the transport hands over, then the split of each array and newline-separated message into records. A split record.
+//! - `fan_out_batch_b100`: the depth guard and the header-key check on each record. An intake record.
 
 use dfe_loader::bench_internals;
 use dfe_loader::kafka::KafkaMessage;
+use grippo_bench_harness::{Arm, BatchIteration, fixture, select_all};
 
-use crate::harness::{self, Arm, Built, Done, Iteration, Unit, Workload};
-use crate::sinks;
+use crate::sinks::{self, Expected};
+
+/// N: the batches each arm counts.
+const N: usize = 10_000;
 
 /// B: the records the messages of one batch split into.
-const B: u64 = 100;
+const B: usize = 100;
 
 /// The messages one batch carries: the four fixture messages, repeated.
-const MESSAGES: u64 = 20;
+const MESSAGES: usize = 20;
 
 /// The fixture messages, in the order a batch carries them.
 const BODIES: [&str; 4] = [
@@ -29,54 +36,38 @@ const BODIES: [&str; 4] = [
 /// Each arm's expected bytes and digest, under the corpus root.
 const EXPECTED: &str = "w2/expected.json";
 
-/// The batched-message workload.
-pub static WORKLOAD: Workload = Workload {
-    name: "w2_batched_messages",
-    n: 10_000,
-    arms: &[
-        Arm {
-            name: "control_copy_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: true,
-            adds: "a copy of each record, which no loader change touches",
-            path: "control",
-            boundary: "copied record",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: control,
-        },
-        Arm {
-            name: "split_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "the owned batch the transport hands over, then the split of each array and newline-separated message into records",
-            path: "intake, array and ndjson",
-            boundary: "split record",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: split,
-        },
-        Arm {
-            name: "fan_out_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "the depth guard and the header-key check on each record",
-            path: "intake, array and ndjson",
-            boundary: "intake record",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: fan_out,
-        },
-    ],
-};
+/// One step through an arm's work, returning the bytes and the records it made.
+type Step = fn(&mut Batch) -> (u64, u64);
 
-/// What the last step left for teardown to digest.
+/// Each arm's name, path and step, the control first.
+const ARMS: [(&str, &str, Step); 3] = [
+    ("control_copy_batch_b100", "control", control_step),
+    ("split_batch_b100", "intake, array and ndjson", split_step),
+    (
+        "fan_out_batch_b100",
+        "intake, array and ndjson",
+        fan_out_step,
+    ),
+];
+
+/// The workload's arms. `checked` reads each arm's expected sum from the
+/// fixtures, which only the counted process has.
+pub fn arms(checked: bool) -> Vec<Arm> {
+    let mut arms = Vec::with_capacity(ARMS.len());
+    for &(name, path, step) in &ARMS {
+        let mut arm = Arm::batch(name, N, B, move || build(name, step)).path(path);
+        if arms.is_empty() {
+            arm = arm.control();
+        }
+        if checked {
+            arm = arm.expect(Expected::read(EXPECTED, name, B).total(N));
+        }
+        arms.push(arm);
+    }
+    arms
+}
+
+/// What the last step kept, for setup to check.
 enum Kept {
     /// Copies of the records.
     Records(Vec<Vec<u8>>),
@@ -86,17 +77,14 @@ enum Kept {
 
 /// One arm's state, built outside the count.
 struct Batch {
-    step: fn(&mut Batch) -> Done,
+    step: Step,
     records: Vec<Vec<u8>>,
     template: Vec<KafkaMessage>,
     kept: Kept,
 }
 
-impl Iteration for Batch {
-    fn step(&mut self) -> Done {
-        (self.step)(self)
-    }
-
+impl Batch {
+    /// The records the last step kept.
     fn last(&self) -> Vec<Vec<u8>> {
         match &self.kept {
             Kept::Records(records) => records.clone(),
@@ -105,64 +93,50 @@ impl Iteration for Batch {
     }
 }
 
-fn control(arm: &Arm) -> Built {
-    build(arm, control_step)
+/// Read the fixtures and build the arm's state, then warm one step and check
+/// it against the fixtures. The records a batch splits into come from their
+/// own fixture, so the control never runs the intake.
+fn build(name: &str, step: Step) -> BatchIteration {
+    let bodies: Vec<Vec<u8>> = BODIES.iter().map(fixture).collect();
+    let bodies = sinks::cycle(&bodies, MESSAGES);
+    select_all(&bodies);
+    let mut batch = Batch {
+        step,
+        template: sinks::messages(&bodies),
+        kept: Kept::Records(Vec::new()),
+        records: sinks::records("w2/records.ndjson", B),
+    };
+    // perf direct mode counts one cold call, so lazy statics and first-call work warm here.
+    let (bytes, _) = (batch.step)(&mut batch);
+    Expected::read(EXPECTED, name, B).check(name, bytes, &batch.last());
+    Box::new(move |_| (batch.step)(&mut batch))
 }
 
-fn split(arm: &Arm) -> Built {
-    build(arm, split_step)
-}
-
-fn fan_out(arm: &Arm) -> Built {
-    build(arm, fan_out_step)
-}
-
-/// Read the fixtures and build the arm's state. The records a batch splits
-/// into come from their own fixture, so the control never runs the intake.
-fn build(arm: &Arm, step: fn(&mut Batch) -> Done) -> Built {
-    let bodies: Vec<Vec<u8>> = BODIES.iter().map(|name| harness::read(name)).collect();
-    let bodies = harness::cycle(&bodies, MESSAGES);
-    let records = harness::cycle(&harness::lines(&harness::read("w2/records.ndjson")), B);
-    let fingerprint = harness::fingerprint(&bodies);
-    Built {
-        iteration: Box::new(Batch {
-            step,
-            template: sinks::messages(&bodies),
-            kept: Kept::Records(Vec::new()),
-            records,
-        }),
-        fingerprint,
-        expected: harness::expected_entry(EXPECTED, arm),
-    }
-}
-
-fn control_step(batch: &mut Batch) -> Done {
+fn control_step(batch: &mut Batch) -> (u64, u64) {
     let copies = batch.records.clone();
-    let done = harness::made(&copies);
+    let made = sinks::made(&copies);
     batch.kept = Kept::Records(copies);
-    done
+    made
 }
 
-fn split_step(batch: &mut Batch) -> Done {
+fn split_step(batch: &mut Batch) -> (u64, u64) {
     let intake = bench_internals::split(sinks::rebuild(&batch.template));
     keep(batch, intake)
 }
 
-fn fan_out_step(batch: &mut Batch) -> Done {
+fn fan_out_step(batch: &mut Batch) -> (u64, u64) {
     let intake = bench_internals::fan_out(sinks::rebuild(&batch.template));
     keep(batch, intake)
 }
 
-/// Keep the intake's records and report what it made.
-fn keep(batch: &mut Batch, intake: bench_internals::Intake) -> Done {
-    let done = Done {
-        records: intake.messages.len() as u64,
-        bytes: intake
-            .messages
-            .iter()
-            .map(|message| message.payload.len() as u64)
-            .sum(),
-    };
+/// Keep the intake's records and return what it made.
+fn keep(batch: &mut Batch, intake: bench_internals::Intake) -> (u64, u64) {
+    let bytes = intake
+        .messages
+        .iter()
+        .map(|message| message.payload.len() as u64)
+        .sum();
+    let made = (bytes, intake.messages.len() as u64);
     batch.kept = Kept::Messages(intake.messages);
-    done
+    made
 }

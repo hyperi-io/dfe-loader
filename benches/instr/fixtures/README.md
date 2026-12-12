@@ -13,7 +13,7 @@ The records the `instr` bench feeds the loader, and what each arm must make from
 
 `expected.py` writes the `w2` files and both `expected.json` files from `w1/events.ndjson` and `columns.tsv` alone, with the standard library, and shares no code with the loader. Run it with `python3 expected.py` from any directory.
 
-The expected files come from the loader's documented rules, written out in `expected.py`: a table is `dfe.<_source>` or `dfe.main`, `_org_id` defaults to `default`, a timestamp becomes UTC milliseconds, and a column no field fills takes its type's default. A row's bytes follow the ClickHouse RowBinary format. They never come from a bench run, so a change that alters a result fails teardown instead of resetting what it is checked against.
+The expected files come from the loader's documented rules, written out in `expected.py`: a table is `dfe.<_source>` or `dfe.main`, `_org_id` defaults to `default`, a timestamp becomes UTC milliseconds, and a column no field fills takes its type's default. A row's bytes follow the ClickHouse RowBinary format. They never come from a bench run, so a change that alters a result fails the run instead of resetting what it is checked against.
 
 A digest is FNV-1a 64 over each record as its length (8 bytes, little endian) then its bytes. A step is one batch of B = 100 records, so the digest covers one iteration's output and N never changes it.
 

@@ -1200,7 +1200,7 @@ dependencies = [
  "dotenvy",
  "figment",
  "futures",
- "gungraun",
+ "grippo-bench-harness",
  "hyper-rustls",
  "hyper-util",
  "indexmap",
@@ -1215,7 +1215,6 @@ dependencies = [
  "regex",
  "reqwest",
  "rustc-hash",
- "rustix",
  "rustls",
  "scalo",
  "schemars",
@@ -1784,6 +1783,16 @@ dependencies = [
  "wide",
  "xxhash-rust",
  "zeroize",
+]
+
+[[package]]
+name = "grippo-bench-harness"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs.git?rev=ca0733a79446f6e6bde67acd52b285a6a492dca3#ca0733a79446f6e6bde67acd52b285a6a492dca3"
+dependencies = [
+ "gungraun",
+ "serde_json",
+ "xxhash-rust",
 ]
 
 [[package]]

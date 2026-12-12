@@ -2,115 +2,39 @@
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
 //! W1, a Kafka batch of B records, one per message, taken a stage further by
-//! each arm: the intake, parse and route and extract, the RowBinary row, then
-//! the sink that drops it. These are the stages between the transport and the
-//! ClickHouse client, in the order the event loop runs them.
+//! each arm in the order the event loop runs them, from the transport to where
+//! the ClickHouse client takes the row. Each arm adds, and drains to:
+//!
+//! - `control_copy_batch_b100`: a copy of each payload, which no loader change touches. A copied payload.
+//! - `fan_out_batch_b100`: the owned batch the transport hands over, then the intake's split, depth guard and header-key check. An intake record.
+//! - `process_batch_b100`: parse, the external-tenant check, routing and the header extraction, with the payload kept for `_json`. A processed message.
+//! - `encode_batch_b100`: each processed message encoded as a RowBinary row. An encoded row.
+//! - `sink_batch_b100`: each encoded row folded into the sink's digest, then dropped. The sink. Its net row subtracts the next arm.
+//! - `sink_only_batch_b100`: the sink arm's rows, captured at setup, replayed into the sink alone. The sink.
 
 use dfe_loader::bench_internals::{self, Processor};
 use dfe_loader::kafka::KafkaMessage;
 use dfe_loader::pipeline::types::ProcessedMessage;
+use grippo_bench_harness::{Arm, BatchIteration, select_all};
 
-use crate::harness::{
-    self, Arm, Built, Done, Framing, Iteration, Out, Recorder, Replay, Sink, Unit, Workload,
-};
-use crate::sinks::{self, Encoder};
+use crate::sinks::{self, Encoder, Expected, Out, Recorder, Replay, Sink};
+
+/// N: the batches each arm counts.
+const N: usize = 10_000;
 
 /// B: the records, and so the messages, one batch carries.
-const B: u64 = 100;
+const B: usize = 100;
 
 /// Each arm's expected bytes and digest, under the corpus root.
 const EXPECTED: &str = "w1/expected.json";
 
-/// The Kafka batch workload.
-pub static WORKLOAD: Workload = Workload {
-    name: "w1_kafka_batch",
-    n: 10_000,
-    arms: &[
-        Arm {
-            name: "control_copy_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: true,
-            adds: "a copy of each payload, which no loader change touches",
-            path: "control",
-            boundary: "copied payload",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: control,
-        },
-        Arm {
-            name: "fan_out_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "the owned batch the transport hands over, then the intake's split, depth guard and header-key check",
-            path: "intake, plain records",
-            boundary: "intake record",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: fan_out,
-        },
-        Arm {
-            name: "process_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "parse, the external-tenant check, routing and the header extraction, with the payload kept for _json",
-            path: "json_primary, full capture",
-            boundary: "processed message",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: process,
-        },
-        Arm {
-            name: "encode_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "each processed message encoded as a RowBinary row",
-            path: "json_primary, full capture, rowbinary",
-            boundary: "encoded row",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: encode,
-        },
-        Arm {
-            name: "sink_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "each encoded row folded into the sink's digest, then dropped",
-            path: "json_primary, full capture, rowbinary, sink",
-            boundary: "sink, row dropped",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: Some("sink_only_batch_b100"),
-            setup: sink,
-        },
-        Arm {
-            name: "sink_only_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "the sink arm's rows, captured at setup, replayed into the sink alone for its net row to subtract",
-            path: "sink",
-            boundary: "sink, row dropped",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: sink_only,
-        },
-    ],
-};
+/// One step through an arm's work, returning the bytes and the records it made.
+type Step = fn(&mut Batch) -> (u64, u64);
 
 /// Where an arm's output ends.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
-    /// Kept for teardown to digest.
+    /// Kept for setup to check on the warm-up step.
     Kept,
     /// In the sink, from the arm's own code.
     Sink,
@@ -118,7 +42,59 @@ enum End {
     Replay,
 }
 
-/// What the last step left for teardown to digest.
+/// Each arm's name, path, step and end, the control first.
+const ARMS: [(&str, &str, Step, End); 6] = [
+    (
+        "control_copy_batch_b100",
+        "control",
+        control_step,
+        End::Kept,
+    ),
+    (
+        "fan_out_batch_b100",
+        "intake, plain records",
+        fan_out_step,
+        End::Kept,
+    ),
+    (
+        "process_batch_b100",
+        "json_primary, full capture",
+        process_step,
+        End::Kept,
+    ),
+    (
+        "encode_batch_b100",
+        "json_primary, full capture, rowbinary",
+        encode_step,
+        End::Kept,
+    ),
+    (
+        "sink_batch_b100",
+        "json_primary, full capture, rowbinary, sink",
+        sink_step,
+        End::Sink,
+    ),
+    ("sink_only_batch_b100", "sink", sink_only_step, End::Replay),
+];
+
+/// The workload's arms. `checked` reads each arm's expected sum from the
+/// fixtures, which only the counted process has.
+pub fn arms(checked: bool) -> Vec<Arm> {
+    let mut arms = Vec::with_capacity(ARMS.len());
+    for &(name, path, step, end) in &ARMS {
+        let mut arm = Arm::batch(name, N, B, move || build(name, step, end)).path(path);
+        if arms.is_empty() {
+            arm = arm.control();
+        }
+        if checked {
+            arm = arm.expect(Expected::read(EXPECTED, name, B).total(N));
+        }
+        arms.push(arm);
+    }
+    arms
+}
+
+/// What the last step kept, for setup to check.
 enum Kept {
     /// A sink took the output.
     Nothing,
@@ -134,35 +110,14 @@ enum Kept {
 
 /// One arm's state, built outside the count.
 struct Batch {
-    step: fn(&mut Batch) -> Done,
+    step: Step,
     payloads: Vec<Vec<u8>>,
     template: Vec<KafkaMessage>,
     processor: Processor,
     encoder: Encoder,
-    sink: Sink,
+    sink: Option<Sink>,
     replay: Replay,
     kept: Kept,
-    end: End,
-}
-
-impl Iteration for Batch {
-    fn step(&mut self) -> Done {
-        (self.step)(self)
-    }
-
-    fn last(&self) -> Vec<Vec<u8>> {
-        match &self.kept {
-            Kept::Nothing => Vec::new(),
-            Kept::Payloads(payloads) => payloads.clone(),
-            Kept::Messages(messages) => messages.iter().map(|m| m.payload.clone()).collect(),
-            Kept::Processed(processed) => processed.iter().map(sinks::canonical).collect(),
-            Kept::Rows => self.encoder.rows().map(<[u8]>::to_vec).collect(),
-        }
-    }
-
-    fn sink(&mut self) -> Option<&mut Sink> {
-        (self.end != End::Kept).then_some(&mut self.sink)
-    }
 }
 
 impl Batch {
@@ -188,38 +143,27 @@ impl Batch {
             self.encoder.push(message);
         }
     }
+
+    /// The records the last step kept.
+    fn last(&self) -> Vec<Vec<u8>> {
+        match &self.kept {
+            Kept::Nothing => Vec::new(),
+            Kept::Payloads(payloads) => payloads.clone(),
+            Kept::Messages(messages) => messages.iter().map(|m| m.payload.clone()).collect(),
+            Kept::Processed(processed) => processed.iter().map(sinks::canonical).collect(),
+            Kept::Rows => self.encoder.rows().map(<[u8]>::to_vec).collect(),
+        }
+    }
 }
 
-fn control(arm: &Arm) -> Built {
-    build(arm, control_step, End::Kept)
-}
-
-fn fan_out(arm: &Arm) -> Built {
-    build(arm, fan_out_step, End::Kept)
-}
-
-fn process(arm: &Arm) -> Built {
-    build(arm, process_step, End::Kept)
-}
-
-fn encode(arm: &Arm) -> Built {
-    build(arm, encode_step, End::Kept)
-}
-
-fn sink(arm: &Arm) -> Built {
-    build(arm, sink_step, End::Sink)
-}
-
-fn sink_only(arm: &Arm) -> Built {
-    build(arm, sink_only_step, End::Replay)
-}
-
-/// Read the fixtures, build the loader's stages and the arm's state. A
-/// replaying arm runs the sink arm's code once here, outside the count, and
-/// keeps the calls it made into its sink.
-fn build(arm: &Arm, step: fn(&mut Batch) -> Done, end: End) -> Built {
-    let payloads = harness::cycle(&harness::lines(&harness::read("w1/events.ndjson")), B);
-    let fingerprint = harness::fingerprint(&payloads);
+/// Read the fixtures and build the loader's stages and the arm's state. An arm
+/// ending in the sink runs the sink arm's code once first and captures the
+/// calls it made, which the sink checks every step against and a replaying arm
+/// replays. Then one warm-up step, checked against the fixtures.
+fn build(name: &str, step: Step, end: End) -> BatchIteration {
+    let payloads = sinks::records("w1/events.ndjson", B);
+    select_all(&payloads);
+    let expected = Expected::read(EXPECTED, name, B);
     let schemas = sinks::schemas();
     let mut batch = Batch {
         step,
@@ -227,77 +171,82 @@ fn build(arm: &Arm, step: fn(&mut Batch) -> Done, end: End) -> Built {
         payloads,
         processor: Processor::new(sinks::config(), schemas.clone()),
         encoder: Encoder::new(&schemas),
-        sink: Sink::new(Framing::Records),
+        sink: None,
         replay: Replay::new(&Recorder::default()),
         kept: Kept::Nothing,
-        end,
     };
-    if end == End::Replay {
+    if end != End::Kept {
         let mut recorder = Recorder::default();
         batch.encode();
         drain(&batch.encoder, &mut recorder);
-        batch.replay = Replay::new(&recorder);
+        batch.sink = Some(Sink::new(name, &recorder, expected));
+        if end == End::Replay {
+            batch.replay = Replay::new(&recorder);
+        }
     }
-    Built {
-        iteration: Box::new(batch),
-        fingerprint,
-        expected: harness::expected_entry(EXPECTED, arm),
+    // perf direct mode counts one cold call, so lazy statics and first-call work warm here.
+    let (bytes, _) = (batch.step)(&mut batch);
+    if end == End::Kept {
+        expected.check(name, bytes, &batch.last());
     }
+    Box::new(move |_| (batch.step)(&mut batch))
 }
 
-fn control_step(batch: &mut Batch) -> Done {
+fn control_step(batch: &mut Batch) -> (u64, u64) {
     let copies = batch.payloads.clone();
-    let done = harness::made(&copies);
+    let made = sinks::made(&copies);
     batch.kept = Kept::Payloads(copies);
-    done
+    made
 }
 
-fn fan_out_step(batch: &mut Batch) -> Done {
+fn fan_out_step(batch: &mut Batch) -> (u64, u64) {
     let intake = bench_internals::fan_out(sinks::rebuild(&batch.template));
-    let done = Done {
-        records: intake.messages.len() as u64,
-        bytes: intake
-            .messages
-            .iter()
-            .map(|message| message.payload.len() as u64)
-            .sum(),
-    };
+    let bytes = intake
+        .messages
+        .iter()
+        .map(|message| message.payload.len() as u64)
+        .sum();
+    let made = (bytes, intake.messages.len() as u64);
     batch.kept = Kept::Messages(intake.messages);
-    done
+    made
 }
 
-fn process_step(batch: &mut Batch) -> Done {
+fn process_step(batch: &mut Batch) -> (u64, u64) {
     let processed = batch.processed();
-    let done = Done {
-        records: processed.len() as u64,
-        bytes: processed
-            .iter()
-            .map(|message| message.raw_payload.as_ref().map_or(0, |raw| raw.len()) as u64)
-            .sum(),
-    };
+    let bytes = processed
+        .iter()
+        .map(|message| message.raw_payload.as_ref().map_or(0, |raw| raw.len()) as u64)
+        .sum();
+    let made = (bytes, processed.len() as u64);
     batch.kept = Kept::Processed(processed);
-    done
+    made
 }
 
-fn encode_step(batch: &mut Batch) -> Done {
+fn encode_step(batch: &mut Batch) -> (u64, u64) {
     batch.encode();
     batch.kept = Kept::Rows;
-    batch.encoder.done()
+    batch.encoder.made()
 }
 
-fn sink_step(batch: &mut Batch) -> Done {
+fn sink_step(batch: &mut Batch) -> (u64, u64) {
     batch.encode();
-    batch.sink.begin();
-    drain(&batch.encoder, &mut batch.sink);
-    batch.sink.end()
+    let Some(sink) = batch.sink.as_mut() else {
+        return (0, 0);
+    };
+    sink.begin();
+    drain(&batch.encoder, sink);
+    sink.end()
 }
 
-fn sink_only_step(batch: &mut Batch) -> Done {
-    batch.sink.begin();
+fn sink_only_step(batch: &mut Batch) -> (u64, u64) {
+    let Some(sink) = batch.sink.as_mut() else {
+        return (0, 0);
+    };
+    sink.begin();
     for call in batch.replay.calls() {
-        batch.sink.take(call);
+        sink.take(call);
     }
-    batch.sink.end()
+    sink.end()
 }
 
 /// The encoder's rows into `out`, one call a row, as the sink arm hands them on.
