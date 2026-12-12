@@ -298,10 +298,7 @@ fn is_salvageable(err: &crate::Error) -> bool {
 ///
 /// Returns `None` when the raw slot already has the bytes: the flush path reads
 /// those directly and re-serialising would only duplicate them.
-fn rejected_row_bytes(
-    raw: Option<&Arc<[u8]>>,
-    row: Option<&Map<String, Value>>,
-) -> Option<Vec<u8>> {
+fn rejected_row_bytes(raw: Option<&Bytes>, row: Option<&Map<String, Value>>) -> Option<Vec<u8>> {
     if raw.is_some_and(|p| !p.is_empty()) {
         return None;
     }
@@ -688,7 +685,7 @@ impl Inserter {
         &self,
         table: &str,
         rows: &[Map<String, Value>],
-        raw_payloads: &[Arc<[u8]>],
+        raw_payloads: &[Bytes],
     ) -> Result<usize> {
         match self.insert_format {
             InsertFormat::RowBinary => self.insert_rows_rowbinary(table, rows, raw_payloads).await,
@@ -707,7 +704,7 @@ impl Inserter {
         &self,
         table: &str,
         rows: &[Map<String, Value>],
-        raw_payloads: &[Arc<[u8]>],
+        raw_payloads: &[Bytes],
     ) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
@@ -782,7 +779,7 @@ impl Inserter {
         &self,
         table: &str,
         rows: &[Map<String, Value>],
-        raw_payloads: &[Arc<[u8]>],
+        raw_payloads: &[Bytes],
     ) -> std::result::Result<u64, (DynamicError, Option<Arc<DynamicSchema>>)> {
         let (db, tbl) = parse_db_table(table);
         let mut insert = self
@@ -816,7 +813,7 @@ impl Inserter {
         &self,
         table: &str,
         rows: &[Map<String, Value>],
-        raw_payloads: &[Arc<[u8]>],
+        raw_payloads: &[Bytes],
     ) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
@@ -1094,7 +1091,7 @@ impl Inserter {
         table: &'a str,
         rows: &'a [Map<String, Value>],
         offsets: &'a [KafkaOffset],
-        raw_payloads: &'a [Arc<[u8]>],
+        raw_payloads: &'a [Bytes],
         start_index: usize,
         depth: u32,
         out: &'a mut Salvage,
@@ -1802,9 +1799,9 @@ mod tests {
             extractor_row.as_object().unwrap().clone(),
             transformer_row.as_object().unwrap().clone(),
         ];
-        let raw_payloads: [Arc<[u8]>; 2] = [
-            Arc::from(br#"{"severity":"high","detail":"x"}"#.as_slice()),
-            Arc::from(b"".as_slice()), // empty = transformer path
+        let raw_payloads: [Bytes; 2] = [
+            Bytes::from_static(br#"{"severity":"high","detail":"x"}"#),
+            Bytes::from_static(b""), // empty = transformer path
         ];
 
         // Build NDJSON body the same way insert_rows_json does
@@ -2066,7 +2063,7 @@ mod tests {
         // and the offset commits over the top of it.
         let mut row = Map::new();
         row.insert("_raw".to_string(), Value::String("{\"a\":1}".to_string()));
-        let empty: Arc<[u8]> = Arc::from(&[][..]);
+        let empty: Bytes = Bytes::new();
 
         let bytes = rejected_row_bytes(Some(&empty), Some(&row)).expect("row must be serialised");
         let back: Value = serde_json::from_slice(&bytes).expect("valid JSON");
@@ -2077,7 +2074,7 @@ mod tests {
     fn a_row_that_still_has_its_raw_payload_is_not_re_serialised() {
         let mut row = Map::new();
         row.insert("n".to_string(), Value::from(1));
-        let raw: Arc<[u8]> = Arc::from(&b"{\"n\":1}"[..]);
+        let raw: Bytes = Bytes::from_static(b"{\"n\":1}");
         assert_eq!(rejected_row_bytes(Some(&raw), Some(&row)), None);
     }
 

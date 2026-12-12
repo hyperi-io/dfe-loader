@@ -404,7 +404,7 @@ impl TransportAdapter {
                     );
                 }
                 KafkaMessage {
-                    payload: record.payload.to_vec(),
+                    payload: record.payload,
                     topic: token.topic.clone(), // Arc<str> clone is cheap
                     partition: token.partition,
                     offset: token.offset,
@@ -614,7 +614,7 @@ impl GrpcTransportAdapter {
             .into_iter()
             .zip(batch.commit_tokens)
             .map(|(record, token)| KafkaMessage {
-                payload: record.payload.to_vec(),
+                payload: record.payload,
                 // Use sender-provided topic from metadata, or fall back to default.
                 topic: record.key.unwrap_or_else(|| default.clone()),
                 partition: 0, // gRPC has no partition concept
@@ -788,7 +788,7 @@ mod memory_adapter {
                 .into_iter()
                 .zip(batch.commit_tokens)
                 .map(|(record, token)| KafkaMessage {
-                    payload: record.payload.to_vec(),
+                    payload: record.payload,
                     topic: self.topic.clone(), // All messages use the configured topic
                     partition: 0,              // Memory transport doesn't have partitions
                     offset: token.seq as i64,
@@ -1728,7 +1728,7 @@ mod tests {
 
         let msgs = adapter.recv(10).await.expect("recv should succeed");
         assert_eq!(msgs.len(), 1);
-        assert_eq!(&*msgs[0].payload, b"hello world");
+        assert_eq!(&msgs[0].payload[..], b"hello world");
         assert_eq!(&*msgs[0].topic, "roundtrip");
         assert_eq!(msgs[0].partition, 0);
         // Sequence starts at 0
@@ -1918,7 +1918,7 @@ mod tests {
 
         let msgs = adapter.recv(1).await.expect("recv");
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].payload, [] as [u8; 0]);
+        assert!(msgs[0].payload.is_empty());
     }
 
     #[tokio::test]

@@ -62,7 +62,7 @@ pub fn opens_json_array(payload: &[u8]) -> bool {
 }
 
 /// Split a batch of records carried as a top-level JSON array into the raw
-/// bytes of each element.
+/// bytes of each element, each a subslice of `payload`.
 ///
 /// Every stage below this takes one message to be one record, so an array
 /// reaching the encoder is handed whole to a per-row JSON column (#128). Only
@@ -70,7 +70,7 @@ pub fn opens_json_array(payload: &[u8]) -> bool {
 /// batch of records: a scalar array, an empty one, or a body that does not
 /// parse is left untouched, so the format check and the DLQ still see exactly
 /// what arrived.
-pub fn split_json_array(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub fn split_json_array(payload: &[u8]) -> Option<Vec<&[u8]>> {
     if !opens_json_array(payload) {
         return None;
     }
@@ -79,7 +79,7 @@ pub fn split_json_array(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
         return None;
     }
 
-    let mut elements: Vec<Vec<u8>> = Vec::new();
+    let mut elements: Vec<&[u8]> = Vec::new();
     let mut end = 0;
     for item in sonic_rs::to_array_iter(payload) {
         let raw = item.ok()?;
@@ -87,8 +87,9 @@ pub fn split_json_array(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
         if bytes.first() != Some(&b'{') {
             return None;
         }
-        end = payload.subslice_range(bytes)?.end;
-        elements.push(bytes.to_vec());
+        let range = payload.subslice_range(bytes)?;
+        end = range.end;
+        elements.push(&payload[range]);
     }
     if elements.is_empty() {
         return None;
@@ -126,7 +127,7 @@ pub fn has_ndjson_boundary(payload: &[u8]) -> bool {
 }
 
 /// Split a batch of records carried as newline-separated JSON objects into the
-/// raw bytes of each record.
+/// raw bytes of each record, each a subslice of `payload`.
 ///
 /// dfe-transform-elastic batches its output this way and every stage below the
 /// split takes one message to be one record, so a single-value parser meets the
@@ -136,7 +137,7 @@ pub fn has_ndjson_boundary(payload: &[u8]) -> bool {
 /// so the format check and the DLQ see exactly what arrived. Records are split
 /// by brackets and quotes, so a malformed record is its own message and the
 /// parse dead-letters it alone while the rest load.
-pub fn split_ndjson(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub fn split_ndjson(payload: &[u8]) -> Option<Vec<&[u8]>> {
     if !has_ndjson_boundary(payload) {
         return None;
     }
@@ -144,8 +145,7 @@ pub fn split_ndjson(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
         .decode(payload, &DecodeLimits::UNBOUNDED)
         .ok()?
         .records;
-    (records.len() > 1 && records.iter().all(|r| r.first() == Some(&b'{')))
-        .then(|| records.iter().map(|r| r.to_vec()).collect())
+    (records.len() > 1 && records.iter().all(|r| r.first() == Some(&b'{'))).then_some(records)
 }
 
 #[cfg(test)]
@@ -321,7 +321,7 @@ mod tests {
             );
         }
         assert_eq!(
-            parse_payload(&elements[2]).expect("third record")["event"]["code"],
+            parse_payload(elements[2]).expect("third record")["event"]["code"],
             "IPACCESSLOGDP",
             "the last record survives the split as itself"
         );

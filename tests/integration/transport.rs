@@ -36,7 +36,7 @@ async fn inject_then_recv_returns_message() {
     assert_eq!(messages.len(), 1, "Should receive exactly 1 message");
 
     let msg = &messages[0];
-    assert_eq!(msg.payload, b"hello world");
+    assert_eq!(&msg.payload[..], b"hello world");
     assert_eq!(&*msg.topic, "test-topic");
     assert_eq!(msg.partition, 0);
     assert!(
@@ -80,7 +80,7 @@ async fn inject_with_key_preserves_key() {
     assert_eq!(messages.len(), 1);
 
     let msg = &messages[0];
-    assert_eq!(msg.payload, b"payload-data");
+    assert_eq!(&msg.payload[..], b"payload-data");
     assert!(msg.key.is_some(), "Keyed inject should populate key");
     let key_bytes = msg.key.as_ref().unwrap();
     assert_eq!(key_bytes, b"user-42");
@@ -302,7 +302,7 @@ async fn handles_empty_payload() {
 
     let messages = transport.recv(10).await.expect("recv");
     assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].payload, [] as [u8; 0]);
+    assert!(messages[0].payload.is_empty());
 }
 
 // ============================================================================
