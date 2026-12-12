@@ -26,11 +26,13 @@ const BODIES: [&str; 4] = [
     "w2/m3_ndjson.ndjson",
 ];
 
+/// Each arm's expected bytes and digest, under the corpus root.
+const EXPECTED: &str = "w2/expected.json";
+
 /// The batched-message workload.
 pub static WORKLOAD: Workload = Workload {
     name: "w2_batched_messages",
     n: 10_000,
-    expected: "w2/expected.json",
     arms: &[
         Arm {
             name: "control_copy_batch_b100",
@@ -41,6 +43,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "control",
             boundary: "copied record",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: control,
         },
         Arm {
@@ -52,6 +56,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "intake, array and ndjson",
             boundary: "split record",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: split,
         },
         Arm {
@@ -63,6 +69,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "intake, array and ndjson",
             boundary: "intake record",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: fan_out,
         },
     ],
@@ -97,21 +105,21 @@ impl Iteration for Batch {
     }
 }
 
-fn control() -> Built {
-    build(control_step)
+fn control(arm: &Arm) -> Built {
+    build(arm, control_step)
 }
 
-fn split() -> Built {
-    build(split_step)
+fn split(arm: &Arm) -> Built {
+    build(arm, split_step)
 }
 
-fn fan_out() -> Built {
-    build(fan_out_step)
+fn fan_out(arm: &Arm) -> Built {
+    build(arm, fan_out_step)
 }
 
 /// Read the fixtures and build the arm's state. The records a batch splits
 /// into come from their own fixture, so the control never runs the intake.
-fn build(step: fn(&mut Batch) -> Done) -> Built {
+fn build(arm: &Arm, step: fn(&mut Batch) -> Done) -> Built {
     let bodies: Vec<Vec<u8>> = BODIES.iter().map(|name| harness::read(name)).collect();
     let bodies = harness::cycle(&bodies, MESSAGES);
     let records = harness::cycle(&harness::lines(&harness::read("w2/records.ndjson")), B);
@@ -124,6 +132,7 @@ fn build(step: fn(&mut Batch) -> Done) -> Built {
             records,
         }),
         fingerprint,
+        expected: harness::expected_entry(EXPECTED, arm),
     }
 }
 

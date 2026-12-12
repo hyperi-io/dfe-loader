@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
-//! The config, table schemas, row encoder and sink every workload's arms share.
+//! The config, table schemas and row encoder every workload's arms share.
 //!
 //! The loader runs on defaults here: `_source` names the table in `dfe`, a
 //! record naming none lands in `dfe.main`, and every table has the columns in
-//! `fixtures/columns.tsv`. The sink stands where the ClickHouse client's HTTP
-//! body goes. It drops each row after folding it into a fixed-size digest, with
-//! no buffer, so occupancy is the same at every iteration's start.
+//! `fixtures/columns.tsv`. The harness's sink stands where the ClickHouse
+//! client's HTTP body goes. It drops each row after folding it into a
+//! fixed-size digest, with no buffer, so occupancy is the same at every
+//! iteration's start.
 
 use std::sync::Arc;
 
@@ -182,50 +183,6 @@ impl Encoder {
         Done {
             records: self.ends.len() as u64,
             bytes: self.arena.len() as u64,
-        }
-    }
-}
-
-/// Where encoded rows end: it folds each into a digest and drops it.
-pub struct Sink {
-    digest: u64,
-    records: u64,
-    bytes: u64,
-}
-
-impl Sink {
-    /// A sink that has taken nothing.
-    pub const fn new() -> Self {
-        Self {
-            digest: harness::FNV_OFFSET,
-            records: 0,
-            bytes: 0,
-        }
-    }
-
-    /// Start an iteration over, so its digest covers that iteration alone.
-    pub fn begin(&mut self) {
-        *self = Self::new();
-    }
-
-    /// Fold `row` in.
-    #[inline(never)]
-    pub fn take(&mut self, row: &[u8]) {
-        self.digest = harness::fold_record(self.digest, row);
-        self.records += 1;
-        self.bytes += row.len() as u64;
-    }
-
-    /// The digest of the rows taken since [`Sink::begin`].
-    pub const fn digest(&self) -> u64 {
-        self.digest
-    }
-
-    /// The rows and bytes taken since [`Sink::begin`].
-    pub const fn done(&self) -> Done {
-        Done {
-            records: self.records,
-            bytes: self.bytes,
         }
     }
 }
