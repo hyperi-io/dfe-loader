@@ -138,6 +138,8 @@ Each element keeps its source message's topic, partition and offset, so a batch 
 
 The split belongs at the consumer, so a producer's choice of wire format cannot lose records. An array that reaches the processor unsplit is refused as `payload is a JSON array, not a record object` rather than coming back as a ClickHouse encode error on an empty column.
 
+On an external topic with [autoparse](routing.md#autoparse) on, each record is then parsed on the worker pool, and a record a format takes is replaced by its fields' JSON before the memory guard counts it.
+
 ## 1. Parse
 
 A payload must open a JSON object or array (`{` or `[` after any leading

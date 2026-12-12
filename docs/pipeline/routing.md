@@ -166,6 +166,31 @@ Each replacement increments `loader_external_org_id_replaced_total{topic}` or `l
 
 The tenant is replaced at `org_id_field`. The source is replaced in `_source` and in every field `metadata.source_fields` and `table_fields` name, so changing those lists does not open a way round the policy. The `_json` and `_raw` captures hold the payload as the sender wrote it, forged values included. The columns hold the replaced ones.
 
+## Autoparse
+
+Off by default. An external pipeline may write text lines rather than JSON. With a topic's `autoparse.enabled` on, the loader runs grippo's format detection over each record on that topic and loads a record a format takes as that format's fields:
+
+```yaml
+routing:
+  external_topics:
+    - topic: fw_land
+      org_id: acme
+      source: fw
+      autoparse:
+        enabled: true
+        candidates: [syslog, cef, leef, xml, gelf]   # the default
+```
+
+- A CEF, LEEF or XML line loads with its fields at the top level (`device_vendor`, `src`). A syslog line loads its header fields, and a CEF, LEEF or XML body goes under the body's format (`cef.*`).
+- A JSON record is tried only when a candidate reads JSON. `gelf` does, so a GELF document loads as GELF's fields, its `_` prefixes dropped. A plain JSON record loads as it came.
+- A record no format takes loads as it would with autoparse off. A text line is then dead-lettered as not JSON. So is a Windows event whose `EventData` repeats `Data`, which grippo's JSON writer can't spell yet.
+- A record a format took keeps only its fields. The line it arrived as isn't kept in `_raw`.
+- Autoparse runs before the tenant policy and routing, so both read the extracted fields. Each record counts on `dfe_loader_autoparse_hits_total{format}` or `dfe_loader_autoparse_misses_total`.
+
+`candidates` names grippo formats in the order they are tried. `ndjson` is never a default: it would flatten every JSON record's nested keys. An empty list or a format this build doesn't detect fails the load. The plan is compiled when the config loads and on every reload, never per record, and a record no format takes allocates nothing.
+
+`autowash` reads as `autoparse` in a config file, for Leeloo (The Fifth Element). A block setting both fails to load. An environment override sets the whole list (`DFE_LOADER_ROUTING__EXTERNAL_TOPICS`), where either spelling works. One indexed into the list fails the load.
+
 ## A routing edit applies without a restart
 
 The loader watches its config file (`hot_reload.enabled`, on unless set false). On a change it rebuilds the router, the header extractor and the default table from the edited `routing` and `metadata`. Startup pre-warms the schemas of the default table and every `source_to_table` target. A reload pre-warms the ones it holds no fresh schema for, a table whose `table_schema_versions` entry changed among them, and leaves a table held absent to the recheck described below. A source table the pre-warm finds absent is not recorded absent: the engine writes a source's routing and creates its table together. A table `table_schemas` lists takes its first batch from those columns, and any other resolves from the pending-schema buffer. An absent default table is reported at once. Rows in the buffers keep the table they were routed to, and no offset is committed for them until they land. `routing.dlq` is the exception: the DLQ is opened at startup, so a change there logs a restart warning. The deployment contract lists `routing` and `metadata.table_capture_modes` in `hot_paths`, so on Kubernetes an edit to either reaches the running pods without rolling them.

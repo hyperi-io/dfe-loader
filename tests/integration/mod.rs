@@ -4,6 +4,8 @@
 //! Integration tests
 
 #[cfg(feature = "testcontainers")]
+mod autoparse;
+#[cfg(feature = "testcontainers")]
 mod broker_startup;
 mod clickhouse;
 mod clickhouse_error_bodies;

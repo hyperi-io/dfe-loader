@@ -21,7 +21,7 @@ Core holds:
 - `integration::shared_services::clickhouse_main_cases`: schema fetch, a RowBinary insert, the count back and a missing table, over HTTP, native, HTTPS and native TLS
 - `integration::shared_services::kafka_main_cases`: records produced before the consumer starts arrive in order, and a commit holds for the group
 
-Full adds every other real-server test: the inserter, readiness, data type, DLQ, offset, rebalance, outage, gRPC and hot-reload suites, the TLS trust-store matrix, the container hygiene checks and the live check of the error fixtures. The decision rule for a new test: if the server changed how it behaves, is this the test that should catch it? Yes means a real server, in full unless it is one of the main cases. No means a captured fixture, in core.
+Full adds every other real-server test: the autoparse, inserter, readiness, data type, DLQ, offset, rebalance, outage, gRPC and hot-reload suites, the TLS trust-store matrix, the container hygiene checks and the live check of the error fixtures. The decision rule for a new test: if the server changed how it behaves, is this the test that should catch it? Yes means a real server, in full unless it is one of the main cases. No means a captured fixture, in core.
 
 ## Services, one instance each per run
 

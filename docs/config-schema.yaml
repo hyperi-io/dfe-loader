@@ -665,6 +665,18 @@ $defs:
         description: Why this peer can't do the profile, logged once at startup.
         type: string
         default: ""
+      extends:
+        description: |-
+          Published configurations to add: `mozilla-modern`,
+          `mozilla-intermediate` or `iana-recommended`.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type:
+            - string
+            - integer
+        default: []
       versions:
         description: Versions to add, such as `tls12`.
         anyOf:
@@ -1715,10 +1727,39 @@ $defs:
         items:
           type: string
         default: []
+      autoparse:
+        description: |-
+          Detect each record's format and load a record a format takes as its
+          fields, before the tenant policy and routing read it (off by default).
+          `autowash` is the same key in a config file.
+        $ref: "#/$defs/AutoparseConfig"
+        default:
+          enabled: false
+          candidates: null
     required:
     - topic
     - org_id
     - source
+  AutoparseConfig:
+    description: One external topic's `autoparse` block.
+    type: object
+    properties:
+      enabled:
+        description: Detect each record's format and load the fields it holds. Off by default.
+        type: boolean
+        default: false
+      candidates:
+        description: |-
+          The grippo formats tried, in order. Unset takes `[syslog, cef, leef,
+          xml, gelf]`. `ndjson` is never a default: it would re-write every JSON
+          record with its nested keys flattened.
+        type:
+        - array
+        - "null"
+        items:
+          type: string
+        default: null
+    additionalProperties: false
   TableColumn:
     description: One column of a deployed table, as `system.columns` lists it.
     type: object
