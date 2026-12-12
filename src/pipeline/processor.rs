@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use serde_json::Value;
 use tracing::{debug, error, trace, warn};
 
@@ -393,8 +394,10 @@ impl MessageProcessor<'_> {
             let sourced_json = promoted.sourced_json;
             let mut promoted = promoted.fields;
             // A `_json` a directive filled is the column's value, so no splice replaces it.
-            let splice = || -> Option<Arc<[u8]>> {
-                (!sourced_json).then(|| Arc::from(msg.payload.as_slice()))
+            // A copy, because the buffer holds it until the row flushes and a view would
+            // hold the transport's whole received batch with it.
+            let splice = || -> Option<Bytes> {
+                (!sourced_json).then(|| Bytes::copy_from_slice(&msg.payload))
             };
 
             // raw_payload carries Kafka bytes for the zero-copy _json splice, so
@@ -403,7 +406,7 @@ impl MessageProcessor<'_> {
             // extracted_only: neither -- no raw payload passed to inserter.
             // json_only and extracted_only keep _raw NULL, so a raw field the
             // header pass promoted is dropped, as on the legacy path.
-            let raw: Option<Arc<[u8]>> = match capture_mode {
+            let raw: Option<Bytes> = match capture_mode {
                 CaptureMode::Full => splice(),
                 CaptureMode::JsonOnly => {
                     promoted.remove(raw_output);
@@ -540,6 +543,7 @@ impl MessageProcessor<'_> {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use serde_json::json;
 
     use crate::clickhouse::SchemaCache;
@@ -659,7 +663,7 @@ mod tests {
 
         fn make_msg_on(&self, topic: &str, payload: &[u8]) -> KafkaMessage {
             KafkaMessage {
-                payload: payload.to_vec(),
+                payload: Bytes::copy_from_slice(payload),
                 topic: Arc::from(topic),
                 partition: 0,
                 offset: 1,
@@ -879,7 +883,7 @@ mod tests {
 
         assert_eq!(outcome.errors, 1);
         assert_eq!(outcome.dead_letters.len(), 1, "only the broken record");
-        assert_eq!(outcome.dead_letters[0].payload, br#"{"b":tru}"#);
+        assert_eq!(&outcome.dead_letters[0].payload[..], br#"{"b":tru}"#);
         assert!(
             outcome.dead_letters[0].reason.contains("JSON parse error"),
             "{}",
@@ -1476,7 +1480,7 @@ mod tests {
     #[test]
     fn process_raw_only_preserves_raw_payload_not_passed_to_inserter() {
         // In the legacy path (no schema cache), RawOnly writes to _raw via UTF-8.
-        // raw_payload (Arc<[u8]>) is None for RawOnly/ExtractedOnly in json_primary;
+        // raw_payload (Bytes) is None for RawOnly/ExtractedOnly in json_primary;
         // in legacy it's also None.
         let mut config = Config::default();
         config.metadata.enabled = true;

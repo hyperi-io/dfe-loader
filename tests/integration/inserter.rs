@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
 use dfe_loader::clickhouse::config::InsertFormat;
@@ -380,7 +381,7 @@ async fn test_rowbinary_json_from_raw_payload() {
     .with_insert_format(InsertFormat::RowBinary);
 
     // Extractor-path rows: _json is NOT in the map — raw payload passed separately.
-    // This is the zero-copy path: raw Kafka bytes → Arc<[u8]> → RowBinary wire.
+    // This is the zero-copy path: raw Kafka bytes → Bytes → RowBinary wire.
     let rows: Vec<Map<String, Value>> = vec![
         json!({"_timestamp": "2026-04-09 10:00:00.000", "_org_id": "acme", "severity": "high"})
             .as_object()
@@ -392,11 +393,9 @@ async fn test_rowbinary_json_from_raw_payload() {
             .clone(),
     ];
 
-    let raw_payloads: Vec<Arc<[u8]>> = vec![
-        Arc::from(
-            br#"{"severity":"high","src_ip":"10.0.0.1","detail":"login attempt"}"#.as_slice(),
-        ),
-        Arc::from(br#"{"severity":"low","src_ip":"10.0.0.2","detail":"heartbeat"}"#.as_slice()),
+    let raw_payloads: Vec<Bytes> = vec![
+        Bytes::from_static(br#"{"severity":"high","src_ip":"10.0.0.1","detail":"login attempt"}"#),
+        Bytes::from_static(br#"{"severity":"low","src_ip":"10.0.0.2","detail":"heartbeat"}"#),
     ];
 
     let result = inserter.insert_rows(&full_name, &rows, &raw_payloads).await;

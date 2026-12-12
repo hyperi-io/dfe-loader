@@ -18,6 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use compact_str::CompactString;
 use serde_json::{Map, Value, json};
 
@@ -314,9 +315,9 @@ async fn test_zoned_timestamps_land_at_their_utc_instant_on_both_formats() {
                 .clone()
             })
             .collect();
-        let raw: Vec<Arc<[u8]>> = forms
+        let raw: Vec<Bytes> = forms
             .iter()
-            .map(|text| Arc::from(format!(r#"{{"at":"{text}"}}"#).into_bytes()))
+            .map(|text| Bytes::from(format!(r#"{{"at":"{text}"}}"#).into_bytes()))
             .collect();
 
         let inserter = Inserter::new(client.clone(), ch.clone(), fast_fail_config())
@@ -425,8 +426,8 @@ async fn test_rowbinary_parameterised_json_column_lands() {
         .unwrap()
         .clone(),
     ];
-    let raw: Vec<Arc<[u8]>> = vec![Arc::from(
-        br#"{"message":"Accepted publickey for derek","source":{"ip":"172.17.3.4"}}"#.as_slice(),
+    let raw: Vec<Bytes> = vec![Bytes::from_static(
+        br#"{"message":"Accepted publickey for derek","source":{"ip":"172.17.3.4"}}"#,
     )];
 
     let inserted = inserter
@@ -1375,7 +1376,7 @@ async fn a_row_the_server_refuses_against_a_current_schema_is_salvaged_not_retri
     let rows: Vec<Map<String, Value>> = (0..5u64)
         .map(|id| json!({ "id": id }).as_object().unwrap().clone())
         .collect();
-    let raw_payloads: Vec<Arc<[u8]>> = (0..5u64)
+    let raw_payloads: Vec<Bytes> = (0..5u64)
         .map(|id| {
             let body = if id == 2 {
                 format!(
@@ -1384,7 +1385,7 @@ async fn a_row_the_server_refuses_against_a_current_schema_is_salvaged_not_retri
             } else {
                 format!(r#"{{"id":{id}}}"#)
             };
-            Arc::from(body.into_bytes().as_slice())
+            Bytes::from(body.into_bytes())
         })
         .collect();
 
@@ -2192,7 +2193,7 @@ async fn common_header_survives(test: &str, format: InsertFormat) {
     );
 
     let inserter = Inserter::new(client.clone(), ch, fast_fail_config()).with_insert_format(format);
-    let raw: Arc<[u8]> = Arc::from(payload.as_slice());
+    let raw: Bytes = Bytes::copy_from_slice(payload);
     let inserted = inserter
         .insert_rows(&qualified, &[row], &[raw])
         .await

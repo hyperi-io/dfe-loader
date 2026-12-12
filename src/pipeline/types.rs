@@ -3,9 +3,9 @@
 
 //! Shared types for the pipeline processing stages.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
@@ -22,7 +22,7 @@ pub struct ProcessedMessage {
     /// Transformed field map ready for ClickHouse insertion.
     pub data: serde_json::Map<String, Value>,
     /// Raw payload bytes for zero-copy `_json` splice (json_primary path only).
-    pub raw_payload: Option<Arc<[u8]>>,
+    pub raw_payload: Option<Bytes>,
     /// Kafka offset for commit tracking.
     pub kafka_offset: KafkaOffset,
     /// The table routing chose, when the destination was rewritten because

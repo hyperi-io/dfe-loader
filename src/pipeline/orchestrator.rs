@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
@@ -1392,7 +1393,7 @@ impl Orchestrator {
         let mut per_batch_offsets: Vec<Vec<KafkaOffset>> = Vec::with_capacity(batches.len());
         let mut per_batch_bytes: Vec<u64> = Vec::with_capacity(batches.len());
         let mut per_batch_tables: Vec<String> = Vec::with_capacity(batches.len());
-        let mut per_batch_payloads: Vec<Vec<Arc<[u8]>>> = Vec::with_capacity(batches.len());
+        let mut per_batch_payloads: Vec<Vec<Bytes>> = Vec::with_capacity(batches.len());
         let batches_for_insert: Vec<FlushBatch> = batches
             .into_iter()
             .map(|mut b| {
@@ -1840,7 +1841,7 @@ impl Orchestrator {
         }
         super::coordinator::record_dlq_routed(action, &reason, &msg.location());
         let source = scalo::dlq::DlqSource::kafka(&*msg.topic, msg.partition, msg.offset);
-        let entry = DlqEntry::new("loader", reason, msg.payload).with_source(source);
+        let entry = DlqEntry::new("loader", reason, Vec::from(msg.payload)).with_source(source);
         DeadLetter::new(entry, msg.token)
     }
 
@@ -3263,7 +3264,7 @@ fn attach_row_offsets(failed: &mut [FailedRow], offsets: &[KafkaOffset]) {
 ///
 /// The reason names the table and column but never a value: scalo logs it, and
 /// the payload already carries the row.
-fn rejected_entry(table: &str, payloads: &[Arc<[u8]>], row: &FailedRow) -> Option<DeadLetter> {
+fn rejected_entry(table: &str, payloads: &[Bytes], row: &FailedRow) -> Option<DeadLetter> {
     let payload = rejected_payload(payloads, row)?;
     let reason = format!("clickhouse_permanent_reject table={table}: {}", row.reason);
     let entry = DlqEntry::new("loader", reason, payload).with_destination(table);
@@ -3284,7 +3285,7 @@ fn rejected_entry(table: &str, payloads: &[Arc<[u8]>], row: &FailedRow) -> Optio
 /// the rows with none.
 fn queue_rejected<'a>(
     table: &str,
-    payloads: &[Arc<[u8]>],
+    payloads: &[Bytes],
     failed: &'a [FailedRow],
     dead_letters: &mut Vec<DeadLetter>,
 ) -> Vec<&'a FailedRow> {
@@ -3440,7 +3441,7 @@ async fn next_intake(
 ///
 /// `None` means there is nothing to write, and the flush path counts the row
 /// lost.
-fn rejected_payload(payloads: &[Arc<[u8]>], row: &FailedRow) -> Option<Vec<u8>> {
+fn rejected_payload(payloads: &[Bytes], row: &FailedRow) -> Option<Vec<u8>> {
     if let Some(raw) = payloads.get(row.row_index).filter(|p| !p.is_empty()) {
         return Some(raw.to_vec());
     }
@@ -3471,6 +3472,15 @@ struct FanOut {
     ndjson: u64,
     /// Records those messages expanded into.
     ndjson_records: u64,
+}
+
+/// One split record as a view into its message's buffer, or a copy if the
+/// splitter handed back bytes from outside it.
+fn element_bytes(payload: &Bytes, element: &[u8]) -> Bytes {
+    payload.subslice_range(element).map_or_else(
+        || Bytes::copy_from_slice(element),
+        |range| payload.slice(range),
+    )
 }
 
 /// Expand every batched message into one message per record, then take out
@@ -3554,8 +3564,8 @@ fn split_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
         fan.messages.extend(
             elements
                 .into_iter()
-                .map(|payload| crate::kafka::KafkaMessage {
-                    payload,
+                .map(|element| crate::kafka::KafkaMessage {
+                    payload: element_bytes(&msg.payload, element),
                     topic: Arc::clone(&msg.topic),
                     partition: msg.partition,
                     offset: msg.offset,
@@ -3589,7 +3599,7 @@ fn expire_pending(
     }
     memory_guard.release(msg.payload.len() as u64);
     let source = scalo::dlq::DlqSource::kafka(&*msg.topic, msg.partition, msg.offset);
-    let entry = DlqEntry::new("loader", reason_str, msg.payload).with_source(source);
+    let entry = DlqEntry::new("loader", reason_str, Vec::from(msg.payload)).with_source(source);
     DeadLetter::new(entry, msg.token)
 }
 
@@ -3739,7 +3749,7 @@ mod tests {
 
     fn msg_at(offset: i64, payload: &[u8]) -> crate::kafka::KafkaMessage {
         crate::kafka::KafkaMessage {
-            payload: payload.to_vec(),
+            payload: Bytes::copy_from_slice(payload),
             topic: Arc::from("dfe.events"),
             partition: 3,
             offset,
@@ -3765,8 +3775,14 @@ mod tests {
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
         assert_eq!(fan.messages.len(), 2);
-        assert_eq!(fan.messages[0].payload, br#"{"_source": "syslog", "n": 1}"#);
-        assert_eq!(fan.messages[1].payload, br#"{"_source": "syslog", "n": 2}"#);
+        assert_eq!(
+            &fan.messages[0].payload[..],
+            br#"{"_source": "syslog", "n": 1}"#
+        );
+        assert_eq!(
+            &fan.messages[1].payload[..],
+            br#"{"_source": "syslog", "n": 2}"#
+        );
         for m in &fan.messages {
             assert_eq!(&*m.topic, "dfe.events");
             assert_eq!(m.partition, 3);
@@ -3791,8 +3807,8 @@ mod tests {
         assert_eq!(fan.ndjson, 0);
         assert_eq!(fan.ndjson_records, 0);
         assert_eq!(fan.messages.len(), 2);
-        assert_eq!(fan.messages[0].payload, br#"{"a": 1}"#);
-        assert_eq!(fan.messages[1].payload, br#"{"b": 2}"#);
+        assert_eq!(&fan.messages[0].payload[..], br#"{"a": 1}"#);
+        assert_eq!(&fan.messages[1].payload[..], br#"{"b": 2}"#);
     }
 
     #[test]
@@ -3806,7 +3822,7 @@ mod tests {
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
-        let payloads: Vec<&[u8]> = fan.messages.iter().map(|m| m.payload.as_slice()).collect();
+        let payloads: Vec<&[u8]> = fan.messages.iter().map(|m| m.payload.as_ref()).collect();
         assert_eq!(
             payloads,
             vec![
@@ -3941,9 +3957,9 @@ mod tests {
                 // it goes whole; the NDJSON split skips values iteratively, so
                 // only its deep line goes.
                 assert_eq!(offsets(&fan.messages), vec![1, 5], "depth {depth}");
-                assert_eq!(fan.messages[1].payload, br#"{"n":1}"#);
+                assert_eq!(&fan.messages[1].payload[..], br#"{"n":1}"#);
                 assert_eq!(offsets(&fan.too_deep), vec![2, 3, 4, 5], "depth {depth}");
-                let taken: Vec<&[u8]> = fan.too_deep.iter().map(|m| m.payload.as_slice()).collect();
+                let taken: Vec<&[u8]> = fan.too_deep.iter().map(|m| m.payload.as_ref()).collect();
                 assert_eq!(
                     taken,
                     vec![
@@ -4153,7 +4169,7 @@ mod tests {
     }
 
     /// The DLQ entries the flush path builds for a batch's rejected rows.
-    fn rejected_entries(payloads: &[Arc<[u8]>], failed: &[FailedRow]) -> Vec<DeadLetter> {
+    fn rejected_entries(payloads: &[Bytes], failed: &[FailedRow]) -> Vec<DeadLetter> {
         failed
             .iter()
             .filter_map(|row| rejected_entry("dfe.main", payloads, row))
@@ -4168,8 +4184,10 @@ mod tests {
     async fn dead_letters_placed_with_no_batch_are_committed() {
         let dir = dlq_dir("dlq-only");
         let dlq = file_dlq(&dir);
-        let payloads: Vec<Arc<[u8]>> =
-            vec![Arc::from(&b"{\"n\":1}"[..]), Arc::from(&b"{\"n\":2}"[..])];
+        let payloads: Vec<Bytes> = vec![
+            Bytes::from_static(b"{\"n\":1}"),
+            Bytes::from_static(b"{\"n\":2}"),
+        ];
         let dead_letters = rejected_entries(&payloads, &rejected_rows(2, "code 117"));
         let mut orchestrator = Orchestrator::new(Config::default());
         settle(&mut orchestrator, Some(&dlq), dead_letters, in_30s()).await;
@@ -4208,7 +4226,7 @@ mod tests {
         let rejected = scalo::transport::KafkaToken::new(Arc::from("dfe-events"), 3, 70);
         orchestrator.dead_letter_duplicate_header(vec![(
             crate::kafka::KafkaMessage {
-                payload: b"{}".to_vec(),
+                payload: Bytes::from_static(b"{}"),
                 topic: Arc::from("dfe-events"),
                 partition: 2,
                 offset: 40,
@@ -4228,7 +4246,7 @@ mod tests {
             reason: "code 117".to_string(),
             row_json: None,
         };
-        dead_letters.extend(rejected_entries(&[Arc::from(&b"{}"[..])], &[row]));
+        dead_letters.extend(rejected_entries(&[Bytes::from_static(b"{}")], &[row]));
         settle(&mut orchestrator, Some(&dlq), dead_letters, in_30s()).await;
 
         let mut committed = orchestrator.dlq_commit(Vec::new());
@@ -4256,8 +4274,8 @@ mod tests {
         let dlq = file_dlq(&dir);
 
         let rows = 20_000;
-        let payloads: Vec<Arc<[u8]>> = (0..rows)
-            .map(|i| Arc::from(format!("{{\"n\":{i}}}").into_bytes().as_slice()))
+        let payloads: Vec<Bytes> = (0..rows)
+            .map(|i| Bytes::from(format!("{{\"n\":{i}}}").into_bytes()))
             .collect();
         let dead_letters =
             rejected_entries(&payloads, &rejected_rows(rows, "server error code 117"));
@@ -4290,7 +4308,7 @@ mod tests {
         let dlq = file_dlq(&dir);
         dlq.shutdown().await.expect("stop the drain");
 
-        let payloads: Vec<Arc<[u8]>> = (0..10).map(|_| Arc::from(&b"{}"[..])).collect();
+        let payloads: Vec<Bytes> = (0..10).map(|_| Bytes::from_static(b"{}")).collect();
         let dead_letters = rejected_entries(&payloads, &rejected_rows(10, "code 117"));
         let mut orchestrator = Orchestrator::new(Config::default());
         settle(&mut orchestrator, Some(&dlq), dead_letters, in_30s()).await;
@@ -4341,7 +4359,7 @@ mod tests {
         let dir = dlq_dir("deadline");
         let dlq = file_dlq(&dir);
         let service = break_the_writer(&dir);
-        let payloads: Vec<Arc<[u8]>> = vec![Arc::from(&b"{}"[..])];
+        let payloads: Vec<Bytes> = vec![Bytes::from_static(b"{}")];
         let dead_letters = rejected_entries(&payloads, &rejected_rows(1, "code 117"));
 
         let recorder = crate::metrics::counting::CountingRecorder::default();
@@ -4540,7 +4558,7 @@ mod tests {
             "a DLQ with no backend refuses a confirmed write"
         );
 
-        let payloads: Vec<Arc<[u8]>> = vec![Arc::from(&b"{\"n\":1}"[..])];
+        let payloads: Vec<Bytes> = vec![Bytes::from_static(b"{\"n\":1}")];
         let dead_letters = rejected_entries(&payloads, &rejected_rows(1, "code 117"));
         let mut orchestrator = Orchestrator::new(Config::default());
         let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
@@ -4583,7 +4601,7 @@ mod tests {
         let dlq = spawn_dlq(&config).expect("the gRPC DLQ starts");
         assert!(dlq.is_enabled(), "the file backend built");
 
-        let payloads: Vec<Arc<[u8]>> = vec![Arc::from(&b"{\"n\":1}"[..])];
+        let payloads: Vec<Bytes> = vec![Bytes::from_static(b"{\"n\":1}")];
         let dead_letters = rejected_entries(&payloads, &rejected_rows(1, "code 117"));
         assert!(
             matches!(
@@ -4623,13 +4641,9 @@ mod tests {
         let dlq = file_dlq(&dir);
         // A value a reason must never carry: scalo logs the reason.
         let refused = "lambda.amazonaws.com";
-        let payloads: Vec<Arc<[u8]>> = vec![
-            Arc::from(&b"{\"source_ip\":\"10.0.0.1\"}"[..]),
-            Arc::from(
-                format!("{{\"source_ip\":\"{refused}\"}}")
-                    .into_bytes()
-                    .as_slice(),
-            ),
+        let payloads: Vec<Bytes> = vec![
+            Bytes::from_static(b"{\"source_ip\":\"10.0.0.1\"}"),
+            Bytes::from(format!("{{\"source_ip\":\"{refused}\"}}")),
         ];
         // Salvage isolated row 1 only; row 0 landed.
         let failed = vec![FailedRow {
@@ -4691,7 +4705,7 @@ mod tests {
         // once, so the inserter attaches the promoted row instead.
         let dir = dlq_dir("norawpayload");
         let dlq = file_dlq(&dir);
-        let payloads: Vec<Arc<[u8]>> = vec![Arc::from(&[][..])];
+        let payloads: Vec<Bytes> = vec![Bytes::new()];
         let failed = vec![FailedRow {
             row_index: 0,
             offset: Some(offset("dfe-events", 0, 10)),
@@ -4732,11 +4746,11 @@ mod tests {
             reason: "code 117".to_string(),
             row_json: Some(row_bytes.clone()),
         };
-        let empty: Vec<Arc<[u8]>> = vec![Arc::from(&[][..])];
+        let empty: Vec<Bytes> = vec![Bytes::new()];
         assert_eq!(rejected_payload(&empty, &failed), Some(row_bytes));
 
         // A raw payload that IS present still wins — no re-serialisation.
-        let raw: Vec<Arc<[u8]>> = vec![Arc::from(&b"{\"user\":\"kaz\"}"[..])];
+        let raw: Vec<Bytes> = vec![Bytes::from_static(b"{\"user\":\"kaz\"}")];
         assert_eq!(
             rejected_payload(&raw, &failed),
             Some(b"{\"user\":\"kaz\"}".to_vec())
@@ -5036,7 +5050,7 @@ mod tests {
         // A 64-deep record, the deepest a sender takes, is 65 deep under _json.
         let envelope = format!(r#"{{"service":"receiver","_json":{}}}"#, nested_object(64));
         let fan = fan_out_batched_records(vec![crate::kafka::KafkaMessage {
-            payload: envelope.into_bytes(),
+            payload: Bytes::from(envelope),
             topic: Arc::from("dfe_loader_dlq"),
             partition: 0,
             offset: 5,
@@ -5053,7 +5067,7 @@ mod tests {
         // A record that waited past the age cap for an absent dlq table.
         orchestrator.retire_pending(vec![(
             crate::kafka::KafkaMessage {
-                payload: br#"{"service":"fetcher","_json":{}}"#.to_vec(),
+                payload: Bytes::from_static(br#"{"service":"fetcher","_json":{}}"#),
                 topic: Arc::from("dfe_fetcher_dlq"),
                 partition: 0,
                 offset: 3,
@@ -5318,11 +5332,11 @@ mod tests {
 
     /// Rows 0 and 2 carry payloads; row 1 carries neither a raw payload nor a
     /// serialised row, which the inserter never produces, so it is built here.
-    fn a_batch_with_one_unplaceable_row() -> (Vec<Arc<[u8]>>, Vec<KafkaOffset>, Vec<FailedRow>) {
-        let payloads: Vec<Arc<[u8]>> = vec![
-            Arc::from(&b"{\"n\":0}"[..]),
-            Arc::from(&[][..]),
-            Arc::from(&b"{\"n\":2}"[..]),
+    fn a_batch_with_one_unplaceable_row() -> (Vec<Bytes>, Vec<KafkaOffset>, Vec<FailedRow>) {
+        let payloads: Vec<Bytes> = vec![
+            Bytes::from_static(b"{\"n\":0}"),
+            Bytes::new(),
+            Bytes::from_static(b"{\"n\":2}"),
         ];
         let batch: Vec<KafkaOffset> = (40..43).map(|off| offset("dfe-events", 0, off)).collect();
         let mut failed: Vec<FailedRow> = (0..3)
@@ -6159,7 +6173,7 @@ mod tests {
             ),
         );
         let msg = crate::kafka::KafkaMessage {
-            payload: b"{}".to_vec(),
+            payload: Bytes::from_static(b"{}"),
             topic: Arc::from("dfe-events"),
             partition,
             offset: off,
@@ -6374,7 +6388,7 @@ mod tests {
             table,
             serde_json::Map::new(),
             Some(offset("dfe-events", partition, off)),
-            Some(Arc::from(READ_PAYLOAD)),
+            Some(Bytes::from_static(READ_PAYLOAD)),
             READ_PAYLOAD.len() as u64,
         );
     }
@@ -6504,7 +6518,7 @@ mod tests {
             .expect("gRPC backend binds on an ephemeral port");
         let mut orchestrator = Orchestrator::new(Config::default());
         let message = |partition: i32, off: i64| crate::kafka::KafkaMessage {
-            payload: READ_PAYLOAD.to_vec(),
+            payload: Bytes::from_static(READ_PAYLOAD),
             topic: Arc::from("dfe-events"),
             partition,
             offset: off,

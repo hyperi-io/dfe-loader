@@ -34,9 +34,9 @@ async fn test_memory_adapter_inject_and_recv() {
     let messages = adapter.recv(10).await.unwrap();
 
     assert_eq!(messages.len(), 3);
-    assert_eq!(messages[0].payload, b"message 1");
-    assert_eq!(messages[1].payload, b"message 2");
-    assert_eq!(messages[2].payload, b"message 3");
+    assert_eq!(&messages[0].payload[..], b"message 1");
+    assert_eq!(&messages[1].payload[..], b"message 2");
+    assert_eq!(&messages[2].payload[..], b"message 3");
 
     // All messages should have the configured topic
     for msg in &messages {
@@ -430,7 +430,7 @@ async fn test_buffer_accumulates_messages() {
 
         let offset = KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
 
-        let raw: std::sync::Arc<[u8]> = std::sync::Arc::from(msg.payload.as_slice());
+        let raw = msg.payload.clone();
         buffer_manager.push(&route, result.data, Some(offset), Some(raw));
     }
 
