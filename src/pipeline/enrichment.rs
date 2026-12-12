@@ -20,7 +20,7 @@ use crate::enrich::risk::{RiskInput, RiskOutput, RiskScorer};
 /// Active enrichment pipeline (GeoIP + reputation + risk scoring).
 ///
 /// All components are optional. Lookups are `&self` — safe for parallel processing.
-pub(crate) struct EnrichmentPipeline {
+pub struct EnrichmentPipeline {
     /// IP field names to check in event data (first match wins).
     pub ip_fields: Vec<String>,
     /// GeoIP lookup (city + ASN).

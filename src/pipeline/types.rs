@@ -43,7 +43,7 @@ pub struct ProcessedMessage {
 /// a table is re-resolved on a short, doubling wait up to `live_cap`, so it
 /// starts receiving its data within seconds. Any other table keeps the full
 /// `ttl`.
-pub(crate) struct AbsentTables {
+pub struct AbsentTables {
     entries: FxHashMap<String, Held>,
     /// Tables whose entry aged out and are being re-resolved, with the wait
     /// their last entry carried. The same "does not exist" coming back is the
@@ -74,7 +74,7 @@ struct Held {
 
 /// What [`AbsentTables::insert`] did with a table.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AbsentOutcome {
+pub enum AbsentOutcome {
     /// The table has moved into absence -- the transition an operator is told
     /// about.
     Recorded,
