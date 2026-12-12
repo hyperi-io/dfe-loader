@@ -33,9 +33,12 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The bench harness is a git dev-dependency with no version, which reads as a wildcard.
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/hyperi-io/grippo-rs.git"]

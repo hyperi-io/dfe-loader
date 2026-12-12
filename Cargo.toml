@@ -124,6 +124,11 @@ tempfile = ">=3.27.0, <4"
 # The repo's own .env for live-service tests and benches. The binary's .env is read by scalo's cascade.
 dotenvy = ">=0.15.7, <0.16"
 
+# Instruction counts for benches/instr only. Its perf mode runs on Linux alone.
+# A git rev with no version, so cargo publish drops it. It re-exports gungraun.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+grippo-bench-harness = { git = "https://github.com/hyperi-io/grippo-rs.git", rev = "ca0733a79446f6e6bde67acd52b285a6a492dca3" }
+
 [[bench]]
 name = "json_parsing"
 harness = false
@@ -159,6 +164,12 @@ harness = false
 [[bench]]
 name = "grippo_rows"
 harness = false
+
+[[bench]]
+name = "instr"
+path = "benches/instr/main.rs"
+harness = false
+required-features = ["jemalloc", "bench-internals"]
 
 [profile.release]
 lto = "thin"
@@ -242,3 +253,5 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 transport-memory = ["scalo/transport-memory"]
 testcontainers = []
 pgo-driver = ["dep:rdkafka"]
+# Crate-private hot paths, exposed to benches/instr and nothing else.
+bench-internals = []

@@ -1,0 +1,17 @@
+{
+  "control_copy_batch_b100": {
+    "records": 100,
+    "bytes": 35315,
+    "digest": "e88725a6b20327dc"
+  },
+  "split_batch_b100": {
+    "records": 100,
+    "bytes": 35315,
+    "digest": "e88725a6b20327dc"
+  },
+  "fan_out_batch_b100": {
+    "records": 100,
+    "bytes": 35315,
+    "digest": "e88725a6b20327dc"
+  }
+}
