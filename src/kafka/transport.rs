@@ -512,6 +512,28 @@ impl From<TransportError> for crate::Error {
 // GrpcTransportAdapter - Receives Push RPCs from dfe-receiver
 // ============================================================================
 
+/// Longest topic name Kafka accepts.
+const MAX_TOPIC_NAME_BYTES: usize = 249;
+
+/// The topic a pushed record is read from: the sender's routing key when it is a
+/// legal Kafka topic name, else `default`.
+///
+/// Rule: Kafka allows `[A-Za-z0-9._-]` up to 249 bytes, and not `.` or `..`.
+fn pushed_topic(key: Option<Arc<str>>, default: &Arc<str>) -> Arc<str> {
+    match key {
+        Some(key)
+            if key.len() <= MAX_TOPIC_NAME_BYTES
+                && !matches!(&*key, "" | "." | "..")
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) =>
+        {
+            key
+        }
+        _ => default.clone(),
+    }
+}
+
 /// Adapter that wraps scalo `GrpcTransport` for receiving mode.
 ///
 /// dfe-loader acts as a gRPC server: remote senders (e.g. dfe-receiver) call
@@ -615,8 +637,7 @@ impl GrpcTransportAdapter {
             .zip(batch.commit_tokens)
             .map(|(record, token)| KafkaMessage {
                 payload: record.payload,
-                // Use sender-provided topic from metadata, or fall back to default.
-                topic: record.key.unwrap_or_else(|| default.clone()),
+                topic: pushed_topic(record.key, &default),
                 partition: 0, // gRPC has no partition concept
                 offset: token.seq as i64,
                 key: None,
@@ -1354,6 +1375,56 @@ mod backend_tests {
             matches!(result, scalo::transport::SendResult::Ok),
             "a governor with headroom refused Push: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_pushed_key_that_is_not_a_legal_topic_reads_from_the_default_topic() {
+        use scalo::transport::TransportSender;
+
+        let at_cap = "t".repeat(MAX_TOPIC_NAME_BYTES);
+        let over_cap = "t".repeat(MAX_TOPIC_NAME_BYTES + 1);
+        // (key, topic the record is read from)
+        let cases: [(&str, &str); 14] = [
+            ("auth_land", "auth_land"),
+            ("a.b-c_d", "a.b-c_d"),
+            ("..x", "..x"),
+            (&at_cap, &at_cap),
+            (&over_cap, "main_land"),
+            ("", "main_land"),
+            (".", "main_land"),
+            ("..", "main_land"),
+            ("a b", "main_land"),
+            ("a`b", "main_land"),
+            ("a'b", "main_land"),
+            ("a;b", "main_land"),
+            ("a/b", "main_land"),
+            ("t\u{e4}", "main_land"),
+        ];
+        let (backend, client) = grpc_backend_and_client(None, false).await;
+        for (key, _) in cases {
+            let result = client
+                .send(key, bytes::Bytes::from_static(br#"{"id":1}"#))
+                .await;
+            assert!(
+                matches!(result, scalo::transport::SendResult::Ok),
+                "push of {key:?}: {result:?}"
+            );
+        }
+        let mut topics: Vec<String> = Vec::new();
+        for _ in 0..50 {
+            let received = backend.recv(100).await.expect("recv");
+            topics.extend(received.messages.iter().map(|m| m.topic.to_string()));
+            if topics.len() == cases.len() {
+                break;
+            }
+        }
+        client.close().await.expect("close the client");
+        backend.close().await.expect("close the gRPC server");
+        // Coalescing may reorder a batch, so compare as sets of topics.
+        let mut expected: Vec<&str> = cases.iter().map(|(_, topic)| *topic).collect();
+        topics.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(topics, expected);
     }
 }
 
