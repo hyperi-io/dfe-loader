@@ -7,7 +7,8 @@
 //! The table is the one a pinned topic names, else the first `table_fields`
 //! entry carrying a value (default: `_source`), else the source the topic
 //! names, else `default_table`. Once dfe-engine has sent `table_schemas`, a
-//! table no deployed source owns is `default_table` too. The database is
+//! table no deployed source owns is `default_table` too, and before then so is
+//! a name that is not a plain ClickHouse identifier. The database is
 //! `default_db` unless `org_routes` lists the record's tenant.
 //! A null or empty routing value counts as absent. Every route reads the
 //! record the processor has already parsed.
@@ -46,6 +47,10 @@ pub enum TableChoice {
 
 /// The header field every record's source is read from first.
 const SOURCE_FIELD: &str = "_source";
+
+/// Longest table name a record may supply, well under the 202 bytes ClickHouse
+/// allowed beside an 11-byte database name (ClickHouse issue 65251).
+const MAX_TABLE_NAME_BYTES: usize = 128;
 
 /// The tenant field when `org_id_field` is not configured.
 const DEFAULT_ORG_ID_FIELD: &str = "_org_id";
@@ -113,6 +118,22 @@ pub struct Router {
     /// each `source_to_table`, `table_schemas` and `table_schema_versions`
     /// table and the default. `None` before then, when any name routes.
     listed: Option<FxHashSet<String>>,
+}
+
+/// Whether `name` is an unquoted ClickHouse identifier, `[A-Za-z_][A-Za-z0-9_]*`,
+/// within `MAX_TABLE_NAME_BYTES`, with `-` allowed because source names carry it.
+///
+/// Rule: <https://clickhouse.com/docs/sql-reference/syntax#identifiers>.
+#[inline]
+fn is_safe_table_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() <= MAX_TABLE_NAME_BYTES
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 /// Whether a routing value is absent in all but name: null or empty text.
@@ -188,13 +209,14 @@ impl Router {
         }
     }
 
-    /// Whether a record may name `table`: any table until dfe-engine has listed
-    /// its deployed ones, then only those and the default.
+    /// Whether a record may name `table`: any plain identifier until dfe-engine
+    /// has listed its deployed tables, then only those and the default.
     #[inline]
     fn is_listed(&self, table: &str) -> bool {
-        self.listed
-            .as_ref()
-            .is_none_or(|listed| listed.contains(table))
+        match &self.listed {
+            Some(listed) => listed.contains(table),
+            None => table == self.default_table || is_safe_table_name(table),
+        }
     }
 
     /// Route every record read from one of `topics` to `table`, ahead of
@@ -1330,5 +1352,56 @@ mod tests {
                 TableChoice::Named
             )
         );
+    }
+
+    #[test]
+    fn a_record_names_only_a_plain_identifier_within_the_length_cap() {
+        use serde_json::json;
+
+        let at_cap = "t".repeat(MAX_TABLE_NAME_BYTES);
+        let over_cap = "t".repeat(MAX_TABLE_NAME_BYTES + 1);
+        let router = Router::new(&RoutingConfig::default());
+        // (name, routed table, how it was chosen)
+        let cases: [(&str, &str, TableChoice); 15] = [
+            ("fw", "fw", TableChoice::Named),
+            ("_fw_2", "_fw_2", TableChoice::Named),
+            (&at_cap, &at_cap, TableChoice::Named),
+            (&over_cap, "main", TableChoice::Unlisted),
+            ("a`b", "main", TableChoice::Unlisted),
+            ("a'b", "main", TableChoice::Unlisted),
+            ("a;b", "main", TableChoice::Unlisted),
+            ("a b", "main", TableChoice::Unlisted),
+            ("a\"b", "main", TableChoice::Unlisted),
+            ("a.b", "main", TableChoice::Unlisted),
+            ("cisco-ios", "cisco-ios", TableChoice::Named),
+            ("1fw", "main", TableChoice::Unlisted),
+            ("t\u{e4}ble", "main", TableChoice::Unlisted),
+            ("x`; DROP TABLE y; --", "main", TableChoice::Unlisted),
+            ("", "main", TableChoice::DefaultFallback),
+        ];
+        for (name, table, choice) in cases {
+            assert_eq!(
+                router.route_value_traced(&json!({ "_source": name })),
+                (RouteResult::Table(format!("dfe.{table}")), choice),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_topic_naming_an_illegal_table_routes_to_the_default() {
+        let router = Router::new(&RoutingConfig::default());
+        for (topic, table, choice) in [
+            ("auth_load", "auth", TableChoice::Topic),
+            ("a`b_load", "main", TableChoice::Unlisted),
+            ("cisco-ios_load", "cisco-ios", TableChoice::Topic),
+            ("a b_load", "main", TableChoice::Unlisted),
+        ] {
+            assert_eq!(
+                router.route_value_on_topic(&serde_json::json!({"x": 1}), topic),
+                (RouteResult::Table(format!("dfe.{table}")), choice),
+                "{topic}"
+            );
+        }
     }
 }

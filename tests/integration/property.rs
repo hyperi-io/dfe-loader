@@ -66,7 +66,10 @@ proptest! {
 
         let result = router.route_value(&event);
 
-        prop_assert!(matches!(result, RouteResult::Table(ref s) if s.contains(&nested_category)));
+        // A name that is not an unquoted identifier routes to the default table.
+        let identifier = nested_category.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        let expected = if identifier { nested_category.as_str() } else { "events" };
+        prop_assert!(matches!(result, RouteResult::Table(ref s) if s.contains(expected)));
     }
 
     /// Test that org_id extraction handles various formats
