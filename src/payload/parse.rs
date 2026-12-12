@@ -87,7 +87,7 @@ pub fn split_json_array(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
         if bytes.first() != Some(&b'{') {
             return None;
         }
-        end = offset_in(payload, bytes)? + bytes.len();
+        end = payload.subslice_range(bytes)?.end;
         elements.push(bytes.to_vec());
     }
     if elements.is_empty() {
@@ -97,13 +97,6 @@ pub fn split_json_array(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
     // it keep the body whole rather than being dropped.
     let rest = payload.get(end..)?.trim_ascii_start();
     (rest.first() == Some(&b']') && rest[1..].trim_ascii().is_empty()).then_some(elements)
-}
-
-/// Where `part`, a slice borrowed from `whole`, starts in it.
-fn offset_in(whole: &[u8], part: &[u8]) -> Option<usize> {
-    (part.as_ptr() as usize)
-        .checked_sub(whole.as_ptr() as usize)
-        .filter(|at| at + part.len() <= whole.len())
 }
 
 /// True when the payload carries a record boundary -- a closing brace meeting
