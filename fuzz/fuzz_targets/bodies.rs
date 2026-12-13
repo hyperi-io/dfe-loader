@@ -28,6 +28,7 @@ use dfe_loader::pipeline::enrichment::EnrichmentPipeline;
 use dfe_loader::pipeline::processor::MessageProcessor;
 use dfe_loader::pipeline::types::AbsentTables;
 use dfe_loader::routing::Router;
+use dfe_loader::routing::router::is_safe_table_name;
 use dfe_loader::transform::{ComputedColumnCache, HeaderExtractor, Transformer};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -243,18 +244,6 @@ pub fn process_message(data: &[u8]) {
             );
         }
     }
-}
-
-/// The router's rule for a table name a record supplies, which its own copy keeps private.
-fn is_safe_table_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    bytes.len() <= 128
-        && bytes
-            .first()
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// The repeated header key check on a record, then on the bytes cut at NULs into an object.

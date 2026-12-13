@@ -125,7 +125,8 @@ pub struct Router {
 ///
 /// Rule: <https://clickhouse.com/docs/sql-reference/syntax#identifiers>.
 #[inline]
-fn is_safe_table_name(name: &str) -> bool {
+#[must_use]
+pub fn is_safe_table_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() <= MAX_TABLE_NAME_BYTES
         && bytes
