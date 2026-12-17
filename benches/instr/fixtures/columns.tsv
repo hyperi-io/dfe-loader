@@ -1,0 +1,10 @@
+_timestamp	DateTime64(3)
+_timestamp_received	DateTime64(3)
+_org_id	LowCardinality(String)
+_source	LowCardinality(String)
+host	String
+action	LowCardinality(String)
+severity	Int32
+bytes_out	UInt64
+message	String
+_json	JSON

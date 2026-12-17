@@ -9,7 +9,8 @@
 //! instructions, not time:
 //!
 //! ```text
-//! perf stat -e instructions:u target/release/deps/grippo_rows-* --bench header_keys_escaped
+//! cargo bench --bench grippo_rows --no-run   # prints the executable's path
+//! perf stat -e instructions:u <that path> --bench header_keys_escaped
 //! ```
 
 use std::hint::black_box;
