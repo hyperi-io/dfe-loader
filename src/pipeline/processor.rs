@@ -165,26 +165,6 @@ fn log_unlisted_table(topic: &str) {
     }
 }
 
-/// Whether the payload itself is written to `_raw` as UTF-8 text.
-///
-/// `RawOnly` always writes it. `Full` writes it only for a payload that is not
-/// a JSON document, and only when the record carried no raw field of its own
-/// (a receiver capture or an `@renamed` source): `_json` already holds a JSON
-/// payload, so a second copy in `_raw` stores it twice. `JsonOnly` and
-/// `ExtractedOnly` never write it.
-fn captures_payload_as_raw(
-    mode: CaptureMode,
-    capture_raw: bool,
-    has_raw_field: bool,
-    payload: &[u8],
-) -> bool {
-    match mode {
-        CaptureMode::RawOnly => true,
-        CaptureMode::Full => capture_raw && !has_raw_field && !opens_json_document(payload),
-        CaptureMode::JsonOnly | CaptureMode::ExtractedOnly => false,
-    }
-}
-
 /// Whether the capture alone fills a row of this table: `_json` under the
 /// modes that splice the payload into it, the raw column under `raw_only`.
 fn capture_fills_row(schema: &TableSchema, mode: CaptureMode, raw_output: &str) -> bool {
@@ -481,13 +461,11 @@ impl MessageProcessor<'_> {
             (d, None, Vec::new())
         };
 
-        let capture_full_raw = captures_payload_as_raw(
-            capture_mode,
-            self.config.metadata.capture_raw,
-            data.contains_key(self.config.metadata.raw_output.as_str()),
-            &msg.payload,
-        );
-        if capture_full_raw && let Ok(raw_str) = std::str::from_utf8(&msg.payload) {
+        // Only `raw_only` writes the payload to `_raw`: a payload that reaches
+        // here is JSON, which `_json` holds under `full`.
+        if capture_mode == CaptureMode::RawOnly
+            && let Ok(raw_str) = std::str::from_utf8(&msg.payload)
+        {
             data.insert(
                 self.config.metadata.raw_output.clone(),
                 Value::String(raw_str.to_string()),
@@ -2244,43 +2222,31 @@ mod tests {
         );
     }
 
+    /// Only `raw_only` writes the payload to `_raw`, and a text payload is
+    /// refused under every mode, so no mode stores the payload twice.
     #[test]
-    fn full_writes_the_payload_to_raw_only_when_it_is_not_json() {
+    fn only_raw_only_writes_the_payload_to_raw() {
         let syslog = b"<134>Sep 29 10:00:00 edge-01 sshd[42]: Accepted publickey";
-        let json = br#"{"event_category":"security"}"#;
-        let full = |has_raw_field, payload: &[u8]| {
-            super::captures_payload_as_raw(CaptureMode::Full, true, has_raw_field, payload)
-        };
-
-        assert!(full(false, syslog), "a text payload has nowhere else to go");
-        assert!(!full(false, json), "_json already holds a JSON payload");
-        assert!(
-            !full(false, b"  \n[1, 2]"),
-            "a JSON array behind whitespace is still JSON"
-        );
-        assert!(
-            !full(true, syslog),
-            "a raw field the record carried is never clobbered"
-        );
-        assert!(
-            !super::captures_payload_as_raw(CaptureMode::Full, false, false, syslog),
-            "capture_raw=false turns the capture off"
-        );
-    }
-
-    #[test]
-    fn only_raw_only_writes_a_json_payload_to_raw() {
-        let json = br#"{"event_category":"security"}"#;
+        let payload = capture_sample_payload();
         for (mode, writes) in [
             (CaptureMode::RawOnly, true),
             (CaptureMode::Full, false),
             (CaptureMode::JsonOnly, false),
             (CaptureMode::ExtractedOnly, false),
         ] {
-            assert_eq!(
-                super::captures_payload_as_raw(mode, true, false, json),
-                writes,
-                "{mode:?}"
+            let harness = TestHarness::with_config(config_with_capture_mode(mode));
+            let proc = harness.processor();
+            let processed = proc
+                .process(&harness.make_msg(&payload))
+                .expect("processed");
+            let raw = processed.data.get("_raw").and_then(|v| v.as_str());
+            assert_eq!(raw.is_some(), writes, "{mode:?}: {raw:?}");
+            if let Some(raw) = raw {
+                assert_eq!(raw.as_bytes(), payload.as_slice(), "{mode:?}");
+            }
+            assert!(
+                proc.process(&harness.make_msg(syslog)).is_err(),
+                "{mode:?}: a text payload is refused"
             );
         }
     }
@@ -2914,6 +2880,7 @@ mod tests {
             allowed_org_ids: vec!["partner".to_string()],
             source: "ext".to_string(),
             allowed_sources: vec!["ext-extra".to_string()],
+            autoparse: crate::config::AutoparseConfig::default(),
         }];
         config
     }

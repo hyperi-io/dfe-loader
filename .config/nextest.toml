@@ -5,7 +5,7 @@
 [profile.default]
 default-filter = '''
 not (
-    test(/^integration::(broker_startup|clickhouse|clickhouse_inserter_e2e|clickhouse_readiness|clickhouse_tls|datatypes|grpc_outage|grpc_startup|header_keys|hot_reload|json_depth|kafka_dlq_metrics|kafka_offset_floor|kafka_rebalance|kafka_tls_startup|kafka_transport_e2e|memory_balance|schema_pending_e2e|tenancy)::/)
+    test(/^integration::(autoparse|broker_startup|clickhouse|clickhouse_inserter_e2e|clickhouse_readiness|clickhouse_tls|datatypes|grpc_outage|grpc_startup|header_keys|hot_reload|json_depth|kafka_dlq_metrics|kafka_offset_floor|kafka_rebalance|kafka_tls_startup|kafka_transport_e2e|memory_balance|schema_pending_e2e|tenancy)::/)
     or test(=integration::clickhouse_error_bodies::the_server_still_answers_as_the_fixtures_say)
     or test(/^integration::errors::test_error_(insert_nonexistent_table|insert_schema_mismatch|insert_missing_column|insert_extra_column|empty_batch_insert)$/)
     or test(/^integration::inserter::(test_inserter_basic_insert|rowbinary_multirow_lands_over_http|test_inserter_large_batch|test_concurrent_inserts|test_inserter_batch_salvage|test_rowbinary_json_from_raw_payload|test_raw_only_mode_raw_populated_json_null|test_extracted_only_mode_both_null)$/)

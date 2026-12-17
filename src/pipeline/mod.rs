@@ -9,6 +9,7 @@
 //! - [`orchestrator::Orchestrator`] — thin event loop coordinator
 
 pub(crate) mod acks;
+pub(crate) mod autoparse;
 pub mod capture;
 pub mod coordinator;
 pub mod enrichment;

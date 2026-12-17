@@ -92,6 +92,12 @@ pub struct ExternalTopic {
     /// Further sources a record on this topic may carry. Empty allows only `source`.
     #[serde(default)]
     pub allowed_sources: Vec<String>,
+
+    /// Detect each record's format and load a record a format takes as its
+    /// fields, before the tenant policy and routing read it (off by default).
+    /// `autowash` is the same key in a config file.
+    #[serde(default, alias = "autowash")]
+    pub autoparse: crate::config::AutoparseConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

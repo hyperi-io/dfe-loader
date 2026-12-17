@@ -51,6 +51,9 @@ pub mod names {
     pub const BATCHED_ARRAY_RECORDS_TOTAL: &str = name!("batched_array_records_total");
     pub const BATCHED_NDJSON_MESSAGES_TOTAL: &str = name!("batched_ndjson_messages_total");
     pub const BATCHED_NDJSON_RECORDS_TOTAL: &str = name!("batched_ndjson_records_total");
+    /// External-topic records an autoparse format took, by `format`.
+    pub const AUTOPARSE_HITS_TOTAL: &str = name!("autoparse_hits_total");
+    pub const AUTOPARSE_MISSES_TOTAL: &str = name!("autoparse_misses_total");
     pub const DUPLICATE_HEADER_TOTAL: &str = name!("duplicate_header_total");
     pub const PERMANENT_REJECT_TOTAL: &str = name!("permanent_reject_total");
     pub const UNKNOWN_TABLE_FALLBACK_TOTAL: &str = name!("unknown_table_fallback_total");
@@ -166,6 +169,9 @@ pub struct Metrics {
     /// Records those messages were split into.
     pub batched_ndjson_records: Counter,
 
+    /// External-topic records autoparse left as they came.
+    pub autoparse_misses: Counter,
+
     /// Records dead-lettered at intake for a repeated `_org_id` or `_source` key.
     pub duplicate_header: Counter,
 
@@ -231,6 +237,12 @@ impl Metrics {
             names::COMPUTED_EVAL_FAILURES_TOTAL,
             "Computed columns left unset because their CEL expression failed, by table, column and stage",
             &["table", "column", "stage"],
+            "transform",
+        );
+        let _ = manager.counter_with_labels(
+            names::AUTOPARSE_HITS_TOTAL,
+            "External-topic records an autoparse format took and loaded as its fields, by format",
+            &["format"],
             "transform",
         );
 
@@ -379,6 +391,11 @@ impl Metrics {
                 "Records split out of newline-separated messages",
             ),
 
+            autoparse_misses: manager.counter(
+                names::AUTOPARSE_MISSES_TOTAL,
+                "External-topic records with autoparse on that no format took, left as they came",
+            ),
+
             duplicate_header: manager.counter(
                 names::DUPLICATE_HEADER_TOTAL,
                 "Records dead-lettered for carrying the _org_id or _source key more than once",
@@ -404,6 +421,14 @@ impl Metrics {
     pub fn record_batched_ndjson_fanout(&self, messages: u64, records: u64) {
         self.batched_ndjson_messages.increment(messages);
         self.batched_ndjson_records.increment(records);
+    }
+
+    /// Record one batch's autoparse hits, by format, and misses.
+    pub fn record_autoparse(&self, hits: &[(&'static str, u64)], misses: u64) {
+        for &(format, n) in hits {
+            metrics::counter!(names::AUTOPARSE_HITS_TOTAL, "format" => format).increment(n);
+        }
+        self.autoparse_misses.increment(misses);
     }
 
     /// Record a message received.
@@ -894,6 +919,8 @@ mod tests {
             "dfe_loader_batched_array_records_total",
             "dfe_loader_batched_ndjson_messages_total",
             "dfe_loader_batched_ndjson_records_total",
+            "dfe_loader_autoparse_hits_total",
+            "dfe_loader_autoparse_misses_total",
             "clickhouse_connected",
         ] {
             assert!(
@@ -922,6 +949,15 @@ mod tests {
         let m = test_metrics();
         m.record_batched_array_fanout(2, 25);
         m.record_batched_ndjson_fanout(3, 15);
+    }
+
+    #[test]
+    fn autoparse_counts_hits_by_format_and_misses() {
+        let m = test_metrics();
+        let hits = counted("dfe_loader_autoparse_hits_total", || {
+            m.record_autoparse(&[("cef", 2), ("syslog", 1)], 4);
+        });
+        assert_eq!(hits, 3);
     }
 
     // ---- ServerState tests ----
