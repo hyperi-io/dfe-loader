@@ -10,9 +10,9 @@
 //! - `split_batch_b100`: the owned batch the transport hands over, then the split of each array and newline-separated message into records. A split record.
 //! - `fan_out_batch_b100`: the depth guard and the header-key check on each record. An intake record.
 
+use bench_harness::{Arm, BatchIteration, fixture, select_all};
 use dfe_loader::bench_internals;
 use dfe_loader::kafka::KafkaMessage;
-use grippo_bench_harness::{Arm, BatchIteration, fixture, select_all};
 
 use crate::sinks::{self, Expected};
 
@@ -39,32 +39,35 @@ const EXPECTED: &str = "w2/expected.json";
 /// One step through an arm's work, returning the bytes and the records it made.
 type Step = fn(&mut Batch) -> (u64, u64);
 
-/// Each arm's name, path and step, the control first.
-const ARMS: [(&str, &str, Step); 3] = [
-    ("control_copy_batch_b100", "control", control_step),
-    ("split_batch_b100", "intake, array and ndjson", split_step),
+/// Each arm's name, path, step and digest, the control first. The digest is the bytes one step
+/// makes, from `expected.json`, and a unit test holds it to the fixtures.
+const ARMS: [(&str, &str, Step, u64); 3] = [
+    ("control_copy_batch_b100", "control", control_step, 35_315),
+    (
+        "split_batch_b100",
+        "intake, array and ndjson",
+        split_step,
+        35_315,
+    ),
     (
         "fan_out_batch_b100",
         "intake, array and ndjson",
         fan_out_step,
+        35_315,
     ),
 ];
 
-/// The workload's arms. `checked` reads each arm's expected sum from the
-/// fixtures, which only the counted process has.
-pub fn arms(checked: bool) -> Vec<Arm> {
-    let mut arms = Vec::with_capacity(ARMS.len());
-    for &(name, path, step) in &ARMS {
-        let mut arm = Arm::batch(name, N, B, move || build(name, step)).path(path);
-        if arms.is_empty() {
-            arm = arm.control();
-        }
-        if checked {
-            arm = arm.expect(Expected::read(EXPECTED, name, B).total(N));
-        }
-        arms.push(arm);
-    }
-    arms
+/// The workload's arms.
+pub fn arms() -> Vec<Arm> {
+    ARMS.iter()
+        .enumerate()
+        .map(|(at, &(name, path, step, digest))| {
+            let arm = Arm::batch(name, N, B, move || build(name, step))
+                .path(path)
+                .expect(digest);
+            if at == 0 { arm.control() } else { arm }
+        })
+        .collect()
 }
 
 /// What the last step kept, for setup to check.
@@ -88,7 +91,7 @@ impl Batch {
     fn last(&self) -> Vec<Vec<u8>> {
         match &self.kept {
             Kept::Records(records) => records.clone(),
-            Kept::Messages(messages) => messages.iter().map(|m| m.payload.clone()).collect(),
+            Kept::Messages(messages) => messages.iter().map(|m| m.payload.to_vec()).collect(),
         }
     }
 }
@@ -139,4 +142,28 @@ fn keep(batch: &mut Batch, intake: bench_internals::Intake) -> (u64, u64) {
     let made = (bytes, intake.messages.len() as u64);
     batch.kept = Kept::Messages(intake.messages);
     made
+}
+
+#[cfg(test)]
+mod tests {
+    /// A fixture change moves an arm's bytes, and the failure names the digest to commit.
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "nextest runs each test in a process of its own, so nothing reads the environment as it is set"
+    )]
+    fn each_arms_digest_is_one_steps_bytes_from_expected_json() {
+        use super::{ARMS, B, EXPECTED, Expected};
+
+        // A unit test has no config() to hand the counted process its fixtures.
+        let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/instr/fixtures");
+        unsafe { std::env::set_var("BENCH_FIXTURES", corpus) };
+        for (name, _, _, digest) in ARMS {
+            let bytes = Expected::read(EXPECTED, name, B).total(1);
+            assert_eq!(
+                bytes, digest,
+                "{name}: expected.json makes {bytes} bytes a step, so commit {bytes} in ARMS"
+            );
+        }
+    }
 }

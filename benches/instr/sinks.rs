@@ -16,12 +16,12 @@
 
 use std::sync::Arc;
 
+use bench_harness::fixture;
 use dfe_clickhouse::dynamic::{ColumnDef, DynamicRow};
 use dfe_loader::clickhouse::{ColumnInfo, ParsedType, TableSchema};
 use dfe_loader::config::Config;
 use dfe_loader::kafka::KafkaMessage;
 use dfe_loader::pipeline::types::ProcessedMessage;
-use grippo_bench_harness::fixture;
 use serde_json::Value;
 
 /// The database every table lives in, the loader's default.
@@ -91,7 +91,7 @@ pub fn messages(payloads: &[Vec<u8>]) -> Vec<KafkaMessage> {
         .iter()
         .zip(0_i64..)
         .map(|(payload, offset)| KafkaMessage {
-            payload: payload.clone(),
+            payload: payload.clone().into(),
             topic: Arc::clone(&topic),
             partition: 0,
             offset,
@@ -184,6 +184,10 @@ impl Expected {
     }
 
     /// The sum teardown expects of `n` steps.
+    #[allow(
+        dead_code,
+        reason = "the unit tests call it, and cargo bench compiles them out"
+    )]
     pub const fn total(self, n: usize) -> u64 {
         self.bytes * n as u64
     }

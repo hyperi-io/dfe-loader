@@ -12,10 +12,10 @@
 //! - `sink_batch_b100`: each encoded row folded into the sink's digest, then dropped. The sink. Its net row subtracts the next arm.
 //! - `sink_only_batch_b100`: the sink arm's rows, captured at setup, replayed into the sink alone. The sink.
 
+use bench_harness::{Arm, BatchIteration, select_all};
 use dfe_loader::bench_internals::{self, Processor};
 use dfe_loader::kafka::KafkaMessage;
 use dfe_loader::pipeline::types::ProcessedMessage;
-use grippo_bench_harness::{Arm, BatchIteration, select_all};
 
 use crate::sinks::{self, Encoder, Expected, Out, Recorder, Replay, Sink};
 
@@ -42,56 +42,64 @@ enum End {
     Replay,
 }
 
-/// Each arm's name, path, step and end, the control first.
-const ARMS: [(&str, &str, Step, End); 6] = [
+/// Each arm's name, path, step, end and digest, the control first. The digest is the bytes one step
+/// makes, from `expected.json`, and a unit test holds it to the fixtures.
+const ARMS: [(&str, &str, Step, End, u64); 6] = [
     (
         "control_copy_batch_b100",
         "control",
         control_step,
         End::Kept,
+        34_493,
     ),
     (
         "fan_out_batch_b100",
         "intake, plain records",
         fan_out_step,
         End::Kept,
+        34_493,
     ),
     (
         "process_batch_b100",
         "json_primary, full capture",
         process_step,
         End::Kept,
+        34_493,
     ),
     (
         "encode_batch_b100",
         "json_primary, full capture, rowbinary",
         encode_step,
         End::Kept,
+        48_381,
     ),
     (
         "sink_batch_b100",
         "json_primary, full capture, rowbinary, sink",
         sink_step,
         End::Sink,
+        48_381,
     ),
-    ("sink_only_batch_b100", "sink", sink_only_step, End::Replay),
+    (
+        "sink_only_batch_b100",
+        "sink",
+        sink_only_step,
+        End::Replay,
+        48_381,
+    ),
 ];
 
-/// The workload's arms. `checked` reads each arm's expected sum from the
-/// fixtures, which only the counted process has.
-pub fn arms(checked: bool) -> Vec<Arm> {
-    let mut arms = Vec::with_capacity(ARMS.len());
-    for &(name, path, step, end) in &ARMS {
-        let mut arm = Arm::batch(name, N, B, move || build(name, step, end)).path(path);
-        if arms.is_empty() {
-            arm = arm.control();
-        }
-        if checked {
-            arm = arm.expect(Expected::read(EXPECTED, name, B).total(N));
-        }
-        arms.push(arm);
-    }
-    arms
+/// The workload's arms.
+pub fn arms() -> Vec<Arm> {
+    ARMS.iter()
+        .enumerate()
+        .map(|(at, &(name, path, step, end, digest))| {
+            let arm = Arm::batch(name, N, B, move || build(name, step, end))
+                .path(path)
+                .expect(digest);
+            if at == 0 { arm.control() } else { arm }
+        })
+        .collect()
 }
 
 /// What the last step kept, for setup to check.
@@ -149,7 +157,7 @@ impl Batch {
         match &self.kept {
             Kept::Nothing => Vec::new(),
             Kept::Payloads(payloads) => payloads.clone(),
-            Kept::Messages(messages) => messages.iter().map(|m| m.payload.clone()).collect(),
+            Kept::Messages(messages) => messages.iter().map(|m| m.payload.to_vec()).collect(),
             Kept::Processed(processed) => processed.iter().map(sinks::canonical).collect(),
             Kept::Rows => self.encoder.rows().map(<[u8]>::to_vec).collect(),
         }
@@ -215,7 +223,7 @@ fn process_step(batch: &mut Batch) -> (u64, u64) {
     let processed = batch.processed();
     let bytes = processed
         .iter()
-        .map(|message| message.raw_payload.as_ref().map_or(0, |raw| raw.len()) as u64)
+        .map(|message| message.raw_payload.as_ref().map_or(0, bytes::Bytes::len) as u64)
         .sum();
     let made = (bytes, processed.len() as u64);
     batch.kept = Kept::Processed(processed);
@@ -253,5 +261,29 @@ fn sink_only_step(batch: &mut Batch) -> (u64, u64) {
 fn drain<O: Out>(encoder: &Encoder, out: &mut O) {
     for row in encoder.rows() {
         out.take(row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A fixture change moves an arm's bytes, and the failure names the digest to commit.
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "nextest runs each test in a process of its own, so nothing reads the environment as it is set"
+    )]
+    fn each_arms_digest_is_one_steps_bytes_from_expected_json() {
+        use super::{ARMS, B, EXPECTED, Expected};
+
+        // A unit test has no config() to hand the counted process its fixtures.
+        let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/instr/fixtures");
+        unsafe { std::env::set_var("BENCH_FIXTURES", corpus) };
+        for (name, _, _, _, digest) in ARMS {
+            let bytes = Expected::read(EXPECTED, name, B).total(1);
+            assert_eq!(
+                bytes, digest,
+                "{name}: expected.json makes {bytes} bytes a step, so commit {bytes} in ARMS"
+            );
+        }
     }
 }
