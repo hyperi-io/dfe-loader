@@ -28,6 +28,7 @@ allow = [
     "CDLA-Permissive-2.0",
     # xxhash-rust, through grippo.
     "BSL-1.0",
+    "LicenseRef-BUSL-1.1-HyperI",
 ]
 
 [bans]

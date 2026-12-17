@@ -183,7 +183,7 @@ routing:
 
 - A CEF, LEEF or XML line loads with its fields at the top level (`device_vendor`, `src`). A syslog line loads its header fields, and a CEF, LEEF or XML body goes under the body's format (`cef.*`).
 - A JSON record is tried only when a candidate reads JSON. `gelf` does, so a GELF document loads as GELF's fields, its `_` prefixes dropped. A plain JSON record loads as it came.
-- A record no format takes loads as it would with autoparse off. A text line is then dead-lettered as not JSON. So is a Windows event whose `EventData` repeats `Data`, which grippo's JSON writer can't spell yet.
+- A record no format takes loads as it would with autoparse off. A text line is then dead-lettered as not JSON. A Windows event whose `EventData` repeats `Data` is taken as `xml`, the repeated element written as a list.
 - A record a format took keeps only its fields. The line it arrived as isn't kept in `_raw`.
 - Autoparse runs before the tenant policy and routing, so both read the extracted fields. Each record counts on `dfe_loader_autoparse_hits_total{format}` or `dfe_loader_autoparse_misses_total`.
 

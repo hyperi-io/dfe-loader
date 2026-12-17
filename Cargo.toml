@@ -4,7 +4,7 @@ version = "1.18.2"
 edition = "2024"
 authors = ["HyperI <dev@hyperi.com.au>"]
 description = "Loads Kafka and gRPC streams into ClickHouse in large batched inserts."
-license = "BUSL-1.1"
+license = "LicenseRef-BUSL-1.1-HyperI"
 repository = "https://github.com/hyperi-io/dfe-loader"
 rust-version = "1.100"
 exclude = ["ci/", "docs/", "reference/", "scripts/"]
@@ -24,13 +24,12 @@ path = "src/bin/pgo_driver.rs"
 required-features = ["pgo-driver"]
 
 [dependencies]
-tokio = { version = ">=1.54.1, <2", features = ["full"] }
+tokio = { version = ">=1.54.2, <2", features = ["full"] }
 tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 
-# A scalo-rs commit until a scalo release carries grippo's public Fields::write_json.
-# Back on a version range, its floor moves with `release.helm.library` in .hyperi-ci.yaml.
+# The floor moves with `release.helm.library` in .hyperi-ci.yaml.
 # `grippo-json` reads a record's top-level keys for the repeated-header check. Autoparse takes `parse`, `grippo-format-*` and `grippo-record`.
-scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", features = ["grippo-json", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
+scalo = { version = ">=2.14.81, <3", features = ["grippo-json", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order", "indexmap2"] }
@@ -40,7 +39,7 @@ schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std
 cel = { version = ">=0.16.1, <0.17", default-features = false }
 
 sonic-rs = ">=0.5.12, <0.6"
-serde = { version = ">=1.0.229, <2", features = ["derive"] }
+serde = { version = ">=1.0.230, <2", features = ["derive"] }
 serde_json = ">=1.0.157, <2"
 csv = ">=1.4.0, <2"
 
@@ -49,7 +48,7 @@ clap = { version = ">=4.6.10, <5", features = ["derive", "env"] }
 
 thiserror = ">=2.0.21, <3"
 
-tracing = ">=0.1.44, <0.2"
+tracing = ">=0.1.45, <0.2"
 metrics = ">=0.24.6, <0.25"
 
 # `stats` gives the memory guard's heap source its stats.allocated.
@@ -69,26 +68,26 @@ time = ">=0.3.55, <0.4"
 
 # The HTTP client handed to clickhouse::Client::with_http_client: connect timeout,
 # idle-pool eviction and HTTPS on scalo's client TLS config.
-hyper-util = { version = ">=0.1.21, <0.2", features = ["client-legacy", "http1", "tokio"] }
-hyper-rustls = { version = ">=0.27.10, <0.28", default-features = false, features = ["http1", "tls12", "aws-lc-rs"] }
-rustls = { version = ">=0.23.48, <0.24", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+hyper-util = { version = ">=0.1.22, <0.2", features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = ">=0.27.11, <0.28", default-features = false, features = ["http1", "tls12", "aws-lc-rs"] }
+rustls = { version = ">=0.23.49, <0.24", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 # The connector trait http_transport's endpoint-naming wrapper implements. Same
 # range as the copy hyper-util resolves, so cargo unifies to one.
 tower-service = ">=0.3.3, <0.4"
 
 uuid = { version = ">=1.29.3, <2", features = ["v4", "v7"] }
-rustc-hash = ">=2.1.4, <3"
+rustc-hash = ">=2.1.5, <3"
 memchr = ">=2.8.4, <3"
 # scalo reads Kafka auto-discovery filters in regex syntax through grippo's
 # StrMatcherSet, and escape() keeps a DLQ topic name literal. Same range scalo
 # resolves, so cargo unifies to one regex.
 regex = ">=1.13.2, <2"
 compact_str = ">=0.10.0, <0.11"
-jiff = ">=1.1.0, <2"
+jiff = ">=1.1.1, <2"
 bytes = ">=1.12.2, <2"
 futures = ">=0.3.34, <0.4"
 parking_lot = ">=0.13.0, <0.14"
-indexmap = { version = ">=2.14.2, <3", features = ["serde"] }
+indexmap = { version = ">=2.15.0, <3", features = ["serde"] }
 
 # The PGO workload driver's producer, behind the `pgo-driver` feature.
 rdkafka = { version = ">=0.40.0, <0.41", features = ["dynamic-linking"], optional = true }
@@ -102,11 +101,11 @@ test-case = ">=3.4.1, <4"
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["blocking", "rustls"] }
 
 # The Kafka tests' broker image pin and TLS/SASL broker fixture.
-scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", features = ["transport-kafka-test-support"] }
+scalo = { version = ">=2.14.81, <3", features = ["transport-kafka-test-support"] }
 
 # The status code a raw Push is refused with, through scalo's generated gRPC
 # client. Same range as the copy scalo resolves, so cargo unifies to one.
-tonic = { version = ">=0.14.9, <0.15", default-features = false }
+tonic = { version = ">=0.14.11, <0.15", default-features = false }
 
 rdkafka = { version = ">=0.40.0, <0.41", features = ["dynamic-linking"] }
 
@@ -119,7 +118,7 @@ tokio-test = ">=0.4.6, <0.5"
 
 # Sends the loader's tracing output through the test harness's capture. Same
 # range as the copy scalo resolves, so cargo unifies to one.
-tracing-subscriber = { version = ">=0.3.23, <0.4", features = ["env-filter"] }
+tracing-subscriber = { version = ">=0.3.24, <0.4", features = ["env-filter"] }
 tempfile = ">=3.27.0, <4"
 
 # The repo's own .env for live-service tests and benches. The binary's .env is read by scalo's cascade.

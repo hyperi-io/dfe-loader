@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 
+use bytes::Bytes;
 use rustc_hash::FxHashMap;
 use scalo::grippo::number::NumberReading;
 use scalo::grippo::parse::{Batch, FieldBuffers, ParsePlan, ParseStatus};
@@ -144,11 +145,8 @@ impl Autoparsers {
             buffers = back;
             match hit {
                 Some(format) => {
-                    // The record's own buffer, grown only to the JSON's length,
-                    // so the memory guard's count of it holds.
-                    msg.payload.clear();
-                    msg.payload.reserve_exact(json.len());
-                    msg.payload.extend_from_slice(json.as_bytes());
+                    // A buffer of the JSON's length, so the memory guard's count of it holds.
+                    msg.payload = Bytes::copy_from_slice(json.as_bytes());
                     tally.hit(format);
                 }
                 None => tally.misses += 1,
@@ -172,7 +170,7 @@ fn parse_one(
     let outcome = batch.parse(input, &mut fields);
     let hit = outcome
         .format()
-        .filter(|_| outcome.layers() > 0 && outcome.status != ParseStatus::Rejected)
+        .filter(|_| outcome.layers() > 0 && outcome.status() != ParseStatus::Rejected)
         .filter(|_| {
             json.clear();
             fields.write_json(NumberReading::Exact, json).is_ok()
@@ -221,7 +219,7 @@ mod tests {
 
     fn message(topic: &str, payload: &str) -> KafkaMessage {
         KafkaMessage {
-            payload: payload.as_bytes().to_vec(),
+            payload: Bytes::copy_from_slice(payload.as_bytes()),
             topic: Arc::from(topic),
             partition: 0,
             offset: 0,
@@ -253,7 +251,7 @@ mod tests {
             ),
             ("on", PLAIN, None, None),
             ("on", "a plain message", None, None),
-            ("on", WINDOWS, None, None),
+            ("on", WINDOWS, Some("xml"), None),
             ("cef_only", GELF, None, None),
             ("off", CEF, None, None),
             ("elsewhere", CEF, None, None),
@@ -267,22 +265,20 @@ mod tests {
                 misses: u64::from(counted && format.is_none()),
             };
             assert_eq!(tally, want, "{name}: {payload}");
-            match holds {
-                Some((path, value)) => {
-                    assert_eq!(
-                        field(&batch[0].payload, path),
-                        Some(value.into()),
-                        "{payload}"
-                    );
-                    // A hit reuses the record's buffer, grown only to the JSON.
-                    let loaded = &batch[0].payload;
-                    assert_eq!(
-                        loaded.capacity(),
-                        loaded.len().max(payload.len()),
-                        "{payload}"
-                    );
+            match (format, holds) {
+                (_, Some((path, value))) => assert_eq!(
+                    field(&batch[0].payload, path),
+                    Some(value.into()),
+                    "{payload}"
+                ),
+                // A Windows event's repeated `Data` is written as a list.
+                (Some(_), None) => assert!(
+                    serde_json::from_slice::<serde_json::Value>(&batch[0].payload).is_ok(),
+                    "{payload}"
+                ),
+                (None, None) => {
+                    assert_eq!(batch[0].payload, payload.as_bytes(), "{name}: {payload}");
                 }
-                None => assert_eq!(batch[0].payload, payload.as_bytes(), "{name}: {payload}"),
             }
         }
     }
