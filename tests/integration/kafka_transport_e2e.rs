@@ -427,7 +427,7 @@ async fn test_kafka_transport_commit_offset() {
 
     // The committed offset should make Kafka deliver only messages 3..=5 (3
     // remaining), and none of the first 3 reappear.
-    let rest: Vec<&[u8]> = second_batch.iter().map(|m| m.payload.as_slice()).collect();
+    let rest: Vec<&[u8]> = second_batch.iter().map(|m| m.payload.as_ref()).collect();
     assert_eq!(
         rest,
         [&b"msg-3"[..], b"msg-4", b"msg-5"],
@@ -536,7 +536,7 @@ async fn test_kafka_transport_auto_create_topic() {
         1,
         "Auto-created topic should deliver the produced message"
     );
-    assert_eq!(messages[0].payload, b"first-message");
+    assert_eq!(&messages[0].payload[..], b"first-message");
     assert_eq!(&*messages[0].topic, topic.as_str());
 
     adapter.close().await.expect("close");

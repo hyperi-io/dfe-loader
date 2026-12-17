@@ -18,6 +18,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use compact_str::CompactString;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scalo::transport::KafkaToken;
@@ -29,7 +30,7 @@ use crate::config::BufferConfig;
 type BufferBuildResult = (
     Vec<Map<String, Value>>,
     Vec<KafkaOffset>,
-    Vec<Arc<[u8]>>,
+    Vec<Bytes>,
     Vec<u64>,
 );
 
@@ -116,7 +117,7 @@ impl Purged {
 struct RowColumns<'a> {
     rows: &'a mut Vec<Map<String, Value>>,
     offsets: &'a mut Vec<KafkaOffset>,
-    raw: &'a mut Vec<Arc<[u8]>>,
+    raw: &'a mut Vec<Bytes>,
     reserved: &'a mut Vec<u64>,
 }
 
@@ -173,7 +174,7 @@ pub struct FlushBatch {
     /// Kafka offsets for acknowledgment after successful insert
     pub offsets: Vec<KafkaOffset>,
     /// Raw payload bytes (JSON) parallel to rows — spliced as `_json` at flush time
-    pub raw_payloads: Vec<Arc<[u8]>>,
+    pub raw_payloads: Vec<Bytes>,
     /// Bytes the memory guard holds for each row, parallel to rows, released
     /// once the row leaves the loader whatever its capture mode kept.
     pub reserved: Vec<u64>,
@@ -208,7 +209,7 @@ struct TableBuffer {
     /// Kafka offsets for messages in this buffer
     offsets: Vec<KafkaOffset>,
     /// Raw JSON bytes parallel to rows — zero-copy Arc for _json splice
-    raw_payloads: Vec<Arc<[u8]>>,
+    raw_payloads: Vec<Bytes>,
     /// Memory-guard bytes held for each row, parallel to rows
     reserved: Vec<u64>,
     /// Input bytes of the buffered rows, the `flush_bytes` trigger's count
@@ -239,7 +240,7 @@ impl TableBuffer {
         &mut self,
         data: Map<String, Value>,
         offset: Option<KafkaOffset>,
-        raw: Option<Arc<[u8]>>,
+        raw: Option<Bytes>,
         reserved: u64,
     ) {
         self.rows.push(data);
@@ -385,7 +386,7 @@ impl BufferManager {
         table: &str,
         data: Map<String, Value>,
         offset: Option<KafkaOffset>,
-        raw: Option<Arc<[u8]>>,
+        raw: Option<Bytes>,
     ) {
         self.push_reserved(table, data, offset, raw, 0);
     }
@@ -398,7 +399,7 @@ impl BufferManager {
         table: &str,
         data: Map<String, Value>,
         offset: Option<KafkaOffset>,
-        raw: Option<Arc<[u8]>>,
+        raw: Option<Bytes>,
         reserved: u64,
     ) {
         // Fast path: table already exists (common case after first message)
@@ -784,13 +785,13 @@ mod tests {
     #[test]
     fn test_raw_payloads_parallel_with_rows() {
         // raw_payloads must always be the same length as rows — even when some
-        // rows come via the transformer path (no raw payload). Empty Arc<[u8]>
+        // rows come via the transformer path (no raw payload). Empty Bytes
         // entries mark transformer-path rows.
         let mut manager = BufferManager::new(&test_config());
 
         // Extractor-path row: has raw payload
         let extractor_row = json!({"severity": "high"}).as_object().unwrap().clone();
-        let raw: Arc<[u8]> = Arc::from(br#"{"severity":"high","extra":"data"}"#.as_slice());
+        let raw: Bytes = Bytes::from_static(br#"{"severity":"high","extra":"data"}"#);
         manager.push("db.events", extractor_row, None, Some(raw));
 
         // Transformer-path row: no raw payload
@@ -802,7 +803,7 @@ mod tests {
 
         // Another extractor-path row
         let extractor_row2 = json!({"severity": "medium"}).as_object().unwrap().clone();
-        let raw2: Arc<[u8]> = Arc::from(br#"{"severity":"medium"}"#.as_slice());
+        let raw2: Bytes = Bytes::from_static(br#"{"severity":"medium"}"#);
         manager.push("db.events", extractor_row2, None, Some(raw2));
 
         // Push enough to trigger flush
@@ -891,7 +892,7 @@ mod tests {
         }
         if raw_len > 0 {
             let data = json!({"id": "raw"}).as_object().unwrap().clone();
-            let raw: Arc<[u8]> = Arc::from(vec![b'x'; raw_len].as_slice());
+            let raw: Bytes = Bytes::from(vec![b'x'; raw_len]);
             m.push("db.t", data, None, Some(raw));
         }
         let rows = m.pending_rows();
@@ -991,7 +992,7 @@ mod tests {
             "db.a",
             json!({"id": 1}).as_object().unwrap().clone(),
             None,
-            Some(Arc::from(vec![b'x'; 70].as_slice())),
+            Some(Bytes::from(vec![b'x'; 70])),
         );
         m.push_reserved(
             "db.b",
@@ -1255,7 +1256,7 @@ mod tests {
             table,
             json!({"offset": offset}).as_object().unwrap().clone(),
             Some(KafkaOffset::new(topic, partition, offset)),
-            Some(Arc::from(payload)),
+            Some(Bytes::copy_from_slice(payload)),
             payload.len() as u64,
         );
     }
@@ -1373,9 +1374,9 @@ mod tests {
                 KafkaOffset::new("t", 0, 3),
             ],
             raw_payloads: vec![
-                Arc::from(&b"aa"[..]),
-                Arc::from(&b"b"[..]),
-                Arc::from(&b"ccc"[..]),
+                Bytes::from_static(b"aa"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"ccc"),
             ],
             reserved: vec![20, 10, 30],
         };

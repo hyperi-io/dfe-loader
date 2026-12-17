@@ -39,11 +39,8 @@ pub(crate) fn record_dlq_routed(action: &str, reason: &str, resource: &str) {
 /// The dead letter for a message only the DLQ can take, naming where it came
 /// from and keeping the token it was received with.
 pub(crate) fn dead_letter(msg: &KafkaMessage, reason: impl Into<String>) -> DeadLetter {
-    let entry = DlqEntry::new("loader", reason, msg.payload.clone()).with_source(DlqSource::kafka(
-        &*msg.topic,
-        msg.partition,
-        msg.offset,
-    ));
+    let entry = DlqEntry::new("loader", reason, msg.payload.to_vec())
+        .with_source(DlqSource::kafka(&*msg.topic, msg.partition, msg.offset));
     DeadLetter::new(entry, msg.token.clone())
 }
 
@@ -202,6 +199,7 @@ impl BatchCoordinator<'_> {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 
     use crate::buffer::{BufferManager, KafkaOffset};
@@ -220,7 +218,7 @@ mod tests {
         offset: i64,
     ) -> KafkaMessage {
         KafkaMessage {
-            payload: payload.to_vec(),
+            payload: Bytes::copy_from_slice(payload),
             topic: Arc::from(topic),
             partition,
             offset,
@@ -558,7 +556,7 @@ mod tests {
         ];
         // A capture mode that keeps no payload, and one that keeps less than was read.
         let mut kept_short = make_processed("dfe.events");
-        kept_short.raw_payload = Some(Arc::from(&b"{}"[..]));
+        kept_short.raw_payload = Some(Bytes::from_static(b"{}"));
         let results: Vec<crate::Result<ProcessedMessage>> =
             vec![Ok(make_processed("dfe.events")), Ok(kept_short)];
 
@@ -614,7 +612,7 @@ mod tests {
         let first = &outcome.dead_letters[0];
         assert_eq!(first.service, "loader");
         assert!(first.reason.contains("parse failed"));
-        assert_eq!(first.payload, b"bad1");
+        assert_eq!(&first.payload[..], b"bad1");
         let source = first
             .source
             .as_ref()

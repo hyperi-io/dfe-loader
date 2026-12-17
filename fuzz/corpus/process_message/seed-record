@@ -1,0 +1,1 @@
+{"_org_id":"acme","_source":"app","_timestamp":"2026-04-07T17:03:00+10:00","action":"login","user":{"name":"alice"},"src_ip":"10.0.0.1","count":3}

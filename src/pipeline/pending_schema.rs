@@ -413,13 +413,15 @@ impl PendingSchemaBuffer {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
+
     use super::*;
     use crate::clickhouse::schema::SchemaCache;
     use crate::clickhouse::{ColumnInfo, ParsedType, TableSchema};
 
     fn make_msg(payload: &[u8]) -> KafkaMessage {
         KafkaMessage {
-            payload: payload.to_vec(),
+            payload: Bytes::copy_from_slice(payload),
             topic: Arc::from("t"),
             partition: 0,
             offset: 0,
@@ -546,7 +548,7 @@ mod tests {
         // An absent table releases its records to fall back, the dead letters' table never.
         let released = buf.take_ready(&cache, &absent);
         assert_eq!(released.len(), 1);
-        assert_eq!(released[0].payload, b"routed");
+        assert_eq!(&released[0].payload[..], b"routed");
         assert_eq!(buf.len_per_table("dfe.dlq"), 1);
         assert!(
             !buf.tables_needing_rerequest(
@@ -561,7 +563,7 @@ mod tests {
         cache.insert("dfe.dlq".into(), dummy_schema("dfe.dlq"));
         let released = buf.take_ready(&cache, &absent);
         assert_eq!(released.len(), 1);
-        assert_eq!(released[0].payload, b"pinned");
+        assert_eq!(&released[0].payload[..], b"pinned");
         assert_eq!(buf.len(), 0);
     }
 
@@ -682,7 +684,7 @@ mod tests {
         let expired = buf.expire(Instant::now());
         assert_eq!(expired.len(), 1);
         let (msg, reason) = &expired[0];
-        assert_eq!(msg.payload, b"1");
+        assert_eq!(&msg.payload[..], b"1");
         assert!(matches!(reason, ExpireReason::GlobalCapEviction { table } if table == "a"));
     }
 
@@ -701,7 +703,7 @@ mod tests {
 
         let expired = buf.expire(Instant::now());
         assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].0.payload, b"old");
+        assert_eq!(&expired[0].0.payload[..], b"old".as_slice());
         assert!(matches!(expired[0].1, ExpireReason::AgeExceeded { .. }));
         assert_eq!(buf.len(), 1); // "new" still pending
     }

@@ -1,0 +1,55 @@
+# Project:   dfe-loader
+# File:      fuzz/Cargo.toml
+# Purpose:   cargo-fuzz targets for the loader's parsers, built with a nightly toolchain
+# Language:  TOML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "dfe-loader-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dfe-loader = { path = ".." }
+libfuzzer-sys = ">=0.4.13, <0.5"
+# The bodies call these through the loader's own signatures, same ranges as the loader.
+bytes = ">=1.12.2, <2"
+rustc-hash = ">=2.1.4, <3"
+serde_json = ">=1.0.157, <2"
+
+[[bin]]
+name = "datetime_parse"
+path = "fuzz_targets/datetime_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "column_directives"
+path = "fuzz_targets/column_directives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "process_message"
+path = "fuzz_targets/process_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "header_keys"
+path = "fuzz_targets/header_keys.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so a build of the loader never pulls the fuzzer in.
+[workspace]

@@ -255,11 +255,15 @@ pub fn epoch_instant(n: &serde_json::Number) -> Option<Timestamp> {
     }
     let secs = n.as_f64().filter(|f| f.is_finite())?;
     let whole = secs.floor();
+    // A tiny negative fraction rounds `secs - whole` up to exactly 1.0, one past the last nanosecond.
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "the whole part is range-checked by Timestamp::new, the fraction is in [0, 1)"
+        reason = "the whole part is range-checked by Timestamp::new, the fraction is in [0, 1]"
     )]
-    let (whole_secs, nanos) = (whole as i64, ((secs - whole) * 1e9) as i32);
+    let (whole_secs, nanos) = (
+        whole as i64,
+        (((secs - whole) * 1e9) as i32).min(999_999_999),
+    );
     Timestamp::new(whole_secs, nanos).ok().filter(is_text_year)
 }
 
@@ -442,6 +446,134 @@ mod tests {
             let mut value = unchanged.clone();
             normalise_zoned(&mut value);
             assert_eq!(value, unchanged);
+        }
+    }
+
+    /// What `parse` makes of `text`: seconds, nanoseconds, and whether it named a zone.
+    fn read(text: &str) -> Result<(i64, u32, bool), &'static str> {
+        parse(text).map(|at| (at.secs, at.nanos, at.zoned))
+    }
+
+    #[test]
+    fn parse_holds_every_offset_form_fraction_width_and_year_edge() {
+        const BAD: &str = "invalid DateTime string";
+        const OFFSET: &str = "invalid timezone offset";
+        const FRACTION: &str = "invalid fractional seconds";
+        /// 0001-01-01T00:00:00Z.
+        const YEAR_ONE_SECS: i64 = -62_135_596_800;
+
+        for (text, expected) in [
+            ("2026-04-07T07:03:00", Ok((SECS, 0, false))),
+            ("2026-04-07T07:03:00Z", Ok((SECS, 0, true))),
+            ("2026-04-07T07:03:00z", Ok((SECS, 0, true))),
+            ("2026-04-07T07:03:00+00:00", Ok((SECS, 0, true))),
+            ("2026-04-07T07:03:00-0000", Ok((SECS, 0, true))),
+            ("2026-04-07T07:03:00+00", Ok((SECS, 0, true))),
+            ("2026-04-07T17:03:00+10:00", Ok((SECS, 0, true))),
+            ("2026-04-07T17:03:00+1000", Ok((SECS, 0, true))),
+            ("2026-04-07T17:03:00+10", Ok((SECS, 0, true))),
+            ("2026-04-07T01:33:00-05:30", Ok((SECS, 0, true))),
+            ("2026-04-07T07:03:00+23:59", Ok((SECS - 86_340, 0, true))),
+            ("2026-04-07T07:03:00-23:59", Ok((SECS + 86_340, 0, true))),
+            ("2026-04-07T07:03:00+24:00", Err(OFFSET)),
+            ("2026-04-07T07:03:00+99:99", Err(OFFSET)),
+            ("2026-04-07T07:03:00+10:60", Err(OFFSET)),
+            ("2026-04-07T07:03:00+1", Err(OFFSET)),
+            ("2026-04-07T07:03:00+10:0", Err(OFFSET)),
+            ("2026-04-07T07:03:00+1000 ", Err(OFFSET)),
+            ("2026-04-07T07:03:00ZZ", Err(BAD)),
+            ("2026-04-07T07:03:00 UTC", Err(BAD)),
+            ("2026-04-07T07:03:00.1Z", Ok((SECS, 100_000_000, true))),
+            ("2026-04-07T07:03:00.000000001Z", Ok((SECS, 1, true))),
+            (
+                "2026-04-07T07:03:00.123456789Z",
+                Ok((SECS, 123_456_789, true)),
+            ),
+            (
+                "2026-04-07T07:03:00.1234567891Z",
+                Ok((SECS, 123_456_789, true)),
+            ),
+            (
+                "2026-04-07T07:03:00.1234567899Z",
+                Ok((SECS, 123_456_789, true)),
+            ),
+            (
+                "2026-04-07T07:03:00.999999999999999999999999999999Z",
+                Ok((SECS, 999_999_999, true)),
+            ),
+            ("2026-04-07T07:03:00.", Err(FRACTION)),
+            ("2026-04-07T07:03:00.Z", Err(FRACTION)),
+            ("2026-04-07T07:03:00.+10:00", Err(FRACTION)),
+            ("0000-01-01T00:00:00Z", Ok((YEAR_ZERO_SECS, 0, true))),
+            ("0000-01-01 00:00:00", Ok((YEAR_ZERO_SECS, 0, false))),
+            (
+                "0000-01-01T00:00:00-01:00",
+                Ok((YEAR_ZERO_SECS + 3_600, 0, true)),
+            ),
+            ("0000-01-01T00:00:00+01:00", Err(BAD)),
+            (
+                "0000-02-29T00:00:00Z",
+                Ok((YEAR_ZERO_SECS + 59 * 86_400, 0, true)),
+            ),
+            ("0000-12-31T23:59:59Z", Ok((YEAR_ONE_SECS - 1, 0, true))),
+            ("0001-01-01T00:00:00Z", Ok((YEAR_ONE_SECS, 0, true))),
+            ("0001-02-29T00:00:00Z", Err(BAD)),
+            ("-001-01-01T00:00:00Z", Err(BAD)),
+            ("00000-01-01T00:00:00Z", Err(BAD)),
+            (
+                "9999-12-31T23:59:59.999999999Z",
+                Ok((253_402_300_799, 999_999_999, true)),
+            ),
+        ] {
+            assert_eq!(read(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn epoch_instant_tells_the_unit_by_size_and_refuses_what_text_cannot_hold() {
+        use serde_json::Number;
+
+        let int = |n: i64| Some(Number::from(n));
+        // NaN and the infinities are not JSON numbers, so they never become one here.
+        let float = Number::from_f64;
+
+        for (number, expected) in [
+            (int(i64::MIN), Some("1677-09-21T00:12:43.145224192Z")),
+            (int(i64::MAX), Some("2262-04-11T23:47:16.854775807Z")),
+            (
+                float(i64::MIN as f64),
+                Some("1677-09-21T00:12:43.145224192Z"),
+            ),
+            (float(i64::MAX as f64), None),
+            (float(f64::NAN), None),
+            (float(f64::INFINITY), None),
+            (float(1e308), None),
+            (float(-1e308), None),
+            (float(9.3e18), None),
+            (float(-0.0), Some("1970-01-01T00:00:00.000Z")),
+            (int(0), Some("1970-01-01T00:00:00.000Z")),
+            (float(1.5), Some("1970-01-01T00:00:01.500Z")),
+            (float(-0.5), Some("1969-12-31T23:59:59.500Z")),
+            (float(-1e-17), Some("1969-12-31T23:59:59.999999999Z")),
+            (int(1_775_545_380), Some("2026-04-07T07:03:00.000Z")),
+            (int(1_000_000_000_000), None),
+            (int(1_000_000_000_001), Some("2001-09-09T01:46:40.001Z")),
+            (
+                int(1_775_545_380_123_456),
+                Some("2026-04-07T07:03:00.123456Z"),
+            ),
+            (
+                int(1_775_545_380_123_456_789),
+                Some("2026-04-07T07:03:00.123456789Z"),
+            ),
+            (int(YEAR_ZERO_SECS), Some("0000-01-01T00:00:00.000Z")),
+            (int(YEAR_ZERO_SECS - 1), None),
+        ] {
+            let got = number
+                .as_ref()
+                .and_then(epoch_instant)
+                .map(|at| utc_text(&at));
+            assert_eq!(got.as_deref(), expected, "{number:?}");
         }
     }
 }

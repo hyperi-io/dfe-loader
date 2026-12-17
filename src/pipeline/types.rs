@@ -3,9 +3,9 @@
 
 //! Shared types for the pipeline processing stages.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
@@ -22,7 +22,7 @@ pub struct ProcessedMessage {
     /// Transformed field map ready for ClickHouse insertion.
     pub data: serde_json::Map<String, Value>,
     /// Raw payload bytes for zero-copy `_json` splice (json_primary path only).
-    pub raw_payload: Option<Arc<[u8]>>,
+    pub raw_payload: Option<Bytes>,
     /// Kafka offset for commit tracking.
     pub kafka_offset: KafkaOffset,
     /// The table routing chose, when the destination was rewritten because
@@ -43,7 +43,7 @@ pub struct ProcessedMessage {
 /// a table is re-resolved on a short, doubling wait up to `live_cap`, so it
 /// starts receiving its data within seconds. Any other table keeps the full
 /// `ttl`.
-pub(crate) struct AbsentTables {
+pub struct AbsentTables {
     entries: FxHashMap<String, Held>,
     /// Tables whose entry aged out and are being re-resolved, with the wait
     /// their last entry carried. The same "does not exist" coming back is the
@@ -74,7 +74,7 @@ struct Held {
 
 /// What [`AbsentTables::insert`] did with a table.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AbsentOutcome {
+pub enum AbsentOutcome {
     /// The table has moved into absence -- the transition an operator is told
     /// about.
     Recorded,

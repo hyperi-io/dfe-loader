@@ -11,6 +11,7 @@ pub mod transport;
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use scalo::transport::KafkaToken;
 
 use crate::buffer::KafkaOffset;
@@ -23,9 +24,11 @@ pub use transport::MemoryTransportAdapter;
 /// Kafka message with metadata
 ///
 /// Uses `Arc<str>` for topic to enable zero-cost sharing with `KafkaOffset`.
+/// The payload is a view into the transport's buffer for the whole received
+/// batch, so anything that holds it past processing copies it out.
 #[derive(Debug)]
 pub struct KafkaMessage {
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
     pub topic: Arc<str>,
     pub partition: i32,
     pub offset: i64,
@@ -41,12 +44,12 @@ impl KafkaMessage {
     ///
     /// The parallel processor borrows the original `&KafkaMessage`; a message
     /// whose schema is missing must be owned by the buffer until its schema
-    /// resolves. Cheap `Arc` topic clone + payload `Vec` clone — only on the
-    /// cold cache-miss path, never on the hot path.
+    /// resolves. The payload is copied out, because a view would hold the
+    /// whole received batch in memory for as long as the schema stays missing.
     #[must_use]
     pub fn clone_for_pending(&self) -> KafkaMessage {
         KafkaMessage {
-            payload: self.payload.clone(),
+            payload: Bytes::copy_from_slice(&self.payload),
             topic: Arc::clone(&self.topic),
             partition: self.partition,
             offset: self.offset,
@@ -87,7 +90,7 @@ mod tests {
     /// allocation so a test can tell the token recv handed out from a rebuilt one.
     fn received() -> KafkaMessage {
         KafkaMessage {
-            payload: b"{}".to_vec(),
+            payload: Bytes::from_static(b"{}"),
             topic: Arc::from("events"),
             partition: 2,
             offset: 40,

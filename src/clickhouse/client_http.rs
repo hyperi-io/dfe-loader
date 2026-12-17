@@ -890,7 +890,7 @@ impl ClickHouseQueryClient {
         &self,
         table: &str,
         rows: &[serde_json::Map<String, serde_json::Value>],
-        _raw_payloads: &[std::sync::Arc<[u8]>],
+        _raw_payloads: &[bytes::Bytes],
     ) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);

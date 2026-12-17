@@ -309,7 +309,7 @@ impl Unsettled {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use bytes::Bytes;
 
     use compact_str::CompactString;
 
@@ -320,7 +320,7 @@ mod tests {
             table: CompactString::from("default.t"),
             rows: vec![serde_json::Map::new(); rows],
             offsets: Vec::new(),
-            raw_payloads: vec![Arc::from(&b"{}"[..]); rows],
+            raw_payloads: vec![Bytes::from_static(b"{}"); rows],
             reserved: vec![4; rows],
         }
     }
@@ -542,7 +542,7 @@ mod tests {
 
         assert_eq!(purged.records(), 1, "two rows of one record");
         assert_eq!(purged.bytes, 2);
-        let kept: Vec<&[u8]> = dead_letters.iter().map(|e| e.payload.as_slice()).collect();
+        let kept: Vec<&[u8]> = dead_letters.iter().map(|e| e.payload.as_ref()).collect();
         assert_eq!(kept, [b"b".as_slice(), b"c".as_slice()]);
     }
 

@@ -232,11 +232,16 @@ fn is_json_stream(body: &[u8]) -> bool {
     values > 0
 }
 
+/// The production split's subslices as owned records, the oracle's shape.
+fn owned(records: Vec<&[u8]>) -> Vec<Vec<u8>> {
+    records.into_iter().map(<[u8]>::to_vec).collect()
+}
+
 fn array_split_agrees(body: &[u8]) -> Result<(), TestCaseError> {
     splits_agree(
         body,
         oracle::split_json_array(body),
-        split_json_array(body),
+        split_json_array(body).map(owned),
         |r| joined(r, "[", ",", "]"),
         is_json(body),
     )
@@ -246,7 +251,7 @@ fn ndjson_split_agrees(body: &[u8]) -> Result<(), TestCaseError> {
     splits_agree(
         body,
         oracle::split_ndjson(body),
-        split_ndjson(body),
+        split_ndjson(body).map(owned),
         |r| joined(r, "", "\n", ""),
         is_json_stream(body),
     )
