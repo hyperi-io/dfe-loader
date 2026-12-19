@@ -29,6 +29,9 @@
 //! 2. Config `column_directives.global."col"` — global per-column name
 //! 3. `ClickHouse` column COMMENT `@directive` annotations — DDL layer
 //!
+//! Each field resolves on its own, so a config entry that sets only `default`
+//! leaves the column's DDL `@source` in force.
+//!
 //! **Usage example:**
 //!
 //! ```toml
@@ -140,33 +143,40 @@ impl ColumnMetaCache {
 
     /// Get merged directives for a specific column in a table.
     ///
-    /// Resolution: per-table config > global config > DDL comment.
+    /// Resolution: per-table config > global config > DDL comment, field by
+    /// field. A config entry sets only the fields it names, so a `default`-only
+    /// entry keeps the rename the DDL declares. `skip` is the exception: config
+    /// has no unset state for it, so the highest config entry decides it, and
+    /// the DDL decides it only when neither config layer mentions the column.
     #[must_use]
     pub fn get(&self, table: &str, col: &str) -> ColumnDirectives {
-        // Per-table config wins unconditionally
-        if let Some(table_cols) = self.config.tables.get(table)
-            && let Some(entry) = table_cols.get(col)
-        {
-            return entry_to_directives(entry);
+        let table_entry = self
+            .config
+            .tables
+            .get(table)
+            .and_then(|table_cols| table_cols.get(col));
+        let global_entry = self.config.global.get(col);
+
+        let mut merged = self
+            .ddl
+            .read()
+            .get(table)
+            .and_then(|table_ddl| table_ddl.get(col))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(entry) = table_entry.or(global_entry) {
+            merged.skip = entry.skip;
         }
-        // Global config
-        if let Some(entry) = self.config.global.get(col) {
-            return entry_to_directives(entry);
+        for entry in [global_entry, table_entry].into_iter().flatten() {
+            overlay_entry(&mut merged, entry);
         }
-        // DDL layer (lowest)
-        let ddl = self.ddl.read();
-        if let Some(table_ddl) = ddl.get(table)
-            && let Some(d) = table_ddl.get(col)
-        {
-            return d.clone();
-        }
-        ColumnDirectives::default()
+        merged
     }
 
     /// Apply DDL-layer directives for a table (called from the background resolver).
     ///
-    /// Config entries always take precedence — DDL is stored but only consulted
-    /// when no config entry exists for a column.
+    /// Config fields take precedence — DDL is stored and supplies every field
+    /// the config entry for a column leaves unset.
     pub fn apply_ddl(&self, table: &str, col_directives: FxHashMap<String, ColumnDirectives>) {
         let mut ddl = self.ddl.write();
         // The generation is cache-wide, so bumping it on a periodic refresh that
@@ -567,17 +577,23 @@ fn parse_scalar_value(s: &str) -> Option<Value> {
 // Internal helpers
 // ============================================================================
 
-fn entry_to_directives(entry: &ColumnDirectivesEntry) -> ColumnDirectives {
-    ColumnDirectives {
-        skip: entry.skip,
-        default: entry.default.clone(),
-        renamed: entry
-            .renamed
-            .as_deref()
-            .map(parse_renamed_value)
-            .unwrap_or_default(),
-        computed: entry.computed.clone(),
-        coerce: entry.coerce.clone(),
+/// Lay the fields `entry` sets over `base`. An unset field, or a `renamed` that
+/// names no path, leaves `base` as it was. `skip` is not touched here.
+fn overlay_entry(base: &mut ColumnDirectives, entry: &ColumnDirectivesEntry) {
+    if let Some(default) = &entry.default {
+        base.default = Some(default.clone());
+    }
+    if let Some(renamed) = &entry.renamed {
+        let sources = parse_renamed_value(renamed);
+        if !sources.is_empty() {
+            base.renamed = sources;
+        }
+    }
+    if let Some(computed) = &entry.computed {
+        base.computed = Some(computed.clone());
+    }
+    if let Some(coerce) = &entry.coerce {
+        base.coerce = Some(coerce.clone());
     }
 }
 
@@ -928,6 +944,87 @@ mod tests {
         // Different table falls back to global
         let d2 = cache.get("dfe.other", "severity");
         assert_eq!(d2.default, Some(json!("unknown")));
+    }
+
+    /// A config entry sets only the fields it names, so the rest come from the
+    /// layer below: a `default`-only entry keeps the rename the DDL declares.
+    #[test]
+    fn test_cache_get_merges_config_and_ddl_per_field() {
+        use serde_json::json;
+
+        fn entry(default: Option<&str>, renamed: Option<&str>) -> ColumnDirectivesEntry {
+            ColumnDirectivesEntry {
+                default: default.map(|v| json!(v)),
+                renamed: renamed.map(String::from),
+                ..Default::default()
+            }
+        }
+        fn want(renamed: &[&str], default: &str) -> ColumnDirectives {
+            ColumnDirectives {
+                renamed: renamed.iter().map(|s| (*s).to_string()).collect(),
+                default: Some(json!(default)),
+                coerce: Some("LowCardinality".into()),
+                ..Default::default()
+            }
+        }
+
+        // (case, global entry, per-table entry, expected)
+        let cases: [(
+            &str,
+            Option<ColumnDirectivesEntry>,
+            Option<ColumnDirectivesEntry>,
+            ColumnDirectives,
+        ); 6] = [
+            (
+                "global default only keeps the DDL rename",
+                Some(entry(Some("cfg"), None)),
+                None,
+                want(&["host.name"], "cfg"),
+            ),
+            (
+                "per-table default only keeps the DDL rename",
+                None,
+                Some(entry(Some("cfg"), None)),
+                want(&["host.name"], "cfg"),
+            ),
+            (
+                "config rename leaves the DDL default and coerce",
+                Some(entry(None, Some("src"))),
+                None,
+                want(&["src"], "ddl"),
+            ),
+            (
+                "per-table entry keeps the global rename",
+                Some(entry(None, Some("global_src"))),
+                Some(entry(Some("cfg"), None)),
+                want(&["global_src"], "cfg"),
+            ),
+            (
+                "an empty rename is unset",
+                Some(entry(None, Some(""))),
+                None,
+                want(&["host.name"], "ddl"),
+            ),
+            ("no config entry", None, None, want(&["host.name"], "ddl")),
+        ];
+
+        for (case, global, table, expected) in cases {
+            let mut config = ColumnDirectivesConfig::default();
+            if let Some(entry) = global {
+                config.global.insert("col".into(), entry);
+            }
+            if let Some(entry) = table {
+                config
+                    .tables
+                    .insert("db.t".into(), FxHashMap::from_iter([("col".into(), entry)]));
+            }
+            let cache = ColumnMetaCache::new(config);
+            cache.apply_ddl(
+                "db.t",
+                FxHashMap::from_iter([("col".into(), want(&["host.name"], "ddl"))]),
+            );
+            assert_eq!(cache.get("db.t", "col"), expected, "{case}");
+        }
     }
 
     #[test]
