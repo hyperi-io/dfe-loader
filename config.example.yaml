@@ -28,11 +28,11 @@ kafka:
   client_id: dfe-loader
 
   # Raw librdkafka overrides (highest priority, override all other settings).
-  # NOTE: this map REPLACES the built-in defaults wholesale (serde does not
-  # merge maps), so anything the loader relies on must be repeated here.
-  # statistics.interval.ms drives the per-pod Kafka assigned-partition lag that
-  # feeds the horizontal scaling engine's inbound term — keep it > 0 (the
-  # built-in default is "5000"). Set to "0" only if you deliberately want NO
+  # NOTE: this map REPLACES the loader's own default map (serde does not merge
+  # maps). statistics.interval.ms drives the per-pod Kafka assigned-partition
+  # lag that feeds the horizontal scaling engine's inbound term. The built-in
+  # default is "5000", and a map that leaves it out still gets scalo's baseline,
+  # which keeps statistics on. Set it to "0" only if you deliberately want NO
   # Kafka-lag-driven scale-out (the engine then falls back to CPU + the
   # ClickHouse sink circuit gate).
   librdkafka_overrides:

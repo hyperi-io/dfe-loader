@@ -29,6 +29,7 @@
 
 #![cfg(feature = "testcontainers")]
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use rdkafka::ClientConfig;
@@ -506,6 +507,47 @@ async fn test_kafka_transport_max_messages_limit() {
         remaining.len() >= 7,
         "Remaining messages should be retrievable, got {}",
         remaining.len()
+    );
+
+    adapter.close().await.expect("close");
+}
+
+// ============================================================================
+// Lag reaches the scaling term with an operator's override map
+// ============================================================================
+
+/// A `librdkafka_overrides` map that leaves out `statistics.interval.ms` still
+/// reports lag: the unread records of the assigned partition reach
+/// `assigned_lag`, which the orchestrator feeds to the `kafka_lag` scaling term.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_kafka_lag_is_reported_with_an_override_set() {
+    let topic = "lag-override-topic";
+    let (_infra, bootstrap, mut config) =
+        spin_up_kafka("lag-override-group", vec![topic.to_string()]).await;
+    // What a YAML `librdkafka_overrides:` section leaves: serde replaced the
+    // default map, so the loader's own `statistics.interval.ms` is gone.
+    config.librdkafka_overrides =
+        HashMap::from([("message.max.bytes".to_string(), "2097152".to_string())]);
+
+    ensure_topic(&bootstrap, topic).await;
+    produce(&make_producer(&bootstrap), topic, &gen_payloads(200)).await;
+
+    let adapter = TransportAdapter::new(&config, &RoutingConfig::default(), &[], None)
+        .await
+        .expect("adapter build");
+
+    // Reading a few records leaves the rest of the partition behind as lag.
+    // Statistics fire on a poll, so keep receiving while waiting for the first.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut lag = 0;
+    while lag == 0 && std::time::Instant::now() < deadline {
+        adapter.recv(1).await.expect("recv");
+        lag = adapter.assigned_lag();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        lag > 0,
+        "200 records produced and a handful read, but assigned_lag stayed 0"
     );
 
     adapter.close().await.expect("close");
