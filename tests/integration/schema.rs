@@ -108,31 +108,6 @@ fn test_schema_cache_invalidation() {
 }
 
 #[test]
-fn test_schema_cache_stats() {
-    let cache = SchemaCache::new(60);
-
-    let schema = test_schema(vec![("id", "UInt64")]);
-
-    // Insert some schemas
-    cache.insert("table1".to_string(), schema.clone());
-    cache.insert("table2".to_string(), schema.clone());
-    cache.insert("table3".to_string(), schema.clone());
-
-    // Access them to generate hit stats
-    cache.get("table1");
-    cache.get("table1");
-    cache.get("table2");
-    cache.get("nonexistent"); // Returns None but doesn't track as miss (entry doesn't exist)
-
-    let stats = cache.stats();
-    assert_eq!(stats.total, 3);
-    assert!(stats.hits >= 3);
-    // Note: misses are only counted for expired entries, not non-existent ones
-
-    eprintln!("✓ Schema cache stats: {stats:?}");
-}
-
-#[test]
 fn test_schema_cache_with_config() {
     let config = SchemaCacheConfig {
         ttl_secs: 300,
@@ -286,10 +261,7 @@ async fn test_schema_cache_with_clickhouse() {
     assert!(cached.is_some());
     assert_eq!(cached.unwrap().columns.len(), 2);
 
-    let stats = cache.stats();
-    assert!(stats.hits >= 1);
-
-    eprintln!("✓ Schema cache with ClickHouse: {} hits", stats.hits);
+    eprintln!("✓ Schema cache with ClickHouse");
 
     drop_http_test_table(&client, &table_name).await;
 }
@@ -419,24 +391,13 @@ async fn test_schema_cache_background_refresh_keeps_warm() {
     );
     assert_eq!(cached.unwrap().columns.len(), 2);
 
-    // At least one refresh should have happened
-    let stats = cache.stats();
-    assert!(
-        stats.refreshes >= 1,
-        "Background refresh should have run at least once (got {})",
-        stats.refreshes
-    );
-
     assert_eq!(
         col_meta.get(&table_name, "name").renamed,
         vec!["new_field".to_string()],
         "the rewritten COMMENT must reach the directive cache without a restart (#182)"
     );
 
-    eprintln!(
-        "✓ Background refresh kept schema warm past TTL ({} refreshes) and picked up the new COMMENT",
-        stats.refreshes
-    );
+    eprintln!("✓ Background refresh kept schema warm past TTL and picked up the new COMMENT");
 
     // Cleanup
     cache.shutdown();

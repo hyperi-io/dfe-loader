@@ -46,7 +46,6 @@ pub struct Transformer {
     strip_at_prefix: bool,
     collapse_underscores: bool,
     trim_underscores: bool,
-    flatten_nested: bool,
 
     // Common Header v2: Tags handling
     tags_fields: Vec<String>,
@@ -93,7 +92,6 @@ impl Transformer {
             strip_at_prefix: sanitization_config.strip_at_prefix,
             collapse_underscores: sanitization_config.collapse_underscores,
             trim_underscores: sanitization_config.trim_underscores,
-            flatten_nested: true,
 
             // Common Header v2: Tags handling
             tags_fields: metadata_config.tags_fields.clone(),
@@ -135,28 +133,10 @@ impl Transformer {
         transformer
     }
 
-    /// Get the _json output field name
-    #[must_use]
-    pub fn json_output(&self) -> &str {
-        &self.json_output
-    }
-
     /// Get the _raw output field name
     #[must_use]
     pub fn raw_output(&self) -> &str {
         &self.raw_output
-    }
-
-    /// Get the _source output field name
-    #[must_use]
-    pub fn source_output(&self) -> &str {
-        &self.source_output
-    }
-
-    /// Whether common header injection is enabled
-    #[must_use]
-    pub fn common_header_enabled(&self) -> bool {
-        self.common_header_enabled
     }
 
     /// Transform a parsed JSON value for Common Header v2 processing.
@@ -206,11 +186,7 @@ impl Transformer {
 
         // Step 2: Flatten nested objects (owned version avoids cloning leaf values)
         // Always applies regardless of common header setting
-        let mut data = if self.flatten_nested {
-            flatten_value_owned(Value::Object(obj))
-        } else {
-            obj
-        };
+        let mut data = flatten_value_owned(Value::Object(obj));
 
         // Steps 3-8: Common header field injection (skip all when disabled)
         if self.common_header_enabled {
@@ -325,13 +301,6 @@ impl Transformer {
             data: sanitized,
             warnings: warnings.unwrap_or_default(),
         })
-    }
-
-    /// Transform a parsed JSON value (takes ownership to avoid cloning)
-    ///
-    /// Legacy method - use `transform_with_raw` for Common Header v2 features.
-    pub fn transform(&self, value: Value) -> Result<TransformResult> {
-        self.transform_with_raw(value, None, None)
     }
 
     /// Extract tags from the first matching field in `tags_fields`
@@ -481,17 +450,6 @@ impl Transformer {
 
         sanitized
     }
-
-    /// Transform raw JSON bytes
-    pub fn transform_bytes(&self, json: &[u8]) -> Result<Vec<u8>> {
-        let value: Value = sonic_rs::from_slice(json)
-            .map_err(|e| crate::Error::Json(format!("Parse error: {e}")))?;
-
-        let result = self.transform_with_raw(value, None, None)?;
-
-        serde_json::to_vec(&Value::Object(result.data))
-            .map_err(|e| crate::Error::Json(format!("Serialize error: {e}")))
-    }
 }
 
 impl Default for Transformer {
@@ -505,7 +463,6 @@ impl Default for Transformer {
             strip_at_prefix: true,
             collapse_underscores: true,
             trim_underscores: true,
-            flatten_nested: true,
 
             // Common Header v2 defaults
             tags_fields: vec![
@@ -557,7 +514,7 @@ mod tests {
             "user_id": 123
         });
 
-        let result = transformer.transform(input).unwrap();
+        let result = transformer.transform_with_raw(input, None, None).unwrap();
         assert_eq!(result.data["event"], "login");
         assert_eq!(result.data["user_id"], 123);
     }
@@ -573,7 +530,7 @@ mod tests {
             }
         });
 
-        let result = transformer.transform(input).unwrap();
+        let result = transformer.transform_with_raw(input, None, None).unwrap();
         assert_eq!(result.data["user.id"], 123);
         assert_eq!(result.data["user.name"], "test");
     }
@@ -592,7 +549,11 @@ mod tests {
             &FieldSanitizationConfig::default(),
         );
         let result = transformer
-            .transform(serde_json::json!({"timestamp": "2099-01-01T00:00:00Z"}))
+            .transform_with_raw(
+                serde_json::json!({"timestamp": "2099-01-01T00:00:00Z"}),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
             result.data["_timestamp"],
@@ -608,7 +569,7 @@ mod tests {
             "@version": "1"
         });
 
-        let result = transformer.transform(input).unwrap();
+        let result = transformer.transform_with_raw(input, None, None).unwrap();
 
         // An undirected _timestamp reads `timestamp`, then `_timestamp`, so
         // `@timestamp` is left to sanitisation, as on the extractor path.
@@ -629,19 +590,8 @@ mod tests {
             "field__with___underscores": "value"
         });
 
-        let result = transformer.transform(input).unwrap();
+        let result = transformer.transform_with_raw(input, None, None).unwrap();
         assert!(result.data.contains_key("field_with_underscores"));
-    }
-
-    #[test]
-    fn test_transformer_bytes() {
-        let transformer = Transformer::default();
-        let input = br#"{"event": "test"}"#;
-
-        let output = transformer.transform_bytes(input).unwrap();
-        let parsed: Value = serde_json::from_slice(&output).unwrap();
-
-        assert_eq!(parsed["event"], "test");
     }
 
     #[test]
@@ -874,10 +824,8 @@ mod tests {
     }
 
     #[test]
-    fn test_transformer_output_accessors() {
-        let transformer = Transformer::default();
-        assert_eq!(transformer.json_output(), "_json");
-        assert_eq!(transformer.raw_output(), "_raw");
+    fn test_transformer_raw_output_accessor() {
+        assert_eq!(Transformer::default().raw_output(), "_raw");
     }
 
     // ========================================================================
@@ -888,16 +836,16 @@ mod tests {
     fn test_transform_non_object_value_returns_error() {
         let transformer = Transformer::default();
         // transform expects the top-level to be a JSON object
-        let result = transformer.transform(serde_json::json!([1, 2, 3]));
+        let result = transformer.transform_with_raw(serde_json::json!([1, 2, 3]), None, None);
         assert!(result.is_err(), "array payload should fail");
 
-        let result = transformer.transform(serde_json::json!("just a string"));
+        let result = transformer.transform_with_raw(serde_json::json!("just a string"), None, None);
         assert!(result.is_err(), "string payload should fail");
 
-        let result = transformer.transform(serde_json::json!(42));
+        let result = transformer.transform_with_raw(serde_json::json!(42), None, None);
         assert!(result.is_err(), "number payload should fail");
 
-        let result = transformer.transform(serde_json::Value::Null);
+        let result = transformer.transform_with_raw(serde_json::Value::Null, None, None);
         assert!(result.is_err(), "null payload should fail");
     }
 
@@ -1400,50 +1348,5 @@ mod tests {
             !result.data.contains_key("_tags"),
             "no tags source must leave _tags absent rather than writing an empty object"
         );
-    }
-
-    // ========================================================================
-    // transform_bytes: end-to-end
-    // ========================================================================
-
-    #[test]
-    fn test_transform_bytes_invalid_json_errors() {
-        let transformer = Transformer::default();
-        let result = transformer.transform_bytes(b"{invalid json");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_transform_bytes_serialises_result() {
-        let transformer = Transformer::default();
-        let input = br#"{"key": "value"}"#;
-        let output = transformer.transform_bytes(input).unwrap();
-        // Output is JSON — should parse back
-        let parsed: Value = serde_json::from_slice(&output).unwrap();
-        assert!(parsed.is_object());
-        assert_eq!(parsed["key"], serde_json::json!("value"));
-    }
-
-    // ========================================================================
-    // common_header_enabled() accessor
-    // ========================================================================
-
-    #[test]
-    fn test_common_header_enabled_accessor() {
-        let t_default = Transformer::default();
-        assert!(t_default.common_header_enabled());
-
-        let t_disabled = Transformer {
-            common_header_enabled: false,
-            ..Default::default()
-        };
-        assert!(!t_disabled.common_header_enabled());
-    }
-
-    #[test]
-    fn test_source_output_accessor() {
-        let t = Transformer::default();
-        // Default source_output should be "_source"
-        assert_eq!(t.source_output(), "_source");
     }
 }

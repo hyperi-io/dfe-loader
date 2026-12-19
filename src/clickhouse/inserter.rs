@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use scalo::sink_stack::SinkStackConfig;
+use scalo::backoff::Backoff;
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
@@ -49,26 +49,15 @@ use dfe_clickhouse::dynamic::{
     shaping_changes,
 };
 
-use crate::clickhouse::client_http::{ChClient, ReadBound, escape_identifier, insert_sink};
+use crate::clickhouse::client_http::{
+    ChClient, ReadBound, escape_identifier, insert_sink, parse_db_table,
+};
 use crate::clickhouse::config::{InsertFormat, Timeouts};
 use crate::clickhouse::error::{
     ErrorCategory, classify_dynamic_error, classify_json_insert_error, error_text,
     is_schema_drift_error, is_server_refusal, retries, server_code,
 };
 use crate::clickhouse::{ClickHouseQueryClient, SchemaCache};
-
-/// Split "db.table" into (db, table). Panics if no dot — callers always
-/// pass fully qualified names from `BufferManager`.
-fn parse_db_table(table: &str) -> (&str, &str) {
-    table.split_once('.').unwrap_or(("default", table))
-}
-
-/// The key the encoder's schema cache holds `table` under, `db.tbl` even when
-/// `table` names no database.
-fn encoder_key(table: &str) -> String {
-    let (db, tbl) = parse_db_table(table);
-    format!("{db}.{tbl}")
-}
 
 /// What [`Inserter::dynamic_verdict`] decided about one failed attempt.
 enum DynamicVerdict {
@@ -118,16 +107,14 @@ impl InserterConfig {
     }
 }
 
-/// Jittered geometric backoff on scalo's sink schedule: `min(base_ms *
-/// 2^attempt, max_ms)` +/-20%, never above `max_ms`, so loader pods retrying
-/// one recovering server do not all arrive at once.
+/// Jittered geometric backoff on scalo's schedule: `min(base_ms * 2^attempt,
+/// max_ms)` +/-20%, never above `max_ms`, so loader pods retrying one
+/// recovering server do not all arrive at once.
 fn calc_backoff(base_ms: u64, attempt: u32, max_ms: u64) -> Duration {
-    SinkStackConfig {
-        min_backoff_ms: base_ms,
-        max_backoff_ms: max_ms,
-        ..SinkStackConfig::default()
-    }
-    .backoff()
+    Backoff::new(
+        Duration::from_millis(base_ms),
+        Duration::from_millis(max_ms),
+    )
     .delay(attempt.saturating_add(1))
 }
 
@@ -341,6 +328,8 @@ pub struct Inserter {
     timeouts: Timeouts,
     /// Bound on schema reads, shared with `http_client`.
     read_bound: Arc<ReadBound>,
+    /// The configured database, for a table named without one.
+    database: Arc<str>,
 }
 
 impl Inserter {
@@ -362,6 +351,7 @@ impl Inserter {
 
         Self {
             read_bound: http_client.read_bound(),
+            database: Arc::from(http_client.database()),
             ch_client: ch_client.into(),
             dynamic_schema_cache: DynamicSchemaCache::new(Duration::from_secs(
                 crate::config::SchemaConfig::default().cache_ttl_secs,
@@ -452,10 +442,18 @@ impl Inserter {
         self.refresh_on_error
     }
 
+    /// The key the encoder's schema cache holds `table` under, `db.tbl` even when
+    /// `table` names no database.
+    fn encoder_key(&self, table: &str) -> String {
+        let (db, tbl) = parse_db_table(table, &self.database);
+        format!("{db}.{tbl}")
+    }
+
     /// Drop `table`'s schema from the encoder's cache and the loader's, so the
     /// next insert and the next record each read the columns `ClickHouse` has now.
     pub fn forget_schema(&self, table: &str) {
-        self.dynamic_schema_cache.invalidate(&encoder_key(table));
+        self.dynamic_schema_cache
+            .invalidate(&self.encoder_key(table));
         if let Some(cache) = &self.schema_cache {
             cache.invalidate(table);
         }
@@ -467,7 +465,7 @@ impl Inserter {
     /// A schema that cannot be fetched returns none and the rows go unshaped,
     /// for the server to accept or refuse as sent.
     async fn shaped_columns(&self, table: &str) -> Vec<ColumnDef> {
-        let (db, tbl) = parse_db_table(table);
+        let (db, tbl) = parse_db_table(table, &self.database);
         match self.cached_schema(db, tbl).await {
             Ok(schema) => schema
                 .columns
@@ -584,7 +582,7 @@ impl Inserter {
         e: &DynamicError,
         encoded_against: Option<&DynamicSchema>,
     ) -> DynamicVerdict {
-        let (db, tbl) = parse_db_table(table);
+        let (db, tbl) = parse_db_table(table, &self.database);
         let message = format!("RowBinary insert: {e}");
         // A transport failure or a schema mismatch can carry the server's own
         // answer, and that answer is read like any other refusal.
@@ -781,7 +779,7 @@ impl Inserter {
         rows: &[Map<String, Value>],
         raw_payloads: &[Bytes],
     ) -> std::result::Result<u64, (DynamicError, Option<Arc<DynamicSchema>>)> {
-        let (db, tbl) = parse_db_table(table);
+        let (db, tbl) = parse_db_table(table, &self.database);
         let mut insert = self
             .open_dynamic_insert(db, tbl)
             .await
@@ -828,7 +826,7 @@ impl Inserter {
 
         let insert_start = std::time::Instant::now();
 
-        let (db, tbl) = parse_db_table(table);
+        let (db, tbl) = parse_db_table(table, &self.database);
 
         // This path serialises the row map as it stands, so a value bound for a
         // JSON, `Point`, `Array` or date-time column is shaped here, as the
@@ -1830,65 +1828,6 @@ mod tests {
         let line1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(line1.get("_json").unwrap(), "{}");
         assert_eq!(line1.get("severity").unwrap(), "low");
-    }
-
-    // ============================================================
-    // parse_db_table — edge cases and fuzz-style inputs
-    // ============================================================
-
-    #[test]
-    fn test_parse_db_table_standard() {
-        assert_eq!(parse_db_table("mydb.events"), ("mydb", "events"));
-    }
-
-    #[test]
-    fn test_parse_db_table_no_dot_falls_back_to_default() {
-        // No dot — falls back to ("default", table)
-        assert_eq!(parse_db_table("events"), ("default", "events"));
-    }
-
-    #[test]
-    fn test_parse_db_table_empty_string() {
-        // Empty input — no dot, falls back to default
-        assert_eq!(parse_db_table(""), ("default", ""));
-    }
-
-    #[test]
-    fn test_parse_db_table_leading_dot() {
-        // Leading dot — empty db, non-empty table
-        assert_eq!(parse_db_table(".events"), ("", "events"));
-    }
-
-    #[test]
-    fn test_parse_db_table_trailing_dot() {
-        // Trailing dot — non-empty db, empty table
-        assert_eq!(parse_db_table("mydb."), ("mydb", ""));
-    }
-
-    #[test]
-    fn test_parse_db_table_just_dot() {
-        assert_eq!(parse_db_table("."), ("", ""));
-    }
-
-    #[test]
-    fn test_parse_db_table_multiple_dots_splits_on_first() {
-        // split_once uses first occurrence — trailing dots are part of table name
-        assert_eq!(parse_db_table("a.b.c.d"), ("a", "b.c.d"));
-    }
-
-    #[test]
-    fn test_parse_db_table_unicode() {
-        // Unicode in names — should work because split_once is byte-wise on ASCII '.'
-        assert_eq!(
-            parse_db_table("métrics.événements"),
-            ("métrics", "événements")
-        );
-    }
-
-    #[test]
-    fn test_parse_db_table_whitespace_preserved() {
-        // Whitespace is not stripped — callers must pre-validate
-        assert_eq!(parse_db_table(" db . table "), (" db ", " table "));
     }
 
     // ============================================================

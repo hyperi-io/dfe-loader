@@ -11,14 +11,19 @@
 //! including S3, NFS, and FUSE mounts.
 //!
 //! ```ignore
-//! use dfe_loader::config::{Config, SharedConfig, ConfigWatcher, WatcherConfig};
+//! use dfe_loader::config::{Config, SharedConfig, config_reloader};
 //!
 //! let config = Config::load(Some("config.yaml"))?;
 //! let shared = SharedConfig::new(config);
 //!
 //! // Start watching for changes (file polling + SIGHUP)
-//! let watcher = ConfigWatcher::new(WatcherConfig::default(), shared.clone())?;
-//! let _handle = watcher.start();
+//! let _handle = config_reloader(
+//!     Path::new("config.yaml"),
+//!     Duration::from_secs(5),
+//!     Duration::from_millis(500),
+//!     shared.clone(),
+//! )
+//! .start();
 //!
 //! // Components can subscribe to changes
 //! let mut rx = shared.subscribe();
@@ -36,8 +41,8 @@ pub mod watcher;
 pub use autoparse::AutoparseConfig;
 pub use kafka::{GrpcConfig, KafkaConfig, SaslConfig, SaslMechanism, TlsConfig};
 pub use loader::{
-    BufferConfig, ClickHouseConfig, Config, HotReloadConfig, KedaConfig, LoggingConfig,
-    MemoryConfig, MetricsConfig, ScalingConfig,
+    BufferConfig, ClickHouseConfig, Config, HotReloadConfig, LoggingConfig, MemoryConfig,
+    MetricsConfig, ScalingConfig,
 };
 pub use pipeline::{
     AutoDownloadConfig, CaptureMode, ComputedColumnsConfig, DEFAULT_ORG_ID, DlqConfig,
@@ -48,4 +53,4 @@ pub use pipeline::{
     TimestampDqConfig,
 };
 pub use shared::SharedConfig;
-pub use watcher::{ConfigWatcher, WatcherConfig};
+pub use watcher::config_reloader;

@@ -23,8 +23,6 @@ quality:
       # The instr bench's required features, so clippy compiles it.
       - "default,jemalloc,bench-internals"
       - "default,testcontainers"
-      # Without it the transport-adapter suite is compiled out. helm_contract.rs asserts it stays.
-      - "default,transport-memory"
 
 test:
   enabled: true

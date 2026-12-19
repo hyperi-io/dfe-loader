@@ -91,7 +91,10 @@ async fn smoke_orchestrator_constructs() {
     let config = Config::load(None).expect("config loads");
     config.validate().expect("config validates");
 
-    let scaling = Arc::new(config.scaling.build_pressure());
+    let scaling = Arc::new(scalo::ScalingPressure::new(
+        scalo::ScalingPressureConfig::default(),
+        config.scaling.components(),
+    ));
     let metrics = Metrics::new(shared_manager());
     let server_state = Arc::new(ServerState::new(metrics.clone(), Arc::clone(&scaling)));
 
@@ -135,7 +138,10 @@ async fn smoke_orchestrator_immediate_shutdown() {
 fn smoke_server_state_readiness() {
     let metrics = Metrics::new(shared_manager());
     let config = Config::load(None).expect("config loads");
-    let scaling = Arc::new(config.scaling.build_pressure());
+    let scaling = Arc::new(scalo::ScalingPressure::new(
+        scalo::ScalingPressureConfig::default(),
+        config.scaling.components(),
+    ));
     let state = Arc::new(ServerState::new(metrics, scaling));
 
     assert!(!state.is_ready(), "should not be ready at init");

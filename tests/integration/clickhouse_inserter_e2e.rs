@@ -29,6 +29,7 @@ use dfe_loader::clickhouse::{
     ChClient, ClickHouseQueryClient, Inserter, InserterConfig, SchemaCache,
 };
 
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::TestInfrastructure;
 use crate::common::unique_table_name;
 use crate::test_name;
@@ -676,7 +677,6 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
     use dfe_loader::config::{
         FieldMappingConfig, MetadataConfig, RoutingConfig, TimestampDqConfig,
     };
-    use dfe_loader::transform::field_mapping::RuleOrigin;
     use dfe_loader::transform::{HeaderExtractor, MappingBuilder};
     use rustc_hash::FxHashMap;
 
@@ -733,7 +733,6 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
         .iter()
         .find(|r| r.destination == "_tags")
         .expect("the @source comment must compile into a _tags rule");
-    assert_eq!(tags_rule.origin, RuleOrigin::ColumnComment);
     assert_eq!(
         tags_rule.source_fields,
         vec!["tags", "_tags", "meta", "metadata.tags"]

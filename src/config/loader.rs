@@ -956,7 +956,6 @@ impl Config {
                     .expect("Config::default() must serialize to JSON"),
             ),
             depends_on: vec!["kafka".into(), "clickhouse".into()],
-            // THIS crate's KedaConfig, not KedaContract::default() (scalo's own).
             keda: Some(Self::keda_contract()),
             native_deps: {
                 let mut deps = NativeDepsContract::for_scalo_features(
@@ -1063,25 +1062,13 @@ impl Config {
         ]
     }
 
-    /// KEDA half of the contract, from this crate's own [`KedaConfig`] defaults.
+    /// KEDA half of the contract: scalo's defaults, with the Kafka lag trigger off.
+    ///
+    /// Raw consumer-group lag rises when a downstream stage breaks, so it never scales the loader.
     fn keda_contract() -> scalo::deployment::KedaContract {
         use scalo::deployment::{KafkaLagTrigger, KedaContract};
 
-        let keda = KedaConfig::default();
-        KedaContract {
-            enabled: keda.enabled,
-            min_replicas: keda.min_replicas,
-            max_replicas: keda.max_replicas,
-            polling_interval: keda.polling_interval,
-            cooldown_period: keda.cooldown_period,
-            kafka_lag_threshold: keda.kafka_lag_threshold,
-            activation_lag_threshold: keda.activation_lag_threshold,
-            cpu_enabled: keda.cpu_enabled,
-            cpu_threshold: keda.cpu_threshold,
-            ..KedaContract::default()
-        }
-        // Raw consumer-group lag rises when a downstream stage breaks, so it never scales the loader.
-        .with_kafka_trigger(KafkaLagTrigger::disabled())
+        KedaContract::default().with_kafka_trigger(KafkaLagTrigger::disabled())
     }
 
     /// Capability catalog for dfe-loader: the ClickHouse sink + the enrichment /
@@ -1272,32 +1259,6 @@ mod tests {
             SaslMechanism::AwsMskIam.as_rdkafka_mechanism(),
             Some("OAUTHBEARER")
         );
-    }
-
-    #[test]
-    fn test_sasl_mechanism_requires_credentials() {
-        assert!(!SaslMechanism::None.requires_credentials());
-        assert!(SaslMechanism::Plain.requires_credentials());
-        assert!(SaslMechanism::ScramSha256.requires_credentials());
-        assert!(SaslMechanism::ScramSha512.requires_credentials());
-        assert!(!SaslMechanism::OAuthBearer.requires_credentials());
-        assert!(!SaslMechanism::AwsMskIam.requires_credentials());
-    }
-
-    #[test]
-    fn test_sasl_mechanism_is_oauth() {
-        assert!(!SaslMechanism::None.is_oauth());
-        assert!(!SaslMechanism::Plain.is_oauth());
-        assert!(SaslMechanism::OAuthBearer.is_oauth());
-        assert!(!SaslMechanism::AwsMskIam.is_oauth());
-    }
-
-    #[test]
-    fn test_sasl_mechanism_is_aws_iam() {
-        assert!(!SaslMechanism::None.is_aws_iam());
-        assert!(!SaslMechanism::Plain.is_aws_iam());
-        assert!(!SaslMechanism::OAuthBearer.is_aws_iam());
-        assert!(SaslMechanism::AwsMskIam.is_aws_iam());
     }
 
     // ========================================================================
@@ -1720,17 +1681,6 @@ clickhouse:
     }
 
     #[test]
-    fn test_kafka_default_enables_stats() {
-        let config = KafkaConfig::default();
-        assert_eq!(
-            config.librdkafka_overrides.get("statistics.interval.ms"),
-            Some(&"5000".to_string()),
-            "stats must be enabled by default so the scaling engine's Kafka \
-             assigned-lag inbound term reads a real value (not 0)"
-        );
-    }
-
-    #[test]
     fn test_kafka_yaml_overrides_stats() {
         let yaml = r#"
 kafka:
@@ -1747,14 +1697,14 @@ kafka:
                 .librdkafka_overrides
                 .get("statistics.interval.ms"),
             Some(&"5000".to_string()),
-            "user config must override the default"
+            "the configured interval reaches the config"
         );
     }
 
     /// An override map that leaves out `statistics.interval.ms` still gives the
-    /// consumer statistics, so the `kafka_lag` scaling term is fed: serde
-    /// replaces the loader's default map, and scalo's profile baseline under it
-    /// turns statistics on. Only an operator's own `"0"` turns lag off.
+    /// consumer statistics, so the `kafka_lag` scaling term is fed: scalo's
+    /// profile baseline turns statistics on. Only an operator's own `"0"` turns
+    /// lag off.
     #[test]
     fn test_kafka_yaml_overrides_keep_lag_statistics_on() {
         // (the operator's overrides, whether the consumer reports statistics)

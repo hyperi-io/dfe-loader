@@ -49,11 +49,8 @@ fn test_dockerfile_matches_contract() {
 /// feature set, or those tests are compiled out of every CI run and the run
 /// still reports green.
 ///
-/// `default = []`, so both named features here are off unless a feature set
-/// asks for them. `transport-memory` gates `MemoryTransportAdapter`, the
-/// `#[cfg(all(test, feature = "transport-memory"))]` module in
-/// `src/kafka/transport.rs`, and `tests/unit/transport.rs`; `testcontainers`
-/// gates the container-backed integration modules.
+/// `default = []`, so `testcontainers` is off unless a feature set asks for
+/// it. It gates the container-backed integration modules.
 ///
 /// hyperi-ci's test stage reads `test.rust.features` and falls back to
 /// `quality.rust.features`, which is why both keys are checked.
@@ -78,7 +75,7 @@ fn test_ci_config_covers_test_gating_features() {
             .any(|s| s.split(',').any(|f| f.trim() == feature))
     };
 
-    for feature in ["transport-memory", "testcontainers"] {
+    for feature in ["testcontainers"] {
         assert!(
             covered(feature),
             "cargo feature '{feature}' gates test code but no .hyperi-ci.yaml \

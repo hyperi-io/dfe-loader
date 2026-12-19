@@ -6,7 +6,7 @@
 //!
 //! These tests exercise the real Kafka code paths in
 //! `src/kafka/transport.rs` — the bulk of which cannot be covered by
-//! `MemoryTransportAdapter` unit tests. Each test spins up its own
+//! unit tests. Each test spins up its own
 //! isolated Kafka container via `TestInfrastructure`. The container
 //! drops automatically at end of scope (`ContainerAsync` has a
 //! blocking-drop that stops & removes the container).
@@ -524,8 +524,7 @@ async fn test_kafka_lag_is_reported_with_an_override_set() {
     let topic = "lag-override-topic";
     let (_infra, bootstrap, mut config) =
         spin_up_kafka("lag-override-group", vec![topic.to_string()]).await;
-    // What a YAML `librdkafka_overrides:` section leaves: serde replaced the
-    // default map, so the loader's own `statistics.interval.ms` is gone.
+    // An operator's `librdkafka_overrides:` section that sets no interval.
     config.librdkafka_overrides =
         HashMap::from([("message.max.bytes".to_string(), "2097152".to_string())]);
 

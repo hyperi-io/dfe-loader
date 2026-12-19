@@ -25,6 +25,7 @@ use scalo::metrics::MetricsManager;
 use super::grpc_outage::{clickhouse_address, query_client};
 use super::kafka_offset_floor::{kafka_bootstrap, kafka_loader};
 use super::kafka_transport_e2e::{ensure_topic, make_producer};
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::TestInfrastructure;
 use crate::common::unique_table_name;
 use crate::test_name;

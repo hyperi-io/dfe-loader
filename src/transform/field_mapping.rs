@@ -28,19 +28,6 @@ impl MappingAction {
     }
 }
 
-/// Where a mapping rule originated (for precedence and debugging).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RuleOrigin {
-    /// From `ClickHouse` column comment (`@renamed` directive) — highest precedence.
-    ColumnComment,
-    /// From an external remap file (path stored for diagnostics).
-    ExternalFile(String),
-    /// From a built-in preset (ecs, cim, beats).
-    Builtin(String),
-    /// From inline config overrides.
-    ConfigOverride,
-}
-
 /// A single field mapping rule.
 ///
 /// Maps one or more source field names to a single destination field.
@@ -53,8 +40,6 @@ pub struct FieldMappingRule {
     pub destination: String,
     /// Action: rename (remove source) or copy (keep source).
     pub action: MappingAction,
-    /// Origin of this rule for debugging/logging.
-    pub origin: RuleOrigin,
 }
 
 /// Pre-computed per-table mapping table for the hot path.
@@ -143,121 +128,10 @@ impl TableFieldMapping {
     }
 }
 
-/// Parse `@renamed` directives from a `ClickHouse` column comment string.
-///
-/// Supported formats:
-/// - `@renamed: field_name`
-/// - `@renamed: first(field1/field2/field3)`
-///
-/// Returns `None` if no `@renamed` directive is found.
-///
-/// # Examples
-///
-/// ```
-/// use dfe_loader::transform::field_mapping::parse_renamed_directive;
-///
-/// assert_eq!(
-///     parse_renamed_directive("@renamed: timestamp"),
-///     Some(vec!["timestamp".to_string()])
-/// );
-///
-/// assert_eq!(
-///     parse_renamed_directive("@renamed: first(src_ip/srcip/source_ip)"),
-///     Some(vec!["src_ip".to_string(), "srcip".to_string(), "source_ip".to_string()])
-/// );
-///
-/// assert_eq!(parse_renamed_directive("some other comment"), None);
-/// ```
-pub fn parse_renamed_directive(comment: &str) -> Option<Vec<String>> {
-    let prefix = "@renamed:";
-    let idx = comment.find(prefix)?;
-    let rest = comment[idx + prefix.len()..].trim();
-
-    if rest.is_empty() {
-        return None;
-    }
-
-    // Check for first() syntax: @renamed: first(a/b/c)
-    if rest.starts_with("first(") {
-        let end = rest.find(')')?;
-        let fields_str = &rest[6..end]; // "first(" is 6 chars
-        let fields: Vec<String> = fields_str
-            .split('/')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if fields.is_empty() {
-            return None;
-        }
-        return Some(fields);
-    }
-
-    // Simple field name: take until whitespace, pipe, or end
-    let field = rest
-        .split(|c: char| c.is_whitespace() || c == '|')
-        .next()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-
-    Some(vec![field])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    // ========================================================================
-    // parse_renamed_directive tests
-    // ========================================================================
-
-    #[test]
-    fn test_parse_renamed_simple() {
-        assert_eq!(
-            parse_renamed_directive("@renamed: timestamp"),
-            Some(vec!["timestamp".to_string()])
-        );
-    }
-
-    #[test]
-    fn test_parse_renamed_first() {
-        assert_eq!(
-            parse_renamed_directive("@renamed: first(src_ip/srcip/source_ip)"),
-            Some(vec![
-                "src_ip".to_string(),
-                "srcip".to_string(),
-                "source_ip".to_string()
-            ])
-        );
-    }
-
-    #[test]
-    fn test_parse_renamed_with_surrounding_text() {
-        assert_eq!(
-            parse_renamed_directive("Some context | @renamed: field_name | more stuff"),
-            Some(vec!["field_name".to_string()])
-        );
-    }
-
-    #[test]
-    fn test_parse_renamed_missing() {
-        assert_eq!(parse_renamed_directive("some other comment"), None);
-    }
-
-    #[test]
-    fn test_parse_renamed_empty() {
-        assert_eq!(parse_renamed_directive(""), None);
-    }
-
-    #[test]
-    fn test_parse_renamed_empty_directive() {
-        assert_eq!(parse_renamed_directive("@renamed:"), None);
-    }
-
-    #[test]
-    fn test_parse_renamed_empty_first() {
-        assert_eq!(parse_renamed_directive("@renamed: first()"), None);
-    }
 
     // ========================================================================
     // apply() tests
@@ -277,7 +151,6 @@ mod tests {
             source_fields: vec!["src_ip".to_string()],
             destination: "source.ip".to_string(),
             action: MappingAction::Rename,
-            origin: RuleOrigin::Builtin("ecs".to_string()),
         }]);
 
         let mut data = make_data(&[("src_ip", "10.0.0.1"), ("other", "value")]);
@@ -297,7 +170,6 @@ mod tests {
             source_fields: vec!["src_ip".to_string()],
             destination: "related.ip".to_string(),
             action: MappingAction::Copy,
-            origin: RuleOrigin::Builtin("ecs".to_string()),
         }]);
 
         let mut data = make_data(&[("src_ip", "10.0.0.1")]);
@@ -321,7 +193,6 @@ mod tests {
             ],
             destination: "source.ip".to_string(),
             action: MappingAction::Rename,
-            origin: RuleOrigin::Builtin("ecs".to_string()),
         }]);
 
         // Only srcip is present
@@ -338,7 +209,6 @@ mod tests {
             source_fields: vec!["src_ip".to_string()],
             destination: "source.ip".to_string(),
             action: MappingAction::Rename,
-            origin: RuleOrigin::Builtin("ecs".to_string()),
         }]);
 
         let mut data = make_data(&[("src_ip", "10.0.0.1"), ("source.ip", "existing")]);
@@ -371,7 +241,6 @@ mod tests {
             source_fields: vec!["nonexistent".to_string()],
             destination: "source.ip".to_string(),
             action: MappingAction::Rename,
-            origin: RuleOrigin::Builtin("ecs".to_string()),
         }]);
 
         let mut data = make_data(&[("src_ip", "10.0.0.1")]);
@@ -387,13 +256,11 @@ mod tests {
                 source_fields: vec!["src_ip".to_string()],
                 destination: "source.ip".to_string(),
                 action: MappingAction::Rename,
-                origin: RuleOrigin::Builtin("ecs".to_string()),
             },
             FieldMappingRule {
                 source_fields: vec!["dst_ip".to_string()],
                 destination: "destination.ip".to_string(),
                 action: MappingAction::Rename,
-                origin: RuleOrigin::Builtin("ecs".to_string()),
             },
         ]);
 

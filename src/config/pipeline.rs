@@ -1154,57 +1154,6 @@ impl Default for MetadataConfig {
 }
 
 // ============================================================================
-// Profile Configuration
-// ============================================================================
-
-// ============================================================================
-// KEDA Autoscaling Configuration
-// ============================================================================
-
-/// KEDA autoscaling thresholds the deployment contract publishes.
-///
-/// Not part of [`Config`](crate::config::Config): KEDA scales the deployment
-/// from the `ScaledObject` the chart renders, so the value that moves a
-/// threshold is the chart's `keda.*`, and a `keda:` block in the pod's own
-/// config file changes nothing. The runtime scaling signal those thresholds
-/// read is [`ScalingConfig`], which the pod does load.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
-pub struct KedaConfig {
-    pub enabled: bool,
-    pub min_replicas: u32,
-    pub max_replicas: u32,
-    /// Seconds between KEDA polling the scaler
-    pub polling_interval: u32,
-    /// Seconds before scale-down after load drops
-    pub cooldown_period: u32,
-    /// Scale when consumer group lag exceeds this per partition
-    pub kafka_lag_threshold: u64,
-    /// Wake from zero replicas when lag exceeds this
-    pub activation_lag_threshold: u64,
-    /// Enable CPU-based scaling trigger
-    pub cpu_enabled: bool,
-    /// CPU utilisation percentage threshold
-    pub cpu_threshold: u32,
-}
-
-impl Default for KedaConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            min_replicas: 1,
-            max_replicas: 10,
-            polling_interval: 15,
-            cooldown_period: 300,
-            kafka_lag_threshold: 1000,
-            activation_lag_threshold: 0,
-            cpu_enabled: true,
-            cpu_threshold: 80,
-        }
-    }
-}
-
-// ============================================================================
 // Scaling Pressure Configuration
 // ============================================================================
 
@@ -1219,9 +1168,11 @@ impl Default for KedaConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ScalingConfig {
-    /// Enable scaling pressure calculation.
+    /// Enable scaling pressure calculation. scalo's scaling engine reads this
+    /// from the `scaling` section itself.
     pub enabled: bool,
     /// Memory usage ratio (0.0-1.0) that forces `scaling_pressure` to 100.
+    /// scalo's scaling engine reads this from the `scaling` section itself.
     pub memory_gate_threshold: f64,
     // Component weights (should sum to ~1.0)
     pub weight_kafka_lag: f64,
@@ -1255,20 +1206,9 @@ impl Default for ScalingConfig {
 }
 
 impl ScalingConfig {
-    /// The scalo `ScalingPressureConfig` (gate thresholds) from this config.
-    pub fn pressure_config(&self) -> scalo::ScalingPressureConfig {
-        scalo::ScalingPressureConfig {
-            enabled: self.enabled,
-            memory_gate_threshold: self.memory_gate_threshold,
-        }
-    }
-
-    /// The weighted KEDA components for this loader's scaling pressure.
-    ///
-    /// Shared between [`build_pressure`](Self::build_pressure) and the
-    /// `ServiceApp::scaling_components` hook so the runtime's single
-    /// `ScalingPressure` engine (the one `/scaling/pressure` serves to KEDA)
-    /// and any standalone fallback engine register the SAME components.
+    /// The weighted KEDA components for this loader's scaling pressure,
+    /// registered on the runtime's single `ScalingPressure` engine (the one
+    /// `/scaling/pressure` serves to KEDA) by `ServiceApp::scaling_components`.
     pub fn components(&self) -> Vec<scalo::ScalingComponent> {
         use scalo::ScalingComponent;
         vec![
@@ -1290,15 +1230,6 @@ impl ScalingConfig {
             ScalingComponent::new("memory", self.weight_memory, 1.0),
             ScalingComponent::new("errors", self.weight_errors, self.saturation_errors),
         ]
-    }
-
-    /// Build a standalone `ScalingPressure` engine from this config.
-    ///
-    /// Used as a fallback when the scaling feature/section is off and the
-    /// runtime hands back no shared engine (registered via
-    /// `ServiceApp::scaling_components`).
-    pub fn build_pressure(&self) -> scalo::ScalingPressure {
-        scalo::ScalingPressure::new(self.pressure_config(), self.components())
     }
 }
 
@@ -1714,36 +1645,6 @@ mod tests {
             kafka_enabled: true,
             kafka_send_timeout_ms: None,
         }
-    }
-
-    // ========================================================================
-    // ScalingConfig::build_pressure
-    // ========================================================================
-
-    #[test]
-    fn scaling_config_build_pressure_default() {
-        let cfg = ScalingConfig::default();
-        let _pressure = cfg.build_pressure();
-        // Construction succeeds — no panic
-    }
-
-    #[test]
-    fn scaling_config_build_pressure_with_custom_values() {
-        let mut cfg = ScalingConfig::default();
-        cfg.enabled = true;
-        cfg.memory_gate_threshold = 0.8;
-        cfg.weight_kafka_lag = 0.5;
-        cfg.saturation_kafka_lag = 50_000.0;
-        let _pressure = cfg.build_pressure();
-        // Should construct without panic
-    }
-
-    #[test]
-    fn scaling_config_build_pressure_disabled() {
-        let mut cfg = ScalingConfig::default();
-        cfg.enabled = false;
-        let _pressure = cfg.build_pressure();
-        // Disabled is valid construction
     }
 
     // ========================================================================

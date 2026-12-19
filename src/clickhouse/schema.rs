@@ -14,13 +14,12 @@
 //! Provides TTL-based caching of table schemas to avoid repeated
 //! system.columns queries. Following the Go pattern:
 //! - Fetch on first access or after TTL expiry
-//! - Manual invalidation on insert errors
-//! - Automatic invalidation on schema mismatch errors
+//! - Invalidation on insert errors
 //! - Optional background refresh task
 //! - Thread-safe via `parking_lot` `RwLock`
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::RwLock;
@@ -28,7 +27,7 @@ use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 // Entry age follows the runtime clock, not the system clock.
 use tokio::time::Instant;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace};
 
 use crate::clickhouse::TableSchema;
 
@@ -75,11 +74,6 @@ pub struct SchemaCache {
     schemas: RwLock<FxHashMap<String, CachedSchema>>,
     config: SchemaCacheConfig,
     ttl: Duration,
-    /// Metrics
-    hits: AtomicU64,
-    misses: AtomicU64,
-    refreshes: AtomicU64,
-    invalidations: AtomicU64,
     /// Shutdown flag for background task
     shutdown: AtomicBool,
 }
@@ -103,10 +97,6 @@ impl SchemaCache {
             schemas: RwLock::new(FxHashMap::default()),
             ttl: Duration::from_secs(config.ttl_secs),
             config,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            refreshes: AtomicU64::new(0),
-            invalidations: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         }
     }
@@ -117,11 +107,9 @@ impl SchemaCache {
         let schemas = self.schemas.read();
         schemas.get(table).and_then(|cached| {
             if cached.cached_at.elapsed() < self.ttl {
-                self.hits.fetch_add(1, Ordering::Relaxed);
                 debug!(table = %table, "Schema cache hit");
                 Some(Arc::clone(&cached.schema))
             } else {
-                self.misses.fetch_add(1, Ordering::Relaxed);
                 debug!(table = %table, "Schema cache miss (expired)");
                 None
             }
@@ -174,7 +162,6 @@ impl SchemaCache {
         );
 
         if refresh_count > 0 {
-            self.refreshes.fetch_add(1, Ordering::Relaxed);
             debug!(table = %table, refresh_count = refresh_count, columns = columns, "Schema refreshed");
         }
     }
@@ -185,57 +172,8 @@ impl SchemaCache {
     pub fn invalidate(&self, table: &str) {
         let mut schemas = self.schemas.write();
         if schemas.remove(table).is_some() {
-            self.invalidations.fetch_add(1, Ordering::Relaxed);
             debug!(table = %table, "Schema cache invalidated");
         }
-    }
-
-    /// Invalidate schema if error looks like a schema mismatch
-    ///
-    /// Returns true if the error was recognized as a schema mismatch.
-    pub fn invalidate_on_schema_error(&self, table: &str, error: &str) -> bool {
-        // Common ClickHouse schema mismatch error patterns
-        let schema_error_patterns = [
-            "Unknown column",
-            "Missing columns",
-            "Type mismatch",
-            "Cannot insert",
-            "Column types don't match",
-            "expected column",
-            "wrong number of columns",
-        ];
-
-        let is_schema_error = schema_error_patterns.iter().any(|p| error.contains(p));
-
-        if is_schema_error {
-            warn!(
-                table = %table,
-                error = %error,
-                "Schema mismatch detected, invalidating cache"
-            );
-            self.invalidate(table);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Invalidate all cached schemas
-    pub fn invalidate_all(&self) {
-        let mut schemas = self.schemas.write();
-        let count = schemas.len();
-        schemas.clear();
-        if count > 0 {
-            self.invalidations
-                .fetch_add(count as u64, Ordering::Relaxed);
-            info!(count = count, "All schema caches invalidated");
-        }
-    }
-
-    /// Get all cached table names
-    pub fn cached_tables(&self) -> Vec<String> {
-        let schemas = self.schemas.read();
-        schemas.keys().cloned().collect()
     }
 
     /// Get tables that need refresh (expired or expiring soon)
@@ -248,32 +186,6 @@ impl SchemaCache {
             .filter(|(_, cached)| cached.cached_at.elapsed() + headroom >= self.ttl)
             .map(|(table, _)| table.clone())
             .collect()
-    }
-
-    /// Get cache statistics
-    pub fn stats(&self) -> SchemaCacheStats {
-        let schemas = self.schemas.read();
-        let mut valid = 0;
-        let mut expired = 0;
-
-        for cached in schemas.values() {
-            if cached.cached_at.elapsed() < self.ttl {
-                valid += 1;
-            } else {
-                expired += 1;
-            }
-        }
-
-        SchemaCacheStats {
-            total: schemas.len(),
-            valid,
-            expired,
-            ttl_secs: self.ttl.as_secs(),
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            refreshes: self.refreshes.load(Ordering::Relaxed),
-            invalidations: self.invalidations.load(Ordering::Relaxed),
-        }
     }
 
     /// Signal shutdown to background refresh task
@@ -361,27 +273,6 @@ impl SchemaCache {
     }
 }
 
-/// Statistics about the schema cache
-#[derive(Debug, Clone)]
-pub struct SchemaCacheStats {
-    /// Total number of cached schemas
-    pub total: usize,
-    /// Number of valid (non-expired) schemas
-    pub valid: usize,
-    /// Number of expired schemas (will be refreshed on next access)
-    pub expired: usize,
-    /// TTL in seconds
-    pub ttl_secs: u64,
-    /// Cache hits
-    pub hits: u64,
-    /// Cache misses
-    pub misses: u64,
-    /// Number of schema refreshes
-    pub refreshes: u64,
-    /// Number of invalidations
-    pub invalidations: u64,
-}
-
 /// Thread-safe shared schema cache
 pub type SharedSchemaCache = Arc<SchemaCache>;
 
@@ -438,18 +329,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_invalidate_all() {
-        let cache = SchemaCache::new(300);
-
-        cache.insert("events".to_string(), make_test_schema("events"));
-        cache.insert("logs".to_string(), make_test_schema("logs"));
-        assert_eq!(cache.cached_tables().len(), 2);
-
-        cache.invalidate_all();
-        assert_eq!(cache.cached_tables().len(), 0);
-    }
-
-    #[test]
     fn test_cache_ttl_expiry() {
         // Use very short TTL for testing
         let cache = SchemaCache::new(0);
@@ -457,36 +336,6 @@ mod tests {
         cache.insert("events".to_string(), make_test_schema("events"));
 
         // Should be expired immediately
-        assert!(cache.get("events").is_none());
-    }
-
-    #[test]
-    fn test_cache_stats() {
-        let cache = SchemaCache::new(300);
-
-        cache.insert("events".to_string(), make_test_schema("events"));
-        cache.insert("logs".to_string(), make_test_schema("logs"));
-
-        let stats = cache.stats();
-        assert_eq!(stats.total, 2);
-        assert_eq!(stats.valid, 2);
-        assert_eq!(stats.expired, 0);
-        assert_eq!(stats.ttl_secs, 300);
-    }
-
-    #[test]
-    fn test_invalidate_on_schema_error() {
-        let cache = SchemaCache::new(300);
-        cache.insert("events".to_string(), make_test_schema("events"));
-
-        // Non-schema error should not invalidate
-        let invalidated = cache.invalidate_on_schema_error("events", "Connection timeout");
-        assert!(!invalidated);
-        assert!(cache.get("events").is_some());
-
-        // Schema error should invalidate
-        let invalidated = cache.invalidate_on_schema_error("events", "Unknown column 'foo'");
-        assert!(invalidated);
         assert!(cache.get("events").is_none());
     }
 
@@ -508,24 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hit_miss_tracking() {
-        let cache = SchemaCache::new(300);
-        cache.insert("events".to_string(), make_test_schema("events"));
-
-        // Hit
-        let _ = cache.get("events");
-        let stats = cache.stats();
-        assert_eq!(stats.hits, 1);
-        assert_eq!(stats.misses, 0);
-
-        // Miss (non-existent)
-        let _ = cache.get("nonexistent");
-        let stats = cache.stats();
-        assert_eq!(stats.hits, 1);
-        // Note: misses only count expired, not non-existent
-    }
-
-    #[test]
     fn test_config_default() {
         let config = SchemaCacheConfig::default();
         assert_eq!(config.ttl_secs, 300);
@@ -543,9 +374,8 @@ mod tests {
     #[test]
     fn test_new_sets_ttl_from_argument() {
         let cache = SchemaCache::new(42);
-        let stats = cache.stats();
-        assert_eq!(stats.ttl_secs, 42);
-        assert_eq!(stats.total, 0);
+        assert_eq!(cache.ttl, Duration::from_secs(42));
+        assert!(cache.tables_needing_refresh().is_empty());
     }
 
     #[test]
@@ -555,9 +385,7 @@ mod tests {
         // Empty interval = instant expiry
         assert!(cache.get("t").is_none());
         // But it's still in the backing map until accessed
-        assert_eq!(cache.stats().total, 1);
-        assert_eq!(cache.stats().expired, 1);
-        assert_eq!(cache.stats().valid, 0);
+        assert_eq!(cache.tables_needing_refresh(), vec!["t"]);
     }
 
     #[test]
@@ -569,7 +397,7 @@ mod tests {
             refresh_headroom_secs: 3,
         };
         let cache = SchemaCache::with_config(cfg);
-        assert_eq!(cache.stats().ttl_secs, 99);
+        assert_eq!(cache.ttl, Duration::from_secs(99));
     }
 
     // ============================================================
@@ -597,89 +425,6 @@ mod tests {
         let debug = format!("{cfg:?}");
         assert!(debug.contains("SchemaCacheConfig"));
         assert!(debug.contains("300"));
-    }
-
-    // ============================================================
-    // Hit/miss/invalidation counters — precise accounting
-    // ============================================================
-
-    #[test]
-    fn test_multiple_hits_accumulate() {
-        let cache = SchemaCache::new(300);
-        cache.insert("t".to_string(), make_test_schema("t"));
-        for _ in 0..10 {
-            assert!(cache.get("t").is_some());
-        }
-        let stats = cache.stats();
-        assert_eq!(stats.hits, 10);
-        assert_eq!(stats.misses, 0);
-    }
-
-    #[test]
-    fn test_expired_increments_miss_counter() {
-        // TTL = 0 means every get() on an existing entry is a miss.
-        let cache = SchemaCache::new(0);
-        cache.insert("t".to_string(), make_test_schema("t"));
-        // First get — increments miss (expired).
-        assert!(cache.get("t").is_none());
-        // Second get — still miss.
-        assert!(cache.get("t").is_none());
-        let stats = cache.stats();
-        assert_eq!(stats.misses, 2);
-        assert_eq!(stats.hits, 0);
-    }
-
-    #[test]
-    fn test_invalidation_counter_only_increments_when_entry_existed() {
-        let cache = SchemaCache::new(300);
-
-        // No-op invalidate — entry absent
-        cache.invalidate("nonexistent");
-        assert_eq!(cache.stats().invalidations, 0);
-
-        // Real invalidate — entry present
-        cache.insert("t".to_string(), make_test_schema("t"));
-        cache.invalidate("t");
-        assert_eq!(cache.stats().invalidations, 1);
-
-        // Repeat invalidate — entry already gone, no counter increment
-        cache.invalidate("t");
-        assert_eq!(cache.stats().invalidations, 1);
-    }
-
-    #[test]
-    fn test_invalidate_all_counter_sums_entries() {
-        let cache = SchemaCache::new(300);
-        for i in 0..5 {
-            cache.insert(format!("t{i}"), make_test_schema(&format!("t{i}")));
-        }
-        cache.invalidate_all();
-        assert_eq!(cache.stats().invalidations, 5);
-        assert_eq!(cache.stats().total, 0);
-    }
-
-    #[test]
-    fn test_invalidate_all_noop_on_empty_cache() {
-        let cache = SchemaCache::new(300);
-        cache.invalidate_all();
-        assert_eq!(cache.stats().invalidations, 0);
-    }
-
-    #[test]
-    fn test_refresh_counter_tracks_reinserts() {
-        let cache = SchemaCache::new(300);
-
-        // First insert — refresh_count = 0 (not counted as refresh)
-        cache.insert("t".to_string(), make_test_schema("t"));
-        assert_eq!(cache.stats().refreshes, 0);
-
-        // Re-insert — counted as refresh
-        cache.insert("t".to_string(), make_test_schema("t"));
-        assert_eq!(cache.stats().refreshes, 1);
-
-        // Third insert — refresh #2
-        cache.insert("t".to_string(), make_test_schema("t"));
-        assert_eq!(cache.stats().refreshes, 2);
     }
 
     // ============================================================
@@ -718,84 +463,6 @@ mod tests {
         assert!(cache.needs_refresh("does_not_exist"));
     }
 
-    // ============================================================
-    // invalidate_on_schema_error — pattern recognition
-    // ============================================================
-
-    #[test]
-    fn test_invalidate_on_schema_error_all_known_patterns() {
-        let patterns = [
-            "Unknown column 'foo'",
-            "Missing columns: [a, b]",
-            "Type mismatch for column x",
-            "Cannot insert into table",
-            "Column types don't match",
-            "expected column of type Int64",
-            "wrong number of columns: got 5, want 3",
-        ];
-        for pattern in patterns {
-            let cache = SchemaCache::new(300);
-            cache.insert("t".to_string(), make_test_schema("t"));
-            assert!(
-                cache.invalidate_on_schema_error("t", pattern),
-                "pattern should trigger: {pattern}"
-            );
-            assert!(cache.get("t").is_none());
-        }
-    }
-
-    #[test]
-    fn test_invalidate_on_schema_error_unrecognised_patterns() {
-        let benign = [
-            "Connection timeout",
-            "Network unreachable",
-            "Too many requests",
-            "503 Service Unavailable",
-            "OOM killer",
-            "",
-        ];
-        for err in benign {
-            let cache = SchemaCache::new(300);
-            cache.insert("t".to_string(), make_test_schema("t"));
-            assert!(
-                !cache.invalidate_on_schema_error("t", err),
-                "pattern should NOT trigger: {err}"
-            );
-            assert!(cache.get("t").is_some(), "entry preserved for: {err}");
-        }
-    }
-
-    #[test]
-    fn test_invalidate_on_schema_error_substring_match() {
-        // Patterns match anywhere in the string — not just prefix.
-        let cache = SchemaCache::new(300);
-        cache.insert("t".to_string(), make_test_schema("t"));
-        let err =
-            "DB::Exception: Unknown column 'bogus' in query SELECT x FROM events (OS code 42)";
-        assert!(cache.invalidate_on_schema_error("t", err));
-    }
-
-    // ============================================================
-    // cached_tables / tables_needing_refresh — listing behaviour
-    // ============================================================
-
-    #[test]
-    fn test_cached_tables_returns_all_keys() {
-        let cache = SchemaCache::new(300);
-        cache.insert("a".to_string(), make_test_schema("a"));
-        cache.insert("b".to_string(), make_test_schema("b"));
-        cache.insert("c.nested".to_string(), make_test_schema("c.nested"));
-        let mut tables = cache.cached_tables();
-        tables.sort();
-        assert_eq!(tables, vec!["a", "b", "c.nested"]);
-    }
-
-    #[test]
-    fn test_cached_tables_empty() {
-        let cache = SchemaCache::new(300);
-        assert_eq!(cache.cached_tables().len(), 0);
-    }
-
     #[test]
     fn test_tables_needing_refresh_returns_empty_when_fresh() {
         let cache = SchemaCache::new(300);
@@ -813,54 +480,6 @@ mod tests {
         let mut due = cache.tables_needing_refresh();
         due.sort();
         assert_eq!(due, vec!["x", "y"]);
-    }
-
-    // ============================================================
-    // stats — aggregation correctness
-    // ============================================================
-
-    #[test]
-    fn test_stats_mixed_valid_and_expired() {
-        // We can't cleanly mix valid + expired without time manipulation,
-        // but we can verify stats with all-valid and all-expired.
-        let valid = SchemaCache::new(3600);
-        for i in 0..3 {
-            valid.insert(format!("t{i}"), make_test_schema(&format!("t{i}")));
-        }
-        let s = valid.stats();
-        assert_eq!(s.total, 3);
-        assert_eq!(s.valid, 3);
-        assert_eq!(s.expired, 0);
-
-        let expired = SchemaCache::new(0);
-        for i in 0..3 {
-            expired.insert(format!("t{i}"), make_test_schema(&format!("t{i}")));
-        }
-        let s = expired.stats();
-        assert_eq!(s.total, 3);
-        assert_eq!(s.valid, 0);
-        assert_eq!(s.expired, 3);
-    }
-
-    #[test]
-    fn test_stats_struct_clone() {
-        let cache = SchemaCache::new(300);
-        cache.insert("t".to_string(), make_test_schema("t"));
-        let stats = cache.stats();
-        let cloned = stats.clone();
-        assert_eq!(cloned.total, stats.total);
-        assert_eq!(cloned.ttl_secs, stats.ttl_secs);
-    }
-
-    #[test]
-    fn test_stats_debug_output_includes_counters() {
-        let cache = SchemaCache::new(300);
-        cache.insert("t".to_string(), make_test_schema("t"));
-        let _ = cache.get("t");
-        let debug = format!("{:?}", cache.stats());
-        assert!(debug.contains("SchemaCacheStats"));
-        assert!(debug.contains("total"));
-        assert!(debug.contains("hits"));
     }
 
     // ============================================================
@@ -901,21 +520,11 @@ mod tests {
             let name = format!("db_{i}.table_{i}");
             cache.insert(name.clone(), make_test_schema(&name));
         }
-        let stats = cache.stats();
-        assert_eq!(stats.total, 1000);
-        assert_eq!(stats.valid, 1000);
-
         // Every lookup must hit.
         for i in 0..1000 {
             let name = format!("db_{i}.table_{i}");
             assert!(cache.get(&name).is_some());
         }
-        assert_eq!(cache.stats().hits, 1000);
-
-        // Bulk invalidate.
-        cache.invalidate_all();
-        assert_eq!(cache.stats().invalidations, 1000);
-        assert_eq!(cache.cached_tables().len(), 0);
     }
 
     #[test]
@@ -957,30 +566,6 @@ mod tests {
         assert!(cache.get("a").is_some());
         assert!(cache.get("b").is_none());
         assert!(cache.get("c").is_some());
-        assert_eq!(cache.stats().total, 2);
-    }
-
-    #[test]
-    fn test_concurrent_hits_counter_thread_safe() {
-        // Verify atomics — spawn threads that each read the same table.
-        use std::thread;
-        let cache = Arc::new(SchemaCache::new(300));
-        cache.insert("t".to_string(), make_test_schema("t"));
-
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let c = Arc::clone(&cache);
-            handles.push(thread::spawn(move || {
-                for _ in 0..100 {
-                    let _ = c.get("t");
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        // 8 threads × 100 gets = 800 hits
-        assert_eq!(cache.stats().hits, 800);
     }
 
     /// Regression for #182 at the production timings, on a paused clock.

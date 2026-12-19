@@ -19,6 +19,7 @@ use dfe_loader::routing::{RouteResult, Router};
 use dfe_loader::transform::Transformer;
 use scalo::metrics::MetricsManager;
 
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::{
     create_http_test_client, drop_http_test_table, require_e2e_services, unique_table_name,
 };
@@ -113,7 +114,7 @@ async fn test_full_pipeline_e2e() {
         };
         assert_eq!(destination, format!("default.{table_name}"));
 
-        let result = transformer.transform(parsed);
+        let result = transformer.transform_with_raw(parsed, None, None);
         assert!(result.is_ok(), "Transform failed: {:?}", result.err());
         let output = result.unwrap();
 
@@ -135,7 +136,7 @@ async fn test_full_pipeline_e2e() {
         json!({"id": 3, "action": "logout", "user_id": 100, "user_name": "alice", "value": 0.0, "category": &table_name}).as_object().unwrap().clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(result.is_ok(), "Insert failed: {:?}", result.err());
 
     eprintln!(
@@ -250,7 +251,7 @@ async fn test_pipeline_multi_table_routing() {
             .clone(),
     ];
 
-    let result = client.insert_json_rows(&table1, &auth_rows, &[]).await;
+    let result = client.insert_json_rows(&table1, &auth_rows).await;
     assert!(result.is_ok(), "Insert to table1 failed");
 
     let api_rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![
@@ -264,7 +265,7 @@ async fn test_pipeline_multi_table_routing() {
             .clone(),
     ];
 
-    let result = client.insert_json_rows(&table2, &api_rows, &[]).await;
+    let result = client.insert_json_rows(&table2, &api_rows).await;
     assert!(result.is_ok(), "Insert to table2 failed");
 
     eprintln!("✓ Multi-table insert completed: 2 rows each");
@@ -321,7 +322,7 @@ async fn test_pipeline_with_flattening() {
         }
     });
 
-    let result = transformer.transform(nested_msg);
+    let result = transformer.transform_with_raw(nested_msg, None, None);
     assert!(result.is_ok());
     let output = result.unwrap();
 
@@ -351,7 +352,7 @@ async fn test_pipeline_with_flattening() {
         .clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(result.is_ok());
 
     eprintln!("✓ Flattened data inserted successfully");

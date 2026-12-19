@@ -37,9 +37,6 @@ pub enum Error {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("Routing error: no table mapping for category '{0}'")]
-    NoTableMapping(String),
-
     #[error("Schema error: {0}")]
     Schema(String),
 
@@ -51,15 +48,6 @@ pub enum Error {
 
     #[error("Transform error: {0}")]
     Transform(String),
-
-    #[error("Coercion error: {0}")]
-    Coercion(String),
-
-    #[error("Transport error: {0}")]
-    Transport(String),
-
-    #[error("Shutdown requested")]
-    Shutdown,
 }
 
 // Removed: impl From<String> for Error — masks error category.
@@ -105,12 +93,6 @@ mod tests {
     }
 
     #[test]
-    fn error_display_no_table_mapping() {
-        let e = Error::NoTableMapping("unknown".into());
-        assert!(e.to_string().contains("unknown"));
-    }
-
-    #[test]
     fn error_display_schema() {
         let e = Error::Schema("mismatch".into());
         assert!(e.to_string().contains("Schema"));
@@ -126,24 +108,6 @@ mod tests {
     fn error_display_transform() {
         let e = Error::Transform("flatten failed".into());
         assert!(e.to_string().contains("Transform"));
-    }
-
-    #[test]
-    fn error_display_coercion() {
-        let e = Error::Coercion("type mismatch".into());
-        assert!(e.to_string().contains("Coercion"));
-    }
-
-    #[test]
-    fn error_display_transport() {
-        let e = Error::Transport("down".into());
-        assert!(e.to_string().contains("Transport"));
-    }
-
-    #[test]
-    fn error_display_shutdown() {
-        let e = Error::Shutdown;
-        assert!(e.to_string().contains("Shutdown"));
     }
 
     #[test]

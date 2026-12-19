@@ -197,41 +197,6 @@ impl ColumnMetaCache {
         self.ddl.read().len()
     }
 
-    /// Returns the set of column names with `skip = true` for a table.
-    ///
-    /// Iterates all known column names across config and DDL layers.
-    #[must_use]
-    pub fn skip_columns(&self, table: &str) -> Vec<String> {
-        // Collect all columns we know about and whether they're skipped.
-        // Config always wins for any column it mentions.
-        let mut verdict: FxHashMap<String, bool> = FxHashMap::default();
-
-        let ddl = self.ddl.read();
-        if let Some(ddl_cols) = ddl.get(table) {
-            for (col, d) in ddl_cols {
-                verdict.insert(col.clone(), d.skip);
-            }
-        }
-        // Global config overrides DDL, and per-table config overrides both.
-        // An entry that leaves `skip` unset leaves the lower layer's verdict.
-        for (col, entry) in &self.config.global {
-            if let Some(skip) = entry.skip {
-                verdict.insert(col.clone(), skip);
-            }
-        }
-        if let Some(table_cols) = self.config.tables.get(table) {
-            for (col, entry) in table_cols {
-                if let Some(skip) = entry.skip {
-                    verdict.insert(col.clone(), skip);
-                }
-            }
-        }
-        verdict
-            .into_iter()
-            .filter_map(|(col, skip)| if skip { Some(col) } else { None })
-            .collect()
-    }
-
     /// Returns all computed expressions for a table: `(column_name, cel_expr)`.
     ///
     /// Config entries win over DDL for the same column.
@@ -1101,24 +1066,7 @@ mod tests {
                 )]),
             );
             assert_eq!(cache.get("db.t", "col").skip, skipped, "get: {case}");
-            let want: &[&str] = if skipped { &["col"] } else { &[] };
-            assert_eq!(cache.skip_columns("db.t"), want, "skip_columns: {case}");
         }
-    }
-
-    #[test]
-    fn test_skip_columns() {
-        let mut config = ColumnDirectivesConfig::default();
-        config.global.insert(
-            "debug_info".into(),
-            ColumnDirectivesEntry {
-                skip: Some(true),
-                ..Default::default()
-            },
-        );
-        let cache = ColumnMetaCache::new(config);
-        let skipped = cache.skip_columns("any.table");
-        assert!(skipped.contains(&"debug_info".to_string()));
     }
 
     #[test]
@@ -1203,49 +1151,6 @@ mod tests {
         // No DDL applied — config still applies via get()
         let result = cache.get("any.table", "common_col");
         assert!(result.skip);
-    }
-
-    #[test]
-    fn test_skip_columns_multiple_sources() {
-        let mut config = ColumnDirectivesConfig::default();
-        // Global config skips col_g
-        config.global.insert(
-            "col_g".to_string(),
-            ColumnDirectivesEntry {
-                skip: Some(true),
-                ..Default::default()
-            },
-        );
-        // Per-table config skips col_t for db.t
-        let mut tbl_cfg = FxHashMap::default();
-        tbl_cfg.insert(
-            "col_t".to_string(),
-            ColumnDirectivesEntry {
-                skip: Some(true),
-                ..Default::default()
-            },
-        );
-        config.tables.insert("db.t".to_string(), tbl_cfg);
-
-        let cache = ColumnMetaCache::new(config);
-
-        // DDL for db.t skips col_d AND col_t (but table config wins)
-        let mut ddl_cols = FxHashMap::default();
-        ddl_cols.insert(
-            "col_d".to_string(),
-            ColumnDirectives {
-                skip: true,
-                ..Default::default()
-            },
-        );
-        cache.apply_ddl("db.t", ddl_cols);
-
-        let skips: std::collections::HashSet<String> =
-            cache.skip_columns("db.t").into_iter().collect();
-        // All three skip-flagged cols present
-        assert!(skips.contains("col_g"));
-        assert!(skips.contains("col_t"));
-        assert!(skips.contains("col_d"));
     }
 
     #[test]

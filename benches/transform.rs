@@ -14,7 +14,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use serde_json::{Map, Value, json};
 use std::hint::black_box;
 
-use dfe_loader::transform::{BatchFlattener, TimestampValidator, flatten_value_owned};
+use dfe_loader::transform::{TimestampValidator, flatten_value_owned};
 
 /// Sample nested JSON structures of varying depth
 fn shallow_nested() -> Value {
@@ -170,53 +170,9 @@ fn bench_map_batch_builder(c: &mut Criterion) {
     group.finish();
 }
 
-/// Batch flattening benchmarks - compare individual vs batch flattening
-fn bench_batch_flatten(c: &mut Criterion) {
-    let mut group = c.benchmark_group("batch_flatten");
-
-    // Create a batch of uniform messages
-    let sample = medium_nested();
-    let flattener = BatchFlattener::from_sample(&sample);
-
-    // Benchmark different batch sizes
-    for batch_size in [10, 100, 1000] {
-        group.throughput(Throughput::Elements(batch_size as u64));
-
-        // Individual flattening (baseline)
-        group.bench_with_input(
-            BenchmarkId::new("individual", batch_size),
-            &batch_size,
-            |b, _| {
-                b.iter(|| {
-                    let batch: Vec<Value> = (0..batch_size).map(|_| medium_nested()).collect();
-                    batch
-                        .into_iter()
-                        .map(|v| flatten_value_owned(black_box(v)))
-                        .collect::<Vec<_>>()
-                });
-            },
-        );
-
-        // Batch flattening with pre-computed schema
-        group.bench_with_input(
-            BenchmarkId::new("batch_flattener", batch_size),
-            &batch_size,
-            |b, _| {
-                b.iter(|| {
-                    let batch: Vec<Value> = (0..batch_size).map(|_| medium_nested()).collect();
-                    flattener.flatten_batch(black_box(batch))
-                });
-            },
-        );
-    }
-
-    group.finish();
-}
-
 criterion_group!(
     benches,
     bench_flatten_depth,
-    bench_batch_flatten,
     bench_timestamp_validation,
     bench_map_batch_builder,
 );

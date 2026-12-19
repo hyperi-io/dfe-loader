@@ -13,12 +13,9 @@
 //!
 //! 1. **Integer math only**: All scores are u8 (0-100), no floating point
 //! 2. **Pre-computed country sets**: the configured preset's lists, built once
-//! 3. **Schema-aware output**: Only compute needed risk components
 //!
 //! Every country list, weight, score and level band comes from
 //! [`RiskScoringConfig`].
-
-use std::collections::HashMap;
 
 use super::geoip::GeoIpResult;
 use super::reputation::ReputationResult;
@@ -135,60 +132,6 @@ pub struct RiskOutput {
 
     /// Flags explaining risk factors
     pub risk_factors: Vec<&'static str>,
-}
-
-impl RiskOutput {
-    /// Convert result to a map, filtering to only requested fields
-    pub fn to_schema_map(&self, schema_fields: &[&str]) -> HashMap<String, serde_json::Value> {
-        use serde_json::Value;
-        let mut out = HashMap::with_capacity(schema_fields.len());
-
-        for &field in schema_fields {
-            match field {
-                "risk_score" => {
-                    out.insert(field.to_string(), Value::Number(self.risk_score.into()));
-                }
-                "geo_risk_score" => {
-                    out.insert(field.to_string(), Value::Number(self.geo_risk_score.into()));
-                }
-                "reputation_risk_score" => {
-                    out.insert(
-                        field.to_string(),
-                        Value::Number(self.reputation_risk_score.into()),
-                    );
-                }
-                "privacy_risk_score" => {
-                    out.insert(
-                        field.to_string(),
-                        Value::Number(self.privacy_risk_score.into()),
-                    );
-                }
-                "threat_risk_score" => {
-                    out.insert(
-                        field.to_string(),
-                        Value::Number(self.threat_risk_score.into()),
-                    );
-                }
-                "risk_level" => {
-                    out.insert(
-                        field.to_string(),
-                        Value::String(self.risk_level.as_str().to_string()),
-                    );
-                }
-                "risk_factors" => {
-                    let factors: Vec<Value> = self
-                        .risk_factors
-                        .iter()
-                        .map(|s| Value::String(s.to_string()))
-                        .collect();
-                    out.insert(field.to_string(), Value::Array(factors));
-                }
-                _ => {}
-            }
-        }
-
-        out
-    }
 }
 
 /// Risk scorer
@@ -466,26 +409,6 @@ mod tests {
         let output = scorer.score(&input);
 
         assert_eq!(output.geo_risk_score, 0);
-    }
-
-    #[test]
-    fn test_output_to_schema_map() {
-        let output = RiskOutput {
-            risk_score: 75,
-            risk_level: RiskLevel::High,
-            risk_factors: vec!["tor_detected", "high_risk_country"],
-            ..Default::default()
-        };
-
-        let fields = ["risk_score", "risk_level"];
-        let map = output.to_schema_map(&fields);
-
-        assert_eq!(map.len(), 2);
-        assert_eq!(
-            map.get("risk_score").unwrap(),
-            &serde_json::Value::Number(75.into())
-        );
-        assert_eq!(map.get("risk_level").unwrap(), "high");
     }
 
     // ========================================================================
@@ -1036,56 +959,6 @@ mod tests {
         let output = scorer.score(&input);
         assert_eq!(output.privacy_risk_score, 95);
         assert!(output.risk_factors.contains(&"extensive_anonymization"));
-    }
-
-    // ========================================================================
-    // Schema map comprehensive
-    // ========================================================================
-
-    #[test]
-    fn test_output_schema_map_all_fields() {
-        let output = RiskOutput {
-            risk_score: 85,
-            geo_risk_score: 90,
-            reputation_risk_score: 100,
-            privacy_risk_score: 70,
-            threat_risk_score: 95,
-            risk_level: RiskLevel::Critical,
-            risk_factors: vec!["tor_detected", "botnet_ip"],
-        };
-
-        let fields = [
-            "risk_score",
-            "geo_risk_score",
-            "reputation_risk_score",
-            "privacy_risk_score",
-            "threat_risk_score",
-            "risk_level",
-            "risk_factors",
-        ];
-        let map = output.to_schema_map(&fields);
-        assert_eq!(map.len(), 7);
-        assert_eq!(
-            map.get("risk_score").unwrap(),
-            &serde_json::Value::Number(85.into())
-        );
-        assert_eq!(
-            map.get("geo_risk_score").unwrap(),
-            &serde_json::Value::Number(90.into())
-        );
-        assert_eq!(map.get("risk_level").unwrap(), "critical");
-
-        let factors = map.get("risk_factors").unwrap().as_array().unwrap();
-        assert_eq!(factors.len(), 2);
-    }
-
-    #[test]
-    fn test_output_schema_map_unknown_field_ignored() {
-        let output = RiskOutput::default();
-        let fields = ["nonexistent", "risk_score"];
-        let map = output.to_schema_map(&fields);
-        assert_eq!(map.len(), 1);
-        assert!(!map.contains_key("nonexistent"));
     }
 
     // ========================================================================

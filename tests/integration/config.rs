@@ -3,7 +3,7 @@
 
 //! Config hot-reload integration tests
 //!
-//! Tests for `SharedConfig` and `ConfigWatcher`
+//! Tests for `SharedConfig` and `config_reloader`
 
 use std::fs;
 use std::io::Write;
@@ -13,8 +13,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
-use dfe_loader::config::watcher::{ConfigWatcher, WatcherConfig};
-use dfe_loader::config::{Config, SharedConfig};
+use dfe_loader::config::{Config, SharedConfig, config_reloader};
 
 // ============================================================================
 // SharedConfig Tests
@@ -107,7 +106,7 @@ async fn test_shared_config_async_subscribe() {
 }
 
 // ============================================================================
-// ConfigWatcher Tests
+// config_reloader Tests
 // ============================================================================
 
 fn create_test_config_file(dir: &TempDir) -> PathBuf {
@@ -133,28 +132,6 @@ buffer:
     config_path
 }
 
-#[test]
-fn test_watcher_creation() {
-    let dir = TempDir::new().unwrap();
-    let config_path = create_test_config_file(&dir);
-
-    let shared = SharedConfig::default();
-    let watcher = ConfigWatcher::with_defaults(config_path, shared);
-
-    assert!(watcher.is_ok(), "Watcher creation should succeed");
-    eprintln!("✓ ConfigWatcher creation works correctly");
-}
-
-#[test]
-fn test_watcher_nonexistent_path() {
-    let shared = SharedConfig::default();
-    let result =
-        ConfigWatcher::with_defaults(PathBuf::from("/nonexistent/path/config.yaml"), shared);
-
-    assert!(result.is_err(), "Watcher should fail for non-existent path");
-    eprintln!("✓ ConfigWatcher rejects non-existent paths");
-}
-
 #[tokio::test]
 async fn test_watcher_detects_changes() {
     let dir = TempDir::new().unwrap();
@@ -163,16 +140,14 @@ async fn test_watcher_detects_changes() {
     let shared = SharedConfig::default();
     let mut rx = shared.subscribe();
 
-    // Create watcher with short poll interval
-    let watcher_config = WatcherConfig {
-        config_path: config_path.clone(),
-        poll_interval: Duration::from_millis(100),
-        debounce: Duration::from_millis(50),
-        enabled: true,
-    };
-
-    let watcher = ConfigWatcher::new(watcher_config, shared.clone()).unwrap();
-    let _handle = watcher.start();
+    // Reload on a short poll interval
+    let _handle = config_reloader(
+        &config_path,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+        shared.clone(),
+    )
+    .start();
 
     // Initial version
     let initial_version = *rx.borrow();
@@ -220,11 +195,13 @@ buffer:
             "Version should increment after config change"
         );
         eprintln!(
-            "✓ ConfigWatcher detected file change (version {initial_version} -> {new_version})"
+            "✓ config_reloader detected file change (version {initial_version} -> {new_version})"
         );
     } else {
         // Polling might not have caught it in time - this is acceptable in tests
-        eprintln!("⚠ ConfigWatcher did not detect change within timeout (polling-based detection)");
+        eprintln!(
+            "⚠ config_reloader did not detect change within timeout (polling-based detection)"
+        );
     }
 }
 
@@ -236,15 +213,13 @@ async fn test_watcher_validates_config() {
     let shared = SharedConfig::default();
     let initial_brokers = shared.read().kafka.brokers.clone();
 
-    let watcher_config = WatcherConfig {
-        config_path: config_path.clone(),
-        poll_interval: Duration::from_millis(100),
-        debounce: Duration::from_millis(50),
-        enabled: true,
-    };
-
-    let watcher = ConfigWatcher::new(watcher_config, shared.clone()).unwrap();
-    let _handle = watcher.start();
+    let _handle = config_reloader(
+        &config_path,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+        shared.clone(),
+    )
+    .start();
 
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -276,18 +251,7 @@ buffer:
         "Invalid config should not be applied"
     );
 
-    eprintln!("✓ ConfigWatcher rejects invalid config");
-}
-
-#[test]
-fn test_watcher_config_defaults() {
-    let config = WatcherConfig::default();
-
-    assert!(!config.enabled);
-    assert_eq!(config.poll_interval, Duration::from_secs(5));
-    assert_eq!(config.debounce, Duration::from_millis(500));
-
-    eprintln!("✓ WatcherConfig defaults are correct");
+    eprintln!("✓ config_reloader rejects invalid config");
 }
 
 // ============================================================================
@@ -336,14 +300,13 @@ buffer:
     let mut rx = shared.subscribe();
 
     // Start watcher
-    let watcher_config = WatcherConfig {
-        config_path: config_path.clone(),
-        poll_interval: Duration::from_millis(100),
-        debounce: Duration::from_millis(50),
-        enabled: true,
-    };
-    let watcher = ConfigWatcher::new(watcher_config, shared.clone()).unwrap();
-    let _handle = watcher.start();
+    let _handle = config_reloader(
+        &config_path,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+        shared.clone(),
+    )
+    .start();
 
     // Let watcher start
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -418,14 +381,13 @@ buffer:
     let config = Config::load(Some(config_path.to_str().unwrap())).unwrap();
     let shared = SharedConfig::new(config);
 
-    let watcher_config = WatcherConfig {
-        config_path: config_path.clone(),
-        poll_interval: Duration::from_millis(100),
-        debounce: Duration::from_millis(50),
-        enabled: true,
-    };
-    let watcher = ConfigWatcher::new(watcher_config, shared.clone()).unwrap();
-    let _handle = watcher.start();
+    let _handle = config_reloader(
+        &config_path,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+        shared.clone(),
+    )
+    .start();
 
     tokio::time::sleep(Duration::from_millis(200)).await;
 

@@ -20,7 +20,7 @@ The transport is how records reach [dfe-loader](../architecture.md): scalo's Kaf
 | Endpoints | gRPC Push on port 6000 with `transport: grpc`. `/metrics`, `/livez` and `/readyz` on 9090 |
 | Metrics | `messages_received_total`, `kafka_offsets_committed_total`, `pipeline_retries_total`, in [operations.md](../operations.md#observe) |
 
-The loader doesn't implement either transport. A Memory transport exists behind the `transport-memory` cargo feature for unit tests only.
+The loader doesn't implement either transport.
 
 ```mermaid
 ---

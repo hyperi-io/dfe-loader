@@ -9,16 +9,13 @@
 //!
 //! 1. **LRU Cache**: Avoids repeated MMDB lookups for the same IP
 //! 2. **Private IP Fast Path**: Skips MMDB lookup for RFC1918/loopback addresses
-//! 3. **Batch Deduplication**: Process unique IPs once, apply to all matching events
-//! 4. **Schema-Aware Output**: Only compute fields that exist in destination schema
 
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use maxminddb::{MaxMindDbError, Reader, geoip2};
+use maxminddb::{Reader, geoip2};
 use tracing::{debug, info, warn};
 
 use crate::config::GeoIpConfig;
@@ -28,8 +25,6 @@ use crate::config::GeoIpConfig;
 pub struct GeoIpResult {
     /// Continent code (e.g., "NA", "EU", "AS")
     pub continent_code: Option<String>,
-    /// Continent name in English (e.g., "North America", "Europe")
-    pub continent_name: Option<String>,
     /// ISO 3166-1 alpha-2 country code (e.g., "US", "GB")
     pub country_code: Option<String>,
     /// Country name in English
@@ -42,8 +37,6 @@ pub struct GeoIpResult {
     pub longitude: Option<f64>,
     /// Timezone (IANA format, e.g., "`America/New_York`")
     pub timezone: Option<String>,
-    /// Postal/ZIP code
-    pub postal_code: Option<String>,
     /// Subdivision/state/province name
     pub subdivision: Option<String>,
     /// Subdivision ISO code
@@ -54,8 +47,6 @@ pub struct GeoIpResult {
     pub asn_org: Option<String>,
     /// Whether this is a private/internal IP address
     pub is_private: bool,
-    /// Accuracy radius in kilometers
-    pub accuracy_radius: Option<u16>,
 }
 
 impl GeoIpResult {
@@ -67,113 +58,6 @@ impl GeoIpResult {
             ..Default::default()
         }
     }
-
-    /// Convert result to a map, filtering to only requested fields
-    pub fn to_schema_map(&self, schema_fields: &[&str]) -> HashMap<String, serde_json::Value> {
-        use serde_json::Value;
-        let mut out = HashMap::with_capacity(schema_fields.len());
-
-        for &field in schema_fields {
-            match field {
-                "continent_code" | "continent" => {
-                    if let Some(ref v) = self.continent_code {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "continent_name" => {
-                    if let Some(ref v) = self.continent_name {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "country_code" => {
-                    if let Some(ref v) = self.country_code {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "country_name" | "country" => {
-                    if let Some(ref v) = self.country_name {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "city" => {
-                    if let Some(ref v) = self.city {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "latitude" | "lat" => {
-                    if let Some(v) = self.latitude {
-                        out.insert(
-                            field.to_string(),
-                            Value::Number(
-                                serde_json::Number::from_f64(v)
-                                    .unwrap_or(serde_json::Number::from(0)),
-                            ),
-                        );
-                    }
-                }
-                "longitude" | "lon" | "lng" => {
-                    if let Some(v) = self.longitude {
-                        out.insert(
-                            field.to_string(),
-                            Value::Number(
-                                serde_json::Number::from_f64(v)
-                                    .unwrap_or(serde_json::Number::from(0)),
-                            ),
-                        );
-                    }
-                }
-                "timezone" | "tz" => {
-                    if let Some(ref v) = self.timezone {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "postal_code" | "postal" | "zip" => {
-                    if let Some(ref v) = self.postal_code {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "subdivision" | "state" | "region" => {
-                    if let Some(ref v) = self.subdivision {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "subdivision_code" | "state_code" | "region_code" => {
-                    if let Some(ref v) = self.subdivision_code {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "asn" => {
-                    if let Some(v) = self.asn {
-                        out.insert(field.to_string(), Value::Number(v.into()));
-                    }
-                }
-                "asn_org" | "isp" | "org" => {
-                    if let Some(ref v) = self.asn_org {
-                        out.insert(field.to_string(), Value::String(v.clone()));
-                    }
-                }
-                "is_private" | "private" => {
-                    out.insert(field.to_string(), Value::Bool(self.is_private));
-                }
-                "accuracy_radius" | "accuracy" => {
-                    if let Some(v) = self.accuracy_radius {
-                        out.insert(field.to_string(), Value::Number(v.into()));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        out
-    }
-}
-
-/// Cache statistics
-#[derive(Debug, Default)]
-pub struct CacheStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub size: usize,
 }
 
 /// LRU cache entry
@@ -195,10 +79,6 @@ pub struct GeoIpEnricher {
     cache_capacity: usize,
     /// Access counter for LRU ordering
     access_counter: AtomicU64,
-    /// Cache hit counter
-    cache_hits: AtomicU64,
-    /// Cache miss counter
-    cache_misses: AtomicU64,
 }
 
 impl GeoIpEnricher {
@@ -210,8 +90,6 @@ impl GeoIpEnricher {
             cache: RwLock::new(HashMap::with_capacity(1024)),
             cache_capacity: 100_000,
             access_counter: AtomicU64::new(0),
-            cache_hits: AtomicU64::new(0),
-            cache_misses: AtomicU64::new(0),
         }
     }
 
@@ -222,33 +100,15 @@ impl GeoIpEnricher {
         self
     }
 
-    /// Load city database from file
-    pub fn with_city_db<P: AsRef<Path>>(mut self, path: P) -> Result<Self, MaxMindDbError> {
-        self.city_reader = Some(Reader::open_readfile(path)?);
-        debug!("Loaded GeoIP city database");
-        Ok(self)
-    }
-
-    /// Load ASN database from file
-    pub fn with_asn_db<P: AsRef<Path>>(mut self, path: P) -> Result<Self, MaxMindDbError> {
-        self.asn_reader = Some(Reader::open_readfile(path)?);
-        debug!("Loaded GeoIP ASN database");
-        Ok(self)
-    }
-
     /// Check if any databases are loaded
     pub fn is_available(&self) -> bool {
         self.city_reader.is_some() || self.asn_reader.is_some()
     }
 
-    /// Get cache statistics
-    pub fn cache_stats(&self) -> CacheStats {
-        let cache = self.cache.read();
-        CacheStats {
-            hits: self.cache_hits.load(Ordering::Relaxed),
-            misses: self.cache_misses.load(Ordering::Relaxed),
-            size: cache.len(),
-        }
+    /// Entries the cache holds.
+    #[cfg(test)]
+    fn cached_len(&self) -> usize {
+        self.cache.read().len()
     }
 
     /// Look up an IP address
@@ -277,7 +137,6 @@ impl GeoIpEnricher {
         }
 
         // Perform MMDB lookup
-        self.cache_misses.fetch_add(1, Ordering::Relaxed);
         let result = self.lookup_mmdb(&addr);
 
         // Cache result (even if partial)
@@ -288,33 +147,10 @@ impl GeoIpEnricher {
         result
     }
 
-    /// Batch lookup with deduplication
-    ///
-    /// Returns a map of IP -> result. Each unique IP is looked up once.
-    pub fn lookup_batch(&self, ips: &[&str]) -> HashMap<String, GeoIpResult> {
-        let mut results = HashMap::with_capacity(ips.len());
-
-        for &ip in ips {
-            if results.contains_key(ip) {
-                continue;
-            }
-            if let Some(result) = self.lookup(ip) {
-                results.insert(ip.to_string(), result);
-            }
-        }
-
-        results
-    }
-
     /// Cache lookup (read path)
     fn cache_get(&self, ip: &str) -> Option<GeoIpResult> {
         let cache = self.cache.read();
-        if let Some(entry) = cache.get(ip) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            Some(entry.result.clone())
-        } else {
-            None
-        }
+        cache.get(ip).map(|entry| entry.result.clone())
     }
 
     /// Cache insert with LRU eviction (write path)
@@ -375,11 +211,6 @@ impl GeoIpEnricher {
 
                 // Continent data
                 result.continent_code = city.continent.code.map(std::string::ToString::to_string);
-                result.continent_name = city
-                    .continent
-                    .names
-                    .english
-                    .map(std::string::ToString::to_string);
 
                 // Country data - new API has flat access
                 result.country_code = city.country.iso_code.map(std::string::ToString::to_string);
@@ -403,10 +234,6 @@ impl GeoIpEnricher {
                     .location
                     .time_zone
                     .map(std::string::ToString::to_string);
-                result.accuracy_radius = city.location.accuracy_radius;
-
-                // Postal data
-                result.postal_code = city.postal.code.map(std::string::ToString::to_string);
 
                 // Subdivision data (first subdivision = state/province)
                 if let Some(first) = city.subdivisions.first() {
@@ -485,8 +312,6 @@ impl GeoIpEnricher {
             cache: RwLock::new(HashMap::with_capacity(1024)),
             cache_capacity: config.cache_capacity,
             access_counter: AtomicU64::new(0),
-            cache_hits: AtomicU64::new(0),
-            cache_misses: AtomicU64::new(0),
         };
 
         if !enricher.is_available() {
@@ -592,7 +417,7 @@ mod tests {
             for i in 0..10 {
                 enricher.cache_put(format!("203.0.113.{i}"), GeoIpResult::default());
             }
-            assert_eq!(enricher.cache_stats().size, held, "capacity {capacity}");
+            assert_eq!(enricher.cached_len(), held, "capacity {capacity}");
         }
     }
 
@@ -646,40 +471,6 @@ mod tests {
         let result = enricher.lookup("192.168.1.1");
         assert!(result.is_some());
         assert!(result.unwrap().is_private);
-    }
-
-    #[test]
-    fn test_result_to_schema_map() {
-        let result = GeoIpResult {
-            country_code: Some("US".to_string()),
-            country_name: Some("United States".to_string()),
-            city: Some("Mountain View".to_string()),
-            latitude: Some(37.386),
-            longitude: Some(-122.084),
-            ..Default::default()
-        };
-
-        let fields = ["country_code", "city", "latitude"];
-        let map = result.to_schema_map(&fields);
-
-        assert_eq!(map.len(), 3);
-        assert_eq!(map.get("country_code").unwrap(), "US");
-        assert_eq!(map.get("city").unwrap(), "Mountain View");
-    }
-
-    #[test]
-    fn test_cache_stats() {
-        let enricher = GeoIpEnricher::new();
-
-        // First lookup - cache miss
-        let _ = enricher.lookup("192.168.1.1");
-
-        // Second lookup - cache hit
-        let _ = enricher.lookup("192.168.1.1");
-
-        let stats = enricher.cache_stats();
-        assert_eq!(stats.hits, 1);
-        assert_eq!(stats.size, 1);
     }
 
     // ========================================================================
@@ -883,93 +674,19 @@ mod tests {
     // Batch deduplication
     // ========================================================================
 
-    #[test]
-    fn test_batch_deduplication() {
-        let enricher = GeoIpEnricher::new();
-
-        // Same IP multiple times
-        let ips = vec![
-            "192.168.1.1",
-            "192.168.1.1",
-            "192.168.1.1",
-            "192.168.1.2",
-            "192.168.1.1",
-        ];
-
-        let results = enricher.lookup_batch(&ips);
-        assert_eq!(results.len(), 2, "Should dedupe to 2 unique IPs");
-        assert!(results.contains_key("192.168.1.1"));
-        assert!(results.contains_key("192.168.1.2"));
-
-        // All results should be private
-        for r in results.values() {
-            assert!(r.is_private);
-        }
-    }
-
-    #[test]
-    fn test_batch_lookup_empty() {
-        let enricher = GeoIpEnricher::new();
-        let results = enricher.lookup_batch(&[]);
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_batch_lookup_invalid_ips_skipped() {
-        let enricher = GeoIpEnricher::new();
-        let ips = vec!["192.168.1.1", "not_an_ip", "10.0.0.1"];
-        let results = enricher.lookup_batch(&ips);
-        // Invalid IP should be skipped (lookup returns None)
-        assert_eq!(results.len(), 2);
-        assert!(!results.contains_key("not_an_ip"));
-    }
-
     // ========================================================================
     // Cache hits/misses
     // ========================================================================
 
     #[test]
-    fn test_cache_hit_on_second_lookup() {
+    fn repeat_lookups_share_one_cache_entry_per_ip() {
         let enricher = GeoIpEnricher::new();
-
-        // First lookup on a private IP
-        let _ = enricher.lookup("10.0.0.1");
-        let stats1 = enricher.cache_stats();
-        assert_eq!(stats1.size, 1);
-        assert_eq!(stats1.hits, 0);
-
-        // Second lookup — should hit cache
-        let _ = enricher.lookup("10.0.0.1");
-        let stats2 = enricher.cache_stats();
-        assert_eq!(stats2.size, 1);
-        assert_eq!(stats2.hits, 1);
-
-        // Third lookup
-        let _ = enricher.lookup("10.0.0.1");
-        let stats3 = enricher.cache_stats();
-        assert_eq!(stats3.hits, 2);
-    }
-
-    #[test]
-    fn test_cache_different_ips_separate_entries() {
-        let enricher = GeoIpEnricher::new();
-
-        let _ = enricher.lookup("10.0.0.1");
-        let _ = enricher.lookup("10.0.0.2");
-        let _ = enricher.lookup("10.0.0.3");
-
-        let stats = enricher.cache_stats();
-        assert_eq!(stats.size, 3);
-        assert_eq!(stats.hits, 0);
-
-        // Now hit all three
-        let _ = enricher.lookup("10.0.0.1");
-        let _ = enricher.lookup("10.0.0.2");
-        let _ = enricher.lookup("10.0.0.3");
-
-        let stats = enricher.cache_stats();
-        assert_eq!(stats.size, 3);
-        assert_eq!(stats.hits, 3);
+        for _ in 0..3 {
+            for ip in ["10.0.0.1", "10.0.0.2", "10.0.0.3"] {
+                let _ = enricher.lookup(ip);
+            }
+        }
+        assert_eq!(enricher.cached_len(), 3);
     }
 
     #[test]
@@ -983,181 +700,10 @@ mod tests {
             let _ = enricher.lookup(&ip);
         }
 
-        let stats = enricher.cache_stats();
         assert!(
-            stats.size <= 4,
+            enricher.cached_len() <= 4,
             "Cache should not exceed capacity after eviction: {}",
-            stats.size
-        );
-    }
-
-    // ========================================================================
-    // Schema map selective fields
-    // ========================================================================
-
-    #[test]
-    fn test_schema_map_only_country_code() {
-        let result = GeoIpResult {
-            continent_code: Some("NA".to_string()),
-            continent_name: Some("North America".to_string()),
-            country_code: Some("US".to_string()),
-            country_name: Some("United States".to_string()),
-            city: Some("Mountain View".to_string()),
-            latitude: Some(37.386),
-            longitude: Some(-122.084),
-            timezone: Some("America/Los_Angeles".to_string()),
-            postal_code: Some("94043".to_string()),
-            subdivision: Some("California".to_string()),
-            subdivision_code: Some("CA".to_string()),
-            asn: Some(15169),
-            asn_org: Some("Google LLC".to_string()),
-            is_private: false,
-            accuracy_radius: Some(1000),
-        };
-
-        let fields = ["country_code"];
-        let map = result.to_schema_map(&fields);
-        assert_eq!(map.len(), 1);
-        assert!(map.contains_key("country_code"));
-        assert!(!map.contains_key("city"));
-        assert!(!map.contains_key("latitude"));
-        assert!(!map.contains_key("asn"));
-    }
-
-    #[test]
-    fn test_schema_map_aliases() {
-        let result = GeoIpResult {
-            continent_code: Some("EU".to_string()),
-            country_name: Some("Germany".to_string()),
-            latitude: Some(52.52),
-            longitude: Some(13.405),
-            timezone: Some("Europe/Berlin".to_string()),
-            postal_code: Some("10115".to_string()),
-            subdivision: Some("Berlin".to_string()),
-            subdivision_code: Some("BE".to_string()),
-            asn_org: Some("Deutsche Telekom".to_string()),
-            ..Default::default()
-        };
-
-        // Test all aliases
-        let aliases = [
-            ("continent", "EU"),
-            ("country", "Germany"),
-            ("tz", "Europe/Berlin"),
-            ("postal", "10115"),
-            ("zip", "10115"),
-            ("state", "Berlin"),
-            ("region", "Berlin"),
-            ("state_code", "BE"),
-            ("region_code", "BE"),
-            ("isp", "Deutsche Telekom"),
-            ("org", "Deutsche Telekom"),
-        ];
-
-        for (alias, expected) in aliases {
-            let fields = [alias];
-            let map = result.to_schema_map(&fields);
-            assert_eq!(
-                map.get(alias).unwrap(),
-                expected,
-                "Alias {alias} should map correctly"
-            );
-        }
-    }
-
-    #[test]
-    fn test_schema_map_numeric_aliases() {
-        let result = GeoIpResult {
-            latitude: Some(37.386),
-            longitude: Some(-122.084),
-            ..Default::default()
-        };
-
-        // lat / latitude
-        let map = result.to_schema_map(&["lat"]);
-        assert!(map.contains_key("lat"));
-
-        // lon / longitude / lng
-        let map = result.to_schema_map(&["lng"]);
-        assert!(map.contains_key("lng"));
-        let map = result.to_schema_map(&["lon"]);
-        assert!(map.contains_key("lon"));
-    }
-
-    #[test]
-    fn test_schema_map_none_fields_absent() {
-        let result = GeoIpResult::default();
-        let fields = [
-            "continent_code",
-            "country_code",
-            "city",
-            "latitude",
-            "longitude",
-            "timezone",
-            "postal_code",
-            "subdivision",
-            "asn",
-            "asn_org",
-            "accuracy_radius",
-        ];
-        let map = result.to_schema_map(&fields);
-        // None of these are set — all should be absent
-        for field in fields {
-            assert!(
-                !map.contains_key(field),
-                "None field {field} should be absent from map"
-            );
-        }
-    }
-
-    #[test]
-    fn test_schema_map_is_private_always_present() {
-        let result = GeoIpResult {
-            is_private: true,
-            ..Default::default()
-        };
-        let map = result.to_schema_map(&["is_private"]);
-        assert_eq!(
-            map.get("is_private").unwrap(),
-            &serde_json::Value::Bool(true)
-        );
-
-        // Alias "private"
-        let map = result.to_schema_map(&["private"]);
-        assert_eq!(map.get("private").unwrap(), &serde_json::Value::Bool(true));
-    }
-
-    #[test]
-    fn test_schema_map_unknown_field_ignored() {
-        let result = GeoIpResult {
-            country_code: Some("US".to_string()),
-            ..Default::default()
-        };
-        let fields = ["country_code", "nonexistent_field"];
-        let map = result.to_schema_map(&fields);
-        assert_eq!(map.len(), 1);
-        assert!(!map.contains_key("nonexistent_field"));
-    }
-
-    #[test]
-    fn test_schema_map_asn_numeric() {
-        let result = GeoIpResult {
-            asn: Some(15169),
-            accuracy_radius: Some(500),
-            ..Default::default()
-        };
-        let map = result.to_schema_map(&["asn", "accuracy", "accuracy_radius"]);
-        assert_eq!(
-            map.get("asn").unwrap(),
-            &serde_json::Value::Number(15169.into())
-        );
-        assert_eq!(
-            map.get("accuracy").unwrap(),
-            &serde_json::Value::Number(500.into())
-        );
-        assert_eq!(
-            map.get("accuracy_radius").unwrap(),
-            &serde_json::Value::Number(500.into())
+            enricher.cached_len()
         );
     }
 
@@ -1251,31 +797,6 @@ mod tests {
     // Batch lookup: mixed private + public IPs
     // ========================================================================
 
-    #[test]
-    fn test_batch_lookup_mixed_private_public_no_db() {
-        let enricher = GeoIpEnricher::new();
-        let ips = vec!["10.0.0.1", "8.8.8.8", "192.168.1.1", "1.1.1.1"];
-        let results = enricher.lookup_batch(&ips);
-        // Private IPs resolve to private=true; public IPs return None → skipped
-        // Only the private ones should be in results
-        assert_eq!(results.len(), 2);
-        assert!(results.contains_key("10.0.0.1"));
-        assert!(results.contains_key("192.168.1.1"));
-        assert!(!results.contains_key("8.8.8.8"));
-        assert!(!results.contains_key("1.1.1.1"));
-        for v in results.values() {
-            assert!(v.is_private);
-        }
-    }
-
-    #[test]
-    fn test_batch_lookup_all_invalid_ips() {
-        let enricher = GeoIpEnricher::new();
-        let ips = vec!["bogus", "also_bogus", "not.an.ip.x"];
-        let results = enricher.lookup_batch(&ips);
-        assert!(results.is_empty());
-    }
-
     // ========================================================================
     // Cache eviction at full capacity (25% evicted)
     // ========================================================================
@@ -1292,22 +813,20 @@ mod tests {
         }
         // After 4 inserts, some eviction may already have fired (>= is the
         // trigger). The invariant is: size never exceeds capacity.
-        let s = enricher.cache_stats();
         assert!(
-            s.size <= 4,
+            enricher.cached_len() <= 4,
             "size should not exceed capacity, got {}",
-            s.size
+            enricher.cached_len()
         );
 
         // Insert many more to ensure eviction is robust
         for i in 4..20 {
             let _ = enricher.lookup(&format!("10.0.0.{i}"));
         }
-        let s = enricher.cache_stats();
         assert!(
-            s.size <= 4,
+            enricher.cached_len() <= 4,
             "after many inserts, size still <= capacity, got {}",
-            s.size
+            enricher.cached_len()
         );
     }
 
@@ -1330,8 +849,7 @@ mod tests {
         let _ = enricher.lookup("10.0.0.10");
 
         // 10.0.0.10 must be present
-        let stats = enricher.cache_stats();
-        assert!(stats.size <= 4);
+        assert!(enricher.cached_len() <= 4);
     }
 
     #[test]
@@ -1340,34 +858,9 @@ mod tests {
         for i in 0..5 {
             let _ = enricher.lookup(&format!("10.0.0.{i}"));
         }
-        let s = enricher.cache_stats();
         // With capacity 1 and 25% = 0 (integer division), evict is a no-op.
         // Size may stay at 1 or grow momentarily — invariant is >=1.
-        assert!(s.size >= 1);
-    }
-
-    // ========================================================================
-    // to_schema_map: empty schema fields
-    // ========================================================================
-
-    #[test]
-    fn test_to_schema_map_empty_fields_returns_empty() {
-        let result = GeoIpResult {
-            country_code: Some("US".to_string()),
-            city: Some("SF".to_string()),
-            latitude: Some(37.7),
-            ..Default::default()
-        };
-        let map = result.to_schema_map(&[]);
-        assert!(map.is_empty());
-    }
-
-    #[test]
-    fn test_to_schema_map_empty_fields_even_when_private() {
-        let result = GeoIpResult::private();
-        let map = result.to_schema_map(&[]);
-        // is_private would be True, but the field is not requested
-        assert!(map.is_empty());
+        assert!(enricher.cached_len() >= 1);
     }
 
     // ========================================================================
@@ -1430,12 +923,10 @@ mod tests {
         assert!(r.latitude.is_none());
         assert!(r.longitude.is_none());
         assert!(r.timezone.is_none());
-        assert!(r.postal_code.is_none());
         assert!(r.subdivision.is_none());
         assert!(r.subdivision_code.is_none());
         assert!(r.asn.is_none());
         assert!(r.asn_org.is_none());
-        assert!(r.accuracy_radius.is_none());
         assert!(
             !r.is_private,
             "Default GeoIpResult should NOT be marked private (private() constructor does that)"
@@ -1463,7 +954,6 @@ mod tests {
             longitude: Some(-122.4),
             asn: Some(15169),
             is_private: false,
-            accuracy_radius: Some(100),
             ..Default::default()
         };
         let c = r.clone();
@@ -1472,69 +962,6 @@ mod tests {
         assert_eq!(c.city, r.city);
         assert_eq!(c.latitude, r.latitude);
         assert_eq!(c.asn, r.asn);
-        assert_eq!(c.accuracy_radius, r.accuracy_radius);
-    }
-
-    // ========================================================================
-    // CacheStats accuracy
-    // ========================================================================
-
-    #[test]
-    fn test_cache_stats_starts_zero() {
-        let enricher = GeoIpEnricher::new();
-        let s = enricher.cache_stats();
-        assert_eq!(s.hits, 0);
-        assert_eq!(s.misses, 0);
-        assert_eq!(s.size, 0);
-    }
-
-    #[test]
-    fn test_cache_stats_miss_counter_on_public_ip() {
-        // Public IP with no DB → MMDB lookup attempted → miss counter increments.
-        let enricher = GeoIpEnricher::new();
-        let _ = enricher.lookup("8.8.8.8");
-        let s = enricher.cache_stats();
-        assert_eq!(
-            s.misses, 1,
-            "public IP lookup without DB should count as miss"
-        );
-    }
-
-    #[test]
-    fn test_cache_stats_private_ip_does_not_count_as_miss() {
-        // Private IPs take the fast path — they're cached without incrementing
-        // the miss counter.
-        let enricher = GeoIpEnricher::new();
-        let _ = enricher.lookup("192.168.1.1");
-        let s = enricher.cache_stats();
-        // Private IP is cached (size=1) but miss counter is NOT incremented
-        // because lookup_mmdb was never called.
-        assert_eq!(s.size, 1);
-        assert_eq!(s.misses, 0, "private IP should bypass MMDB → no miss");
-        assert_eq!(s.hits, 0);
-    }
-
-    #[test]
-    fn test_cache_stats_hits_increment_on_repeat() {
-        let enricher = GeoIpEnricher::new();
-        let _ = enricher.lookup("10.1.1.1");
-        let _ = enricher.lookup("10.1.1.1");
-        let _ = enricher.lookup("10.1.1.1");
-        let _ = enricher.lookup("10.1.1.1");
-        let s = enricher.cache_stats();
-        assert_eq!(s.size, 1);
-        assert_eq!(s.hits, 3, "3 subsequent lookups should be hits");
-    }
-
-    #[test]
-    fn test_cache_stats_size_matches_unique_ips() {
-        let enricher = GeoIpEnricher::new();
-        for i in 0..10 {
-            let _ = enricher.lookup(&format!("10.0.0.{i}"));
-        }
-        // 10 unique IPs inserted — capacity defaults to 100_000
-        let s = enricher.cache_stats();
-        assert_eq!(s.size, 10);
     }
 
     // ========================================================================
@@ -1552,32 +979,5 @@ mod tests {
         let enricher = GeoIpEnricher::new().with_cache_capacity(50);
         assert!(!enricher.is_available());
         assert_eq!(enricher.cache_capacity, 50);
-    }
-
-    // ========================================================================
-    // with_city_db / with_asn_db error paths
-    // ========================================================================
-
-    #[test]
-    fn test_with_city_db_nonexistent_errors() {
-        let result = GeoIpEnricher::new().with_city_db("/nonexistent/city.mmdb");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_with_asn_db_nonexistent_errors() {
-        let result = GeoIpEnricher::new().with_asn_db("/nonexistent/asn.mmdb");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_with_city_db_invalid_file_errors() {
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        std::fs::write(tmp.path(), b"not mmdb").expect("write");
-        let result = GeoIpEnricher::new().with_city_db(tmp.path());
-        assert!(
-            result.is_err(),
-            "Opening a non-MMDB file should return error"
-        );
     }
 }

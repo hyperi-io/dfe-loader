@@ -21,6 +21,7 @@ use std::path::Path;
 use dfe_loader::clickhouse::client_http::build_client;
 use dfe_loader::clickhouse::{ChClient, ClickHouseConfig, ClickHouseQueryClient, Transport};
 
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::{
     CLICKHOUSE_HTTP_PORT, CLICKHOUSE_HTTPS_PORT, CLICKHOUSE_NATIVE_TLS_PORT, private_ca,
     shared_clickhouse, shared_clickhouse_ca, tls_name,

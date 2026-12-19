@@ -9,7 +9,7 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Insert Bakeoff: `JSONEachRow` (`ClickHouseQueryClient`) vs `RowBinary` (clickhouse crate)
+//! Insert Bakeoff: `JSONEachRow` (loader HTTP client) vs `RowBinary` (clickhouse crate)
 //!
 //! **Requires a running `ClickHouse` instance.** Set env vars:
 //!
@@ -25,7 +25,7 @@
 //!
 //! Two insert paths plus parse-only benchmarks:
 //!
-//! 1. **`simd_jsoneachrow_http`**: sonic-rs → Map<String, Value> → `JSONEachRow` (production path)
+//! 1. **`simd_jsoneachrow_http`**: sonic-rs → Map<String, Value> → `JSONEachRow`
 //! 2. **`simd_rowbinary_http`**: structs → `RowBinary` → clickhouse crate HTTP (comparison)
 //!
 //! Batch sizes: 100, `1_000`, `10_000`, `20_000`
@@ -40,7 +40,7 @@ use criterion::{BenchmarkId, Criterion, SamplingMode, criterion_group, criterion
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use dfe_loader::clickhouse::{ClickHouseConfig, ClickHouseQueryClient, Transport};
+use dfe_loader::clickhouse::{ChClient, ClickHouseConfig, ClickHouseQueryClient, Transport};
 
 // =============================================================================
 // ClickHouse Row struct for official crate (RowBinary path)
@@ -208,18 +208,29 @@ async fn truncate_table(env: &BenchEnv, table: &str) {
 // Insert implementations
 // =============================================================================
 
-/// `JSONEachRow` insert — production path via `ClickHouseQueryClient`.
+/// `JSONEachRow` insert: the rows as one NDJSON body over the loader's HTTP client.
 async fn insert_jsoneachrow(
     client: &ClickHouseQueryClient,
     db: &str,
     table: &str,
     rows: &[Map<String, Value>],
 ) -> usize {
-    let full_table = format!("{db}.{table}");
-    client
-        .insert_json_rows(&full_table, rows, &[])
-        .await
-        .expect("jsoneachrow insert");
+    let ChClient::Http(http) = client.client() else {
+        panic!("the JSONEachRow arm runs over HTTP");
+    };
+    let mut body = Vec::with_capacity(rows.len() * 256);
+    for row in rows {
+        serde_json::to_writer(&mut body, row).expect("serialise row");
+        body.push(b'\n');
+    }
+    let sql = format!("INSERT INTO `{db}`.`{table}` FORMAT JSONEachRow");
+    let bound = std::time::Duration::from_secs(60);
+    let mut insert = http
+        .insert_formatted_with(sql)
+        .with_timeouts(Some(bound), Some(bound))
+        .buffered();
+    insert.write_buffered(&body);
+    insert.end().await.expect("jsoneachrow insert");
     rows.len()
 }
 

@@ -16,7 +16,7 @@ use tracing::debug;
 use crate::clickhouse::TableSchema;
 use crate::config::FieldMappingConfig;
 
-use super::field_mapping::{FieldMappingRule, MappingAction, RuleOrigin, TableFieldMapping};
+use super::field_mapping::{FieldMappingRule, MappingAction, TableFieldMapping};
 use super::remap_loader::{BuiltinPreset, load_builtin, load_file};
 
 /// Builds per-table field mappings from all configured sources.
@@ -121,7 +121,6 @@ impl MappingBuilder {
                     source_fields,
                     destination: col,
                     action: self.default_action,
-                    origin: RuleOrigin::ColumnComment,
                 },
             );
         }
@@ -254,13 +253,11 @@ mod tests {
                     source_fields: vec!["src_ip".to_string()],
                     destination: "source.ip".to_string(),
                     action: MappingAction::Rename,
-                    origin: RuleOrigin::Builtin("ecs".to_string()),
                 },
                 FieldMappingRule {
                     source_fields: vec!["dst_ip".to_string()],
                     destination: "destination.ip".to_string(),
                     action: MappingAction::Rename,
-                    origin: RuleOrigin::Builtin("ecs".to_string()),
                 },
             ],
             default_action: MappingAction::Rename,
@@ -286,7 +283,6 @@ mod tests {
                 source_fields: vec!["src_ip".to_string()],
                 destination: "source.ip".to_string(),
                 action: MappingAction::Rename,
-                origin: RuleOrigin::ExternalFile("test.csv".to_string()),
             }],
             default_action: MappingAction::Rename,
             overrides: FxHashMap::default(),
@@ -316,7 +312,6 @@ mod tests {
             mapping.rules()[0].source_fields,
             vec!["custom_src", "custom_source"]
         );
-        assert_eq!(mapping.rules()[0].origin, RuleOrigin::ColumnComment);
     }
 
     #[test]
@@ -329,7 +324,6 @@ mod tests {
                 source_fields: vec!["src_ip".to_string()],
                 destination: "source.ip".to_string(),
                 action: MappingAction::Rename,
-                origin: RuleOrigin::Builtin("ecs".to_string()),
             }],
             default_action: MappingAction::Rename,
             overrides,
@@ -351,7 +345,6 @@ mod tests {
                 source_fields: vec!["src_ip".to_string()],
                 destination: "source.ip".to_string(),
                 action: MappingAction::Rename,
-                origin: RuleOrigin::Builtin("ecs".to_string()),
             }],
             default_action: MappingAction::Rename,
             overrides: FxHashMap::default(),
@@ -395,7 +388,6 @@ mod tests {
                 source_fields: vec!["src_ip".to_string()],
                 destination: "source.ip".to_string(),
                 action: MappingAction::Rename,
-                origin: RuleOrigin::Builtin("ecs".to_string()),
             }],
             default_action: MappingAction::Rename,
             overrides: FxHashMap::default(),
@@ -512,13 +504,11 @@ mod tests {
                     source_fields: vec!["a".into()],
                     destination: "A".into(),
                     action: MappingAction::Rename,
-                    origin: RuleOrigin::Builtin("b".into()),
                 },
                 FieldMappingRule {
                     source_fields: vec!["b".into()],
                     destination: "B".into(),
                     action: MappingAction::Copy,
-                    origin: RuleOrigin::Builtin("b".into()),
                 },
             ],
             default_action: MappingAction::Rename,
