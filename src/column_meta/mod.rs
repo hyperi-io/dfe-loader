@@ -29,6 +29,9 @@
 //! 2. Config `column_directives.global."col"` — global per-column name
 //! 3. `ClickHouse` column COMMENT `@directive` annotations — DDL layer
 //!
+//! Each field resolves on its own, so a config entry that sets only `default`
+//! leaves the column's DDL `@source` in force.
+//!
 //! **Usage example:**
 //!
 //! ```toml
@@ -77,9 +80,8 @@ pub struct ColumnDirectives {
 /// Config entry for one column — all fields optional, only set fields take effect.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 pub struct ColumnDirectivesEntry {
-    /// Omit this column from inserts.
-    #[serde(default)]
-    pub skip: bool,
+    /// Omit this column from inserts. Unset keeps the DDL `@skip`, `false` lifts it.
+    pub skip: Option<bool>,
     /// Default value when column is null or absent.
     pub default: Option<Value>,
     /// Source field: `"field"` or `"first(a/b/c)"`.
@@ -140,33 +142,35 @@ impl ColumnMetaCache {
 
     /// Get merged directives for a specific column in a table.
     ///
-    /// Resolution: per-table config > global config > DDL comment.
+    /// Resolution: per-table config > global config > DDL comment, field by
+    /// field. A config entry sets only the fields it names, so a `default`-only
+    /// entry keeps the rename and the `@skip` the DDL declares.
     #[must_use]
     pub fn get(&self, table: &str, col: &str) -> ColumnDirectives {
-        // Per-table config wins unconditionally
-        if let Some(table_cols) = self.config.tables.get(table)
-            && let Some(entry) = table_cols.get(col)
-        {
-            return entry_to_directives(entry);
+        let table_entry = self
+            .config
+            .tables
+            .get(table)
+            .and_then(|table_cols| table_cols.get(col));
+        let global_entry = self.config.global.get(col);
+
+        let mut merged = self
+            .ddl
+            .read()
+            .get(table)
+            .and_then(|table_ddl| table_ddl.get(col))
+            .cloned()
+            .unwrap_or_default();
+        for entry in [global_entry, table_entry].into_iter().flatten() {
+            overlay_entry(&mut merged, entry);
         }
-        // Global config
-        if let Some(entry) = self.config.global.get(col) {
-            return entry_to_directives(entry);
-        }
-        // DDL layer (lowest)
-        let ddl = self.ddl.read();
-        if let Some(table_ddl) = ddl.get(table)
-            && let Some(d) = table_ddl.get(col)
-        {
-            return d.clone();
-        }
-        ColumnDirectives::default()
+        merged
     }
 
     /// Apply DDL-layer directives for a table (called from the background resolver).
     ///
-    /// Config entries always take precedence — DDL is stored but only consulted
-    /// when no config entry exists for a column.
+    /// Config fields take precedence — DDL is stored and supplies every field
+    /// the config entry for a column leaves unset.
     pub fn apply_ddl(&self, table: &str, col_directives: FxHashMap<String, ColumnDirectives>) {
         let mut ddl = self.ddl.write();
         // The generation is cache-wide, so bumping it on a periodic refresh that
@@ -208,14 +212,18 @@ impl ColumnMetaCache {
                 verdict.insert(col.clone(), d.skip);
             }
         }
-        // Global config overrides DDL
+        // Global config overrides DDL, and per-table config overrides both.
+        // An entry that leaves `skip` unset leaves the lower layer's verdict.
         for (col, entry) in &self.config.global {
-            verdict.insert(col.clone(), entry.skip);
+            if let Some(skip) = entry.skip {
+                verdict.insert(col.clone(), skip);
+            }
         }
-        // Per-table config overrides all
         if let Some(table_cols) = self.config.tables.get(table) {
             for (col, entry) in table_cols {
-                verdict.insert(col.clone(), entry.skip);
+                if let Some(skip) = entry.skip {
+                    verdict.insert(col.clone(), skip);
+                }
             }
         }
         verdict
@@ -567,17 +575,26 @@ fn parse_scalar_value(s: &str) -> Option<Value> {
 // Internal helpers
 // ============================================================================
 
-fn entry_to_directives(entry: &ColumnDirectivesEntry) -> ColumnDirectives {
-    ColumnDirectives {
-        skip: entry.skip,
-        default: entry.default.clone(),
-        renamed: entry
-            .renamed
-            .as_deref()
-            .map(parse_renamed_value)
-            .unwrap_or_default(),
-        computed: entry.computed.clone(),
-        coerce: entry.coerce.clone(),
+/// Lay the fields `entry` sets over `base`. An unset field, or a `renamed` that
+/// names no path, leaves `base` as it was.
+fn overlay_entry(base: &mut ColumnDirectives, entry: &ColumnDirectivesEntry) {
+    if let Some(skip) = entry.skip {
+        base.skip = skip;
+    }
+    if let Some(default) = &entry.default {
+        base.default = Some(default.clone());
+    }
+    if let Some(renamed) = &entry.renamed {
+        let sources = parse_renamed_value(renamed);
+        if !sources.is_empty() {
+            base.renamed = sources;
+        }
+    }
+    if let Some(computed) = &entry.computed {
+        base.computed = Some(computed.clone());
+    }
+    if let Some(coerce) = &entry.coerce {
+        base.coerce = Some(coerce.clone());
     }
 }
 
@@ -930,13 +947,172 @@ mod tests {
         assert_eq!(d2.default, Some(json!("unknown")));
     }
 
+    /// A config entry sets only the fields it names, so the rest come from the
+    /// layer below: a `default`-only entry keeps the rename the DDL declares.
+    #[test]
+    fn test_cache_get_merges_config_and_ddl_per_field() {
+        use serde_json::json;
+
+        fn entry(default: Option<&str>, renamed: Option<&str>) -> ColumnDirectivesEntry {
+            ColumnDirectivesEntry {
+                default: default.map(|v| json!(v)),
+                renamed: renamed.map(String::from),
+                ..Default::default()
+            }
+        }
+        fn want(renamed: &[&str], default: &str) -> ColumnDirectives {
+            ColumnDirectives {
+                renamed: renamed.iter().map(|s| (*s).to_string()).collect(),
+                default: Some(json!(default)),
+                coerce: Some("LowCardinality".into()),
+                ..Default::default()
+            }
+        }
+
+        // (case, global entry, per-table entry, expected)
+        let cases: [(
+            &str,
+            Option<ColumnDirectivesEntry>,
+            Option<ColumnDirectivesEntry>,
+            ColumnDirectives,
+        ); 6] = [
+            (
+                "global default only keeps the DDL rename",
+                Some(entry(Some("cfg"), None)),
+                None,
+                want(&["host.name"], "cfg"),
+            ),
+            (
+                "per-table default only keeps the DDL rename",
+                None,
+                Some(entry(Some("cfg"), None)),
+                want(&["host.name"], "cfg"),
+            ),
+            (
+                "config rename leaves the DDL default and coerce",
+                Some(entry(None, Some("src"))),
+                None,
+                want(&["src"], "ddl"),
+            ),
+            (
+                "per-table entry keeps the global rename",
+                Some(entry(None, Some("global_src"))),
+                Some(entry(Some("cfg"), None)),
+                want(&["global_src"], "cfg"),
+            ),
+            (
+                "an empty rename is unset",
+                Some(entry(None, Some(""))),
+                None,
+                want(&["host.name"], "ddl"),
+            ),
+            ("no config entry", None, None, want(&["host.name"], "ddl")),
+        ];
+
+        for (case, global, table, expected) in cases {
+            let mut config = ColumnDirectivesConfig::default();
+            if let Some(entry) = global {
+                config.global.insert("col".into(), entry);
+            }
+            if let Some(entry) = table {
+                config
+                    .tables
+                    .insert("db.t".into(), FxHashMap::from_iter([("col".into(), entry)]));
+            }
+            let cache = ColumnMetaCache::new(config);
+            cache.apply_ddl(
+                "db.t",
+                FxHashMap::from_iter([("col".into(), want(&["host.name"], "ddl"))]),
+            );
+            assert_eq!(cache.get("db.t", "col"), expected, "{case}");
+        }
+    }
+
+    /// A config entry that leaves `skip` unset inherits it from the layer below,
+    /// so an entry that sets only `default` keeps a DDL `@skip` column skipped.
+    /// `skip: false` puts such a column back.
+    #[test]
+    fn test_cache_unset_skip_inherits_the_ddl() {
+        use serde_json::json;
+
+        // An entry always sets `default`, so it exists whatever `skip` is.
+        fn entry(skip: Option<bool>) -> ColumnDirectivesEntry {
+            ColumnDirectivesEntry {
+                skip,
+                default: Some(json!("cfg")),
+                ..Default::default()
+            }
+        }
+
+        // (case, DDL skip, global entry, per-table entry, skipped)
+        let cases = [
+            ("no config entry", true, None, None, true),
+            ("global default only", true, Some(entry(None)), None, true),
+            (
+                "per-table default only",
+                true,
+                None,
+                Some(entry(None)),
+                true,
+            ),
+            (
+                "global skip false",
+                true,
+                Some(entry(Some(false))),
+                None,
+                false,
+            ),
+            (
+                "per-table skip false over a global skip",
+                false,
+                Some(entry(Some(true))),
+                Some(entry(Some(false))),
+                false,
+            ),
+            ("global skip", false, Some(entry(Some(true))), None, true),
+            (
+                "per-table default only keeps a global skip",
+                false,
+                Some(entry(Some(true))),
+                Some(entry(None)),
+                true,
+            ),
+            ("skip nowhere", false, Some(entry(None)), None, false),
+        ];
+        for (case, ddl_skip, global, table, skipped) in cases {
+            let mut config = ColumnDirectivesConfig::default();
+            if let Some(entry) = global {
+                config.global.insert("col".into(), entry);
+            }
+            if let Some(entry) = table {
+                config
+                    .tables
+                    .insert("db.t".into(), FxHashMap::from_iter([("col".into(), entry)]));
+            }
+            let cache = ColumnMetaCache::new(config);
+            cache.apply_ddl(
+                "db.t",
+                FxHashMap::from_iter([(
+                    "col".into(),
+                    ColumnDirectives {
+                        skip: ddl_skip,
+                        ..Default::default()
+                    },
+                )]),
+            );
+            assert_eq!(cache.get("db.t", "col").skip, skipped, "get: {case}");
+            let want: &[&str] = if skipped { &["col"] } else { &[] };
+            assert_eq!(cache.skip_columns("db.t"), want, "skip_columns: {case}");
+        }
+    }
+
     #[test]
     fn test_skip_columns() {
         let mut config = ColumnDirectivesConfig::default();
         config.global.insert(
             "debug_info".into(),
             ColumnDirectivesEntry {
-                skip: true,
+                skip: Some(true),
                 ..Default::default()
             },
         );
@@ -1019,7 +1195,7 @@ mod tests {
         config.global.insert(
             "common_col".to_string(),
             ColumnDirectivesEntry {
-                skip: true,
+                skip: Some(true),
                 ..Default::default()
             },
         );
@@ -1036,7 +1212,7 @@ mod tests {
         config.global.insert(
             "col_g".to_string(),
             ColumnDirectivesEntry {
-                skip: true,
+                skip: Some(true),
                 ..Default::default()
             },
         );
@@ -1045,7 +1221,7 @@ mod tests {
         tbl_cfg.insert(
             "col_t".to_string(),
             ColumnDirectivesEntry {
-                skip: true,
+                skip: Some(true),
                 ..Default::default()
             },
         );

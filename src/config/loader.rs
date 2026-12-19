@@ -1751,29 +1751,36 @@ kafka:
         );
     }
 
+    /// An override map that leaves out `statistics.interval.ms` still gives the
+    /// consumer statistics, so the `kafka_lag` scaling term is fed: serde
+    /// replaces the loader's default map, and scalo's profile baseline under it
+    /// turns statistics on. Only an operator's own `"0"` turns lag off.
     #[test]
-    fn test_kafka_yaml_other_override_loses_stats_default() {
-        // When user provides librdkafka_overrides in YAML, serde replaces
-        // the entire map -- the default stats.interval.ms=0 is NOT merged.
-        // Acceptable: users who set overrides are advanced and can add
-        // statistics.interval.ms themselves if needed.
-        let yaml = r#"
-kafka:
-  brokers:
-    - "localhost:9092"
-  librdkafka_overrides:
-    message.max.bytes: "2097152"
-"#;
-        let config: Config =
-            scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
-        assert_eq!(
-            config
-                .kafka
-                .librdkafka_overrides
-                .get("statistics.interval.ms"),
-            None,
-            "serde replaces default map — only user-specified keys present"
-        );
+    fn test_kafka_yaml_overrides_keep_lag_statistics_on() {
+        // (the operator's overrides, whether the consumer reports statistics)
+        let cases = [
+            ("message.max.bytes: \"2097152\"", true),
+            ("statistics.interval.ms: \"2500\"", true),
+            ("statistics.interval.ms: \"0\"", false),
+        ];
+        for (overrides, lag_on) in cases {
+            let yaml = format!(
+                "kafka:\n  brokers:\n    - \"localhost:9092\"\n  librdkafka_overrides:\n    {overrides}\n"
+            );
+            let config: Config =
+                scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+            let transport =
+                crate::kafka::TransportAdapter::convert_config(&config.kafka, &config.routing, &[]);
+            let interval_ms: u64 = transport
+                .build_librdkafka_config()
+                .get("statistics.interval.ms")
+                .map_or(0, |ms| ms.parse().unwrap());
+            assert_eq!(
+                interval_ms > 0,
+                lag_on,
+                "{overrides}: interval {interval_ms} ms"
+            );
+        }
     }
 
     // ========================================================================
