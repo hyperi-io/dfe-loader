@@ -1325,9 +1325,10 @@ $defs:
     type: object
     properties:
       skip:
-        description: Omit this column from inserts.
-        type: boolean
-        default: false
+        description: Omit this column from inserts. Unset keeps the DDL `@skip`, `false` lifts it.
+        type:
+        - boolean
+        - "null"
       default:
         description: Default value when column is null or absent.
       renamed:

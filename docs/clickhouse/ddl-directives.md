@@ -137,7 +137,7 @@ flowchart TB
 
 ### @skip and @default
 
-`@skip` leaves the column out of every row the loader builds, `_org_id`, `_timestamp` and `_timestamp_received` aside. `@default: value` fills a column when every path it reads is absent or null: a scalar literal, or `now()`, `uuid()` or `topic_name` resolved per row. Each directive has a config twin in `column_directives`: `global.<column>` for every table and `tables."<db>.<table>".<column>` for one. Config wins over the column comment.
+`@skip` leaves the column out of every row the loader builds, `_org_id`, `_timestamp` and `_timestamp_received` aside. `@default: value` fills a column when every path it reads is absent or null: a scalar literal, or `now()`, `uuid()` or `topic_name` resolved per row. Each directive has a config twin in `column_directives`: `global.<column>` for every table and `tables."<db>.<table>".<column>` for one. Config wins over the column comment field by field: an entry that sets only `default` leaves a `@skip` in force, and `skip: false` puts the column back.
 
 ```yaml
 column_directives:
