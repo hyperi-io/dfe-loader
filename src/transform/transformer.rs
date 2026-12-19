@@ -8,6 +8,7 @@
 
 use serde_json::{Map, Value};
 
+use super::extractor::get_path;
 use crate::Result;
 use crate::config::{FieldSanitizationConfig, MetadataConfig, RoutingConfig, TimestampDqConfig};
 use crate::datetime::{self, utc_text};
@@ -310,34 +311,11 @@ impl Transformer {
     /// Uses dot notation for nested field access.
     fn extract_tags(&self, obj: &Map<String, Value>) -> Option<Value> {
         for field in &self.tags_fields {
-            if let Some(value) = self.get_nested_field_from_map(obj, field) {
+            if let Some(value) = get_path(obj, field) {
                 return Some(value.clone());
             }
         }
         None
-    }
-
-    /// Get a nested field from a Map using dot notation
-    fn get_nested_field_from_map<'a>(
-        &self,
-        obj: &'a Map<String, Value>,
-        path: &str,
-    ) -> Option<&'a Value> {
-        // Fast path: no dot means simple field access
-        if !path.contains('.') {
-            return obj.get(path);
-        }
-
-        // Slow path: nested field access
-        let mut parts = path.split('.');
-        let first = parts.next()?;
-        let mut current = obj.get(first)?;
-
-        for part in parts {
-            current = current.get(part)?;
-        }
-
-        Some(current)
     }
 
     /// Remove the `table_fields` used for routing from the data map

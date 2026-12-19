@@ -3,7 +3,7 @@
 
 //! JSON payload parsing, and the split of a message carrying several records.
 
-use scalo::framing::{DecodeLimits, Framing, JsonConcat};
+use scalo::framing::{DecodeLimits, Framing, JsonArray, JsonConcat};
 
 use crate::Result;
 use crate::payload::LeadingBytes;
@@ -79,25 +79,11 @@ pub fn split_json_array(payload: &[u8]) -> Option<Vec<&[u8]>> {
         return None;
     }
 
-    let mut elements: Vec<&[u8]> = Vec::new();
-    let mut end = 0;
-    for item in sonic_rs::to_array_iter(payload) {
-        let raw = item.ok()?;
-        let bytes = raw.as_raw_str().as_bytes();
-        if bytes.first() != Some(&b'{') {
-            return None;
-        }
-        let range = payload.subslice_range(bytes)?;
-        end = range.end;
-        elements.push(&payload[range]);
-    }
-    if elements.is_empty() {
-        return None;
-    }
-    // The element iterator stops at the first closing bracket, so bytes after
-    // it keep the body whole rather than being dropped.
-    let rest = payload.get(end..)?.trim_ascii_start();
-    (rest.first() == Some(&b']') && rest[1..].trim_ascii().is_empty()).then_some(elements)
+    let records = JsonArray
+        .decode(payload, &DecodeLimits::UNBOUNDED)
+        .ok()?
+        .records;
+    (!records.is_empty() && records.iter().all(|r| r.first() == Some(&b'{'))).then_some(records)
 }
 
 /// True when the payload carries a record boundary -- a closing brace meeting

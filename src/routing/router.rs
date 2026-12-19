@@ -17,6 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use crate::config::{ExternalTopic, MetadataConfig, RoutingConfig};
+use crate::transform::extractor::get_value_path;
 
 /// Route result with destination info
 #[derive(Debug, Clone, PartialEq)]
@@ -250,7 +251,7 @@ impl Router {
         let org_field = self.org_id_field.as_deref().unwrap_or(DEFAULT_ORG_ID_FIELD);
         let mut replaced = TenantReplaced::default();
 
-        if needs_replacing(self.get_nested_field(value, org_field), true, |org| {
+        if needs_replacing(get_value_path(value, org_field), true, |org| {
             org == policy.org_id || policy.allowed_org_ids.iter().any(|a| a == org)
         }) {
             set_path(value, org_field, &policy.org_id);
@@ -259,7 +260,7 @@ impl Router {
 
         for path in &self.source_paths {
             let required = path == SOURCE_FIELD;
-            if needs_replacing(self.get_nested_field(value, path), required, |source| {
+            if needs_replacing(get_value_path(value, path), required, |source| {
                 source == policy.source || policy.allowed_sources.iter().any(|a| a == source)
             }) {
                 set_path(value, path, &policy.source);
@@ -400,28 +401,10 @@ impl Router {
         fields: &[String],
     ) -> Option<&'a str> {
         fields.iter().find_map(|field| {
-            self.get_nested_field(value, field)
+            get_value_path(value, field)
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         })
-    }
-
-    /// Get a nested field from a Value using dot notation (e.g., "`tags.event_category`")
-    ///
-    /// Fast path for simple (non-nested) field names to avoid iterator allocation.
-    #[inline]
-    fn get_nested_field<'a>(&self, value: &'a Value, path: &str) -> Option<&'a Value> {
-        // Fast path: no dot means simple field access (most common case)
-        if !path.contains('.') {
-            return value.get(path);
-        }
-
-        // Slow path: nested field access
-        let mut current = value;
-        for part in path.split('.') {
-            current = current.get(part)?;
-        }
-        Some(current)
     }
 
     /// Extract _source value from parsed JSON Value
@@ -456,7 +439,7 @@ impl Router {
     #[inline]
     pub fn extract_org_id_from_value<'a>(&self, value: &'a Value) -> Option<&'a str> {
         let field = self.org_id_field.as_ref()?;
-        let org = self.get_nested_field(value, field)?;
+        let org = get_value_path(value, field)?;
         if is_blank(org) {
             return None;
         }
