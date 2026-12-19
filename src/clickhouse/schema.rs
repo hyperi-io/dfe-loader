@@ -375,7 +375,10 @@ mod tests {
     fn test_new_sets_ttl_from_argument() {
         let cache = SchemaCache::new(42);
         assert_eq!(cache.ttl, Duration::from_secs(42));
-        assert!(cache.tables_needing_refresh().is_empty());
+        assert_eq!(
+            cache.tables_needing_refresh(),
+            [] as [std::string::String; 0]
+        );
     }
 
     #[test]

@@ -75,12 +75,10 @@ fn test_ci_config_covers_test_gating_features() {
             .any(|s| s.split(',').any(|f| f.trim() == feature))
     };
 
-    for feature in ["testcontainers"] {
-        assert!(
-            covered(feature),
-            "cargo feature '{feature}' gates test code but no .hyperi-ci.yaml \
-             feature set enables it, so those tests are compiled out of every \
-             CI run. Add \"default,{feature}\" to quality.rust.features."
-        );
-    }
+    assert!(
+        covered("testcontainers"),
+        "cargo feature 'testcontainers' gates test code but no .hyperi-ci.yaml \
+         feature set enables it, so those tests are compiled out of every CI \
+         run. Add \"default,testcontainers\" to quality.rust.features."
+    );
 }

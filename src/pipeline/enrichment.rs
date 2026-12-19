@@ -352,7 +352,6 @@ mod tests {
             asn: Some(13335),
             asn_org: Some("Cloudflare Inc".into()),
             is_private: false,
-            ..Default::default()
         };
 
         inject_geo(&mut data, &result);
