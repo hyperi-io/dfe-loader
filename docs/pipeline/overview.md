@@ -29,6 +29,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -52,6 +54,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -67,54 +70,31 @@ flowchart TB
     accTitle: L4 Detail -- Loader pipeline
     accDescr: Two stages run in order. Read and route takes message bytes, splits batched messages, parses JSON and routes each record to a table. Extract and write extracts the header and schema columns, enriches, buffers per table, then inserts and commits offsets.
 
-    subgraph pass["Loader pipeline"]
-        direction TB
-        subgraph s1["1 Read and route"]
-            direction TB
-            subgraph s1a["Read"]
-                direction LR
-                bytes(["<b>Message bytes</b>"]) --> split("<b>Split batches</b>") --> parse("<b>Parse JSON</b>")
-            end
-            subgraph s1b["Route"]
-                direction LR
-                route("<b>Route to table</b>")
-            end
-            s1a --> s1b
-        end
-        subgraph s2["2 Extract and write"]
-            direction TB
-            subgraph s2a["Extract"]
-                direction LR
-                extract("<b>Extract columns</b>") --> enrich("<b>Enrich</b>")
-            end
-            subgraph s2b["Write"]
-                direction LR
-                buffer("<b>Buffer per table</b>") --> insert(["<b>Insert and commit</b>"])
-            end
-            s2a --> s2b
-        end
-        s1 --> s2
+    subgraph s1["1 Read and route"]
+        direction LR
+        bytes(["<b>Message bytes</b>"]) --> split("<b>Split batches</b>") --> parse("<b>Parse JSON</b>") --> route("<b>Route to table</b>")
     end
+    subgraph s2["2 Extract and write"]
+        direction LR
+        extract("<b>Extract columns</b>") --> enrich("<b>Enrich</b>") --> buffer("<b>Buffer per table</b>") --> insert(["<b>Insert and commit</b>"])
+    end
+    s1 --> s2
   class bytes,split,parse,route,extract,enrich,buffer,insert part
-  class bytes,split,parse,route,extract,enrich,buffer,insert part
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style pass fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style s1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style s1a fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style s1b fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style s2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style s2a fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style s2b fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style s1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    style s2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L4 Detail -- Loader pipeline. Read each stage left to right, then down.* Up: [Pipeline](README.md).
