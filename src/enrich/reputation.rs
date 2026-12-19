@@ -3,27 +3,22 @@
 
 //! IP/Domain reputation enrichment
 //!
-//! High-performance IP reputation checking with:
+//! IP reputation checking with:
 //! - Multiple threat type detection (VPN, proxy, Tor, botnet, etc.)
-//! - Dual storage: O(1) IP hash + CIDR prefix matching
-//! - LRU caching with configurable capacity
+//! - Addresses and CIDR networks in one compiled set per threat type and source
 //! - Multi-source blocklist support with auto-download
 //! - Schema-aware output (only compute needed fields)
 //!
 //! ## Hot Path Optimizations
 //!
-//! 1. **O(1) IP lookup**: Individual IPs stored in `FxHashMap`
-//! 2. **LRU Cache**: Avoids repeated blocklist checks
-//! 3. **Prefix trie**: CIDR ranges with prefix matching
-//! 4. **Lazy loading**: Only load enabled blocklists
+//! 1. **One binary search per list**: an address and a network cost the same
+//! 2. **Lazy loading**: Only load enabled blocklists
 
-use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustc_hash::FxHashMap;
-use tracing::debug;
+use scalo::grippo::ip::{IpNetwork, IpSet};
+use tracing::{debug, warn};
 
 /// Threat type classification (low cardinality for `ClickHouse`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -284,147 +279,61 @@ impl BlocklistConfig {
     }
 }
 
-/// Cache statistics
-#[derive(Debug, Default)]
-pub struct ReputationCacheStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub size: usize,
-    pub ip_count: usize,
-    pub prefix_count: usize,
-}
-
-/// LRU cache entry
-struct CacheEntry {
-    result: ReputationResult,
-    access_order: u64,
-}
-
-/// CIDR prefix for range-based blocklists
-#[derive(Debug, Clone)]
-struct IpPrefix {
-    addr: IpAddr,
-    prefix_len: u8,
+/// The addresses and networks one threat type and source lists.
+struct ThreatList {
     threat_type: ThreatType,
     source: ThreatSource,
+    /// Each entry as `IpSet` reads it: an address, or a network in CIDR notation.
+    entries: Vec<String>,
+    /// `entries`, compiled so a lookup is one binary search.
+    set: IpSet,
 }
 
-impl IpPrefix {
-    /// Check if an IP address is contained in this prefix
-    fn contains(&self, addr: &IpAddr) -> bool {
-        match (self.addr, addr) {
-            (IpAddr::V4(prefix), IpAddr::V4(target)) => {
-                if self.prefix_len == 0 {
-                    return true;
-                }
-                if self.prefix_len >= 32 {
-                    return prefix == *target;
-                }
-                let mask = !0u32 << (32 - self.prefix_len);
-                (u32::from(prefix) & mask) == (u32::from(*target) & mask)
-            }
-            (IpAddr::V6(prefix), IpAddr::V6(target)) => {
-                if self.prefix_len == 0 {
-                    return true;
-                }
-                if self.prefix_len >= 128 {
-                    return prefix == *target;
-                }
-                let prefix_bits = u128::from(prefix);
-                let target_bits = u128::from(*target);
-                let mask = !0u128 << (128 - self.prefix_len);
-                (prefix_bits & mask) == (target_bits & mask)
-            }
-            _ => false, // IPv4/IPv6 mismatch
-        }
-    }
-}
-
-/// IP source info for audit trail
-#[derive(Debug, Clone)]
-struct IpSourceInfo {
-    threat_type: ThreatType,
-    source: ThreatSource,
-}
-
-/// IP Reputation enricher with multi-layer blocklist support
+/// IP reputation enricher over blocklists, one [`IpSet`] per threat type and source.
+///
+/// An IPv4-mapped IPv6 address reads as the IPv4 address it carries, so an
+/// IPv4 entry also lists `::ffff:` form of its addresses.
 pub struct ReputationEnricher {
-    /// IP sets for different threat types (O(1) lookup)
-    ip_threats: RwLock<FxHashMap<IpAddr, Vec<IpSourceInfo>>>,
-
-    /// CIDR prefix sets (for range-based blocklists)
-    prefixes: RwLock<Vec<IpPrefix>>,
-
-    /// LRU cache for results
-    cache: RwLock<FxHashMap<String, CacheEntry>>,
-    /// Maximum cache entries
-    cache_capacity: usize,
-    /// Access counter for LRU ordering
-    access_counter: AtomicU64,
-
-    /// Metrics
-    cache_hits: AtomicU64,
-    cache_misses: AtomicU64,
-    lookups: AtomicU64,
+    lists: Vec<ThreatList>,
 }
 
 impl ReputationEnricher {
     /// Create a new reputation enricher
     pub fn new() -> Self {
-        Self {
-            ip_threats: RwLock::new(FxHashMap::default()),
-            prefixes: RwLock::new(Vec::new()),
-            cache: RwLock::new(FxHashMap::default()),
-            cache_capacity: 100_000,
-            access_counter: AtomicU64::new(0),
-            cache_hits: AtomicU64::new(0),
-            cache_misses: AtomicU64::new(0),
-            lookups: AtomicU64::new(0),
-        }
-    }
-
-    /// Create enricher with specified cache capacity
-    #[must_use]
-    pub fn with_cache_capacity(mut self, capacity: usize) -> Self {
-        self.cache_capacity = capacity;
-        self
+        Self { lists: Vec::new() }
     }
 
     /// Add a single IP to the blocklist
-    pub fn add_ip(&self, ip: IpAddr, threat_type: ThreatType, source: ThreatSource) {
-        let mut threats = self.ip_threats.write();
-        let info = IpSourceInfo {
-            threat_type,
-            source,
-        };
-        threats.entry(ip).or_default().push(info);
+    pub fn add_ip(&mut self, ip: IpAddr, threat_type: ThreatType, source: ThreatSource) {
+        self.extend(threat_type, source, vec![ip.to_string()]);
     }
 
-    /// Add a CIDR prefix to the blocklist
+    /// Add a CIDR prefix to the blocklist.
+    ///
+    /// A prefix length past the family's width, or one on an IPv4-mapped IPv6
+    /// address, is skipped with a warning.
     pub fn add_prefix(
-        &self,
+        &mut self,
         addr: IpAddr,
         prefix_len: u8,
         threat_type: ThreatType,
         source: ThreatSource,
     ) {
-        let mut prefixes = self.prefixes.write();
-        prefixes.push(IpPrefix {
-            addr,
-            prefix_len,
-            threat_type,
-            source,
-        });
+        let line = format!("{addr}/{prefix_len}");
+        match network_entry(&line) {
+            Ok(entry) => self.extend(threat_type, source, vec![entry]),
+            Err(reason) => warn!(entry = %line, reason, "Skipped a blocklist network"),
+        }
     }
 
     /// Load IPs from a plain text list (one IP or CIDR per line)
     pub fn load_plain_list(
-        &self,
+        &mut self,
         content: &str,
         threat_type: ThreatType,
         source: ThreatSource,
     ) -> usize {
-        let mut count = 0;
+        let mut entries = Vec::new();
 
         for line in content.lines() {
             let line = line.trim();
@@ -434,103 +343,76 @@ impl ReputationEnricher {
                 continue;
             }
 
-            // Handle CIDR notation
-            if let Some((addr_str, prefix_str)) = line.split_once('/') {
-                if let (Ok(addr), Ok(prefix_len)) =
-                    (addr_str.parse::<IpAddr>(), prefix_str.parse::<u8>())
-                {
-                    self.add_prefix(addr, prefix_len, threat_type, source);
-                    count += 1;
+            if line.contains('/') {
+                match network_entry(line) {
+                    Ok(entry) => entries.push(entry),
+                    Err(reason) => warn!(entry = %line, reason, "Skipped a blocklist network"),
                 }
-                continue;
-            }
-
-            // Parse single IP
-            if let Ok(addr) = line.parse::<IpAddr>() {
-                self.add_ip(addr, threat_type, source);
-                count += 1;
+            } else if let Ok(addr) = line.parse::<IpAddr>() {
+                entries.push(addr.to_string());
             }
         }
 
+        let count = entries.len();
+        self.extend(threat_type, source, entries);
         debug!(count, source = ?source, threat_type = ?threat_type, "Loaded IPs from blocklist");
         count
     }
 
-    /// Check if any blocklists are loaded
-    pub fn is_available(&self) -> bool {
-        let threats = self.ip_threats.read();
-        let prefixes = self.prefixes.read();
-        !threats.is_empty() || !prefixes.is_empty()
+    /// Add `new` to the list for `threat_type` and `source`, creating it when absent.
+    fn extend(&mut self, threat_type: ThreatType, source: ThreatSource, new: Vec<String>) {
+        if new.is_empty() {
+            return;
+        }
+        let at = self
+            .lists
+            .iter()
+            .position(|list| list.threat_type == threat_type && list.source == source);
+        let mut entries = at.map_or_else(Vec::new, |at| self.lists[at].entries.clone());
+        entries.extend(new);
+        // Every entry passed `network_entry` or parsed as an address, so this builds.
+        match IpSet::new(&entries) {
+            Ok(set) => {
+                let list = ThreatList {
+                    threat_type,
+                    source,
+                    entries,
+                    set,
+                };
+                match at {
+                    Some(at) => self.lists[at] = list,
+                    None => self.lists.push(list),
+                }
+            }
+            Err(error) => warn!(%error, "Blocklist not applied"),
+        }
     }
 
-    /// Get cache and blocklist statistics
-    pub fn stats(&self) -> ReputationCacheStats {
-        let cache = self.cache.read();
-        let threats = self.ip_threats.read();
-        let prefixes = self.prefixes.read();
-
-        ReputationCacheStats {
-            hits: self.cache_hits.load(Ordering::Relaxed),
-            misses: self.cache_misses.load(Ordering::Relaxed),
-            size: cache.len(),
-            ip_count: threats.len(),
-            prefix_count: prefixes.len(),
-        }
+    /// Check if any blocklists are loaded
+    pub fn is_available(&self) -> bool {
+        !self.lists.is_empty()
     }
 
     /// Look up reputation for an IP address
     pub fn lookup(&self, ip: &str) -> Option<ReputationResult> {
-        self.lookups.fetch_add(1, Ordering::Relaxed);
-
-        // Fast path: check cache first
-        if let Some(result) = self.cache_get(ip) {
-            return Some(result);
-        }
-
-        // Parse IP address
-        let addr: IpAddr = if let Ok(a) = ip.parse() {
-            a
-        } else {
+        let Ok(addr) = ip.parse::<IpAddr>() else {
             debug!(ip = %ip, "Invalid IP address for reputation lookup");
             return None;
         };
-
-        self.cache_misses.fetch_add(1, Ordering::Relaxed);
-        let result = self.lookup_addr(&addr);
-
-        // Cache result
-        self.cache_put(ip.to_string(), result.clone());
-
-        Some(result)
+        Some(self.lookup_addr(addr))
     }
 
     /// Perform actual blocklist lookup
-    fn lookup_addr(&self, addr: &IpAddr) -> ReputationResult {
+    fn lookup_addr(&self, addr: IpAddr) -> ReputationResult {
         let mut result = ReputationResult::default();
         let mut types_seen = HashSet::new();
         let mut sources_seen = HashSet::new();
 
-        // Check IP sets (O(1) lookup)
-        {
-            let threats = self.ip_threats.read();
-            if let Some(infos) = threats.get(addr) {
-                for info in infos {
-                    self.apply_threat(&mut result, info.threat_type, info.source);
-                    types_seen.insert(info.threat_type);
-                    sources_seen.insert(info.source);
-                }
-            }
-        }
-
-        // Check CIDR prefixes (O(N) but necessary for ranges)
-        {
-            let prefixes = self.prefixes.read();
-            for prefix in prefixes.iter() {
-                if prefix.contains(addr) {
-                    self.apply_threat(&mut result, prefix.threat_type, prefix.source);
-                    types_seen.insert(prefix.threat_type);
-                    sources_seen.insert(prefix.source);
-                }
+        for list in &self.lists {
+            if list.set.contains(addr) {
+                self.apply_threat(&mut result, list.threat_type, list.source);
+                types_seen.insert(list.threat_type);
+                sources_seen.insert(list.source);
             }
         }
 
@@ -606,66 +488,23 @@ impl ReputationEnricher {
         }
     }
 
-    /// Cache lookup (read path)
-    fn cache_get(&self, ip: &str) -> Option<ReputationResult> {
-        let cache = self.cache.read();
-        if let Some(entry) = cache.get(ip) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            Some(entry.result.clone())
-        } else {
-            None
-        }
+    /// Clear all blocklists
+    pub fn clear(&mut self) {
+        self.lists.clear();
     }
+}
 
-    /// Cache insert with LRU eviction (write path)
-    fn cache_put(&self, ip: String, result: ReputationResult) {
-        // A capacity of 0 caches nothing.
-        if self.cache_capacity == 0 {
-            return;
-        }
-        let mut cache = self.cache.write();
-
-        // LRU eviction: remove the oldest quarter at capacity, and at least
-        // one, or a capacity below 4 evicts nothing and grows without bound.
-        if cache.len() >= self.cache_capacity {
-            self.evict_lru(&mut cache, (self.cache_capacity / 4).max(1));
-        }
-
-        let order = self.access_counter.fetch_add(1, Ordering::Relaxed);
-        cache.insert(
-            ip,
-            CacheEntry {
-                result,
-                access_order: order,
-            },
-        );
+/// A blocklist line holding `/` as one network entry, or why it is not one.
+///
+/// `IpSet` refuses a prefix length on an IPv4-mapped IPv6 address, and stops
+/// at the first entry it refuses, so a line it would refuse is skipped here.
+fn network_entry(line: &str) -> Result<String, &'static str> {
+    let network =
+        IpNetwork::parse(line.as_bytes()).map_err(|_| "not an address and prefix length")?;
+    if matches!(network.addr(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
+        return Err("a prefix length on an IPv4-mapped IPv6 address");
     }
-
-    /// Evict oldest N entries from cache
-    fn evict_lru(&self, cache: &mut FxHashMap<String, CacheEntry>, count: usize) {
-        if cache.is_empty() || count == 0 {
-            return;
-        }
-
-        // Collect entries sorted by access order
-        let mut entries: Vec<_> = cache
-            .iter()
-            .map(|(k, v)| (k.clone(), v.access_order))
-            .collect();
-        entries.sort_by_key(|(_, order)| *order);
-
-        // Remove oldest entries
-        for (key, _) in entries.into_iter().take(count) {
-            cache.remove(&key);
-        }
-    }
-
-    /// Clear all blocklists and cache
-    pub fn clear(&self) {
-        self.ip_threats.write().clear();
-        self.prefixes.write().clear();
-        self.cache.write().clear();
-    }
+    Ok(line.to_string())
 }
 
 impl Default for ReputationEnricher {
@@ -690,7 +529,7 @@ mod tests {
 
     #[test]
     fn test_add_ip() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
         enricher.add_ip(ip, ThreatType::Tor, ThreatSource::TorProject);
@@ -706,7 +545,7 @@ mod tests {
 
     #[test]
     fn test_add_prefix() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         let ip: IpAddr = "192.168.0.0".parse().unwrap();
         enricher.add_prefix(ip, 16, ThreatType::Datacenter, ThreatSource::Custom);
@@ -722,7 +561,7 @@ mod tests {
 
     #[test]
     fn test_load_plain_list() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         let list = r"
 # Comment
@@ -741,25 +580,6 @@ mod tests {
         // Check CIDR match
         let result = enricher.lookup("10.1.2.3").unwrap();
         assert!(result.is_botnet);
-    }
-
-    #[test]
-    fn test_cache_stats() {
-        let enricher = ReputationEnricher::new();
-
-        let ip: IpAddr = "1.2.3.4".parse().unwrap();
-        enricher.add_ip(ip, ThreatType::Spam, ThreatSource::Spamhaus);
-
-        // First lookup - cache miss
-        let _ = enricher.lookup("1.2.3.4");
-
-        // Second lookup - cache hit
-        let _ = enricher.lookup("1.2.3.4");
-
-        let stats = enricher.stats();
-        assert_eq!(stats.hits, 1);
-        assert_eq!(stats.misses, 1);
-        assert_eq!(stats.ip_count, 1);
     }
 
     #[test]
@@ -786,7 +606,7 @@ mod tests {
 
     #[test]
     fn test_ip_in_both_individual_and_cidr() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         // Add 1.2.3.4 as individual IP (Tor)
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
@@ -820,7 +640,7 @@ mod tests {
 
     #[test]
     fn test_cidr_overlap_different_sizes() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         // Broader range /16 — Datacenter
         let broad: IpAddr = "10.0.0.0".parse().unwrap();
@@ -844,7 +664,7 @@ mod tests {
 
     #[test]
     fn test_cidr_no_match_outside_range() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let prefix: IpAddr = "192.168.1.0".parse().unwrap();
         enricher.add_prefix(prefix, 24, ThreatType::Spam, ThreatSource::Spamhaus);
 
@@ -859,7 +679,7 @@ mod tests {
 
     #[test]
     fn test_load_plain_list_malformed_lines() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         let list = r"
 # This is a comment
@@ -897,9 +717,21 @@ hello world
         assert!(result.is_none() || !result.unwrap().has_threat());
     }
 
+    #[test_case::test_case("10.0.0.0/33" ; "prefix past the family width")]
+    #[test_case::test_case("::ffff:10.0.0.0/104" ; "prefix on a mapped address")]
+    #[test_case::test_case("10.0.0.0/08" ; "leading zero in the prefix")]
+    fn a_network_the_set_refuses_is_skipped_and_the_rest_load(line: &str) {
+        let mut enricher = ReputationEnricher::new();
+        let list = format!("{line}\n1.2.3.4\n");
+        let count = enricher.load_plain_list(&list, ThreatType::Malware, ThreatSource::FireHol);
+        assert_eq!(count, 1, "{line} is skipped, the address loads");
+        assert!(enricher.lookup("1.2.3.4").unwrap().is_malicious);
+        assert!(!enricher.lookup("10.0.0.1").unwrap().has_threat());
+    }
+
     #[test]
     fn test_load_plain_list_semicolon_comments() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let list = "; semicolon comment\n1.1.1.1\n";
         let count = enricher.load_plain_list(list, ThreatType::Vpn, ThreatSource::Custom);
         assert_eq!(count, 1);
@@ -907,83 +739,11 @@ hello world
 
     #[test]
     fn test_load_plain_list_empty() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let list = "\n\n# only comments\n\n";
         let count = enricher.load_plain_list(list, ThreatType::Vpn, ThreatSource::Custom);
         assert_eq!(count, 0);
         assert!(!enricher.is_available());
-    }
-
-    // ========================================================================
-    // Cache eviction
-    // ========================================================================
-
-    /// `(capacity, entries held after 10 distinct lookups)`: a capacity below 4
-    /// still evicts, so the cache stays within it, and 0 caches nothing.
-    #[test]
-    fn the_cache_holds_its_capacity_however_small() {
-        for (capacity, held) in [(0, 0), (1, 1), (2, 2), (3, 3), (8, 8)] {
-            let enricher = ReputationEnricher::new().with_cache_capacity(capacity);
-            enricher.add_ip(
-                "1.1.1.1".parse().unwrap(),
-                ThreatType::Spam,
-                ThreatSource::Spamhaus,
-            );
-            for i in 0..10 {
-                let _ = enricher.lookup(&format!("203.0.113.{i}"));
-            }
-            assert_eq!(enricher.stats().size, held, "capacity {capacity}");
-        }
-    }
-
-    #[test]
-    fn test_cache_eviction_at_capacity() {
-        // Small cache capacity
-        let enricher = ReputationEnricher::new().with_cache_capacity(4);
-
-        // Add an IP to blocklist
-        let ip: IpAddr = "1.1.1.1".parse().unwrap();
-        enricher.add_ip(ip, ThreatType::Spam, ThreatSource::Spamhaus);
-
-        // Fill cache beyond capacity: lookup 5 different IPs
-        for i in 0..5 {
-            let ip_str = format!("10.0.0.{i}");
-            let _ = enricher.lookup(&ip_str);
-        }
-
-        // Cache should have been evicted (oldest 25% = 1 entry removed)
-        let stats = enricher.stats();
-        assert!(
-            stats.size <= 4,
-            "Cache size should not exceed capacity after eviction, got: {}",
-            stats.size
-        );
-    }
-
-    #[test]
-    fn test_cache_eviction_preserves_newer_entries() {
-        let enricher = ReputationEnricher::new().with_cache_capacity(4);
-
-        let ip: IpAddr = "1.1.1.1".parse().unwrap();
-        enricher.add_ip(ip, ThreatType::Tor, ThreatSource::TorProject);
-
-        // Fill cache to capacity
-        let _ = enricher.lookup("10.0.0.1"); // oldest
-        let _ = enricher.lookup("10.0.0.2");
-        let _ = enricher.lookup("10.0.0.3");
-        let _ = enricher.lookup("10.0.0.4");
-
-        // This triggers eviction (25% = 1 oldest entry removed)
-        let _ = enricher.lookup("10.0.0.5");
-
-        // Newest entry should still be cached (cache hit)
-        let hits_before = enricher.cache_hits.load(Ordering::Relaxed);
-        let _ = enricher.lookup("10.0.0.5");
-        let hits_after = enricher.cache_hits.load(Ordering::Relaxed);
-        assert!(
-            hits_after > hits_before,
-            "Newest entry should be a cache hit"
-        );
     }
 
     // ========================================================================
@@ -992,7 +752,7 @@ hello world
 
     #[test]
     fn test_ip_flagged_vpn_and_scanner_from_different_sources() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         let ip: IpAddr = "5.5.5.5".parse().unwrap();
         enricher.add_ip(ip, ThreatType::Vpn, ThreatSource::IpInfo);
@@ -1034,7 +794,7 @@ hello world
         ];
 
         for (threat_type, expected_flag) in cases {
-            let e = ReputationEnricher::new();
+            let mut e = ReputationEnricher::new();
             e.add_ip(ip, threat_type, ThreatSource::Custom);
             let result = e.lookup("9.9.9.9").unwrap();
 
@@ -1064,7 +824,7 @@ hello world
 
     #[test]
     fn test_ipv6_individual_lookup() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         let ip: IpAddr = "2001:db8::1".parse().unwrap();
         enricher.add_ip(ip, ThreatType::Tor, ThreatSource::TorProject);
@@ -1075,7 +835,7 @@ hello world
 
     #[test]
     fn test_ipv6_cidr_lookup() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         let prefix: IpAddr = "2001:db8::".parse().unwrap();
         enricher.add_prefix(prefix, 32, ThreatType::Datacenter, ThreatSource::Custom);
@@ -1091,7 +851,7 @@ hello world
 
     #[test]
     fn test_ipv6_full_form() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
 
         let ip: IpAddr = "2001:0db8:0000:0000:0000:0000:0000:0001".parse().unwrap();
         enricher.add_ip(ip, ThreatType::Botnet, ThreatSource::AbuseCh);
@@ -1102,8 +862,8 @@ hello world
     }
 
     #[test]
-    fn test_ipv4_ipv6_mismatch_cidr() {
-        let enricher = ReputationEnricher::new();
+    fn an_ipv4_network_lists_the_mapped_form_of_its_addresses() {
+        let mut enricher = ReputationEnricher::new();
 
         // IPv4 CIDR
         let prefix: IpAddr = "10.0.0.0".parse().unwrap();
@@ -1111,8 +871,10 @@ hello world
 
         // IPv6 lookup should not match IPv4 CIDR
         let result = enricher.lookup("::ffff:10.0.0.1").unwrap();
-        // The IPv4-mapped IPv6 address is parsed as V6, so CIDR V4 won't match
-        assert!(!result.is_spam, "IPv6 should not match IPv4 CIDR prefix");
+        // The mapped form is the same address, so the IPv4 network lists it
+        assert!(result.is_spam, "the mapped form of an IPv4 address matches");
+        let result = enricher.lookup("2001:db8::1").unwrap();
+        assert!(!result.is_spam, "another IPv6 address does not");
     }
 
     // ========================================================================
@@ -1238,7 +1000,7 @@ hello world
 
     #[test]
     fn test_clear_removes_all_data() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
         enricher.add_ip(ip, ThreatType::Tor, ThreatSource::TorProject);
         enricher.add_prefix(
@@ -1247,17 +1009,12 @@ hello world
             ThreatType::Spam,
             ThreatSource::Spamhaus,
         );
-        let _ = enricher.lookup("1.2.3.4"); // populate cache
 
         assert!(enricher.is_available());
 
         enricher.clear();
         assert!(!enricher.is_available());
-
-        let stats = enricher.stats();
-        assert_eq!(stats.ip_count, 0);
-        assert_eq!(stats.prefix_count, 0);
-        assert_eq!(stats.size, 0);
+        assert!(!enricher.lookup("1.2.3.4").unwrap().has_threat());
     }
 
     #[test]
@@ -1302,7 +1059,7 @@ hello world
     #[test]
     fn test_prefix_contains_full_mask_ipv4() {
         // /32 should match only the exact IP
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let exact: IpAddr = "8.8.8.8".parse().unwrap();
         enricher.add_prefix(exact, 32, ThreatType::Scanner, ThreatSource::GreyNoise);
 
@@ -1316,7 +1073,7 @@ hello world
     #[test]
     fn test_prefix_contains_zero_mask() {
         // /0 matches everything in that address family
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let any: IpAddr = "0.0.0.0".parse().unwrap();
         enricher.add_prefix(any, 0, ThreatType::Residential, ThreatSource::Custom);
 

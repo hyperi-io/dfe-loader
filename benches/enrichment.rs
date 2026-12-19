@@ -89,7 +89,7 @@ fn bench_reputation_empty(c: &mut Criterion) {
 }
 
 fn bench_reputation_cache_hit(c: &mut Criterion) {
-    let enricher = ReputationEnricher::new();
+    let mut enricher = ReputationEnricher::new();
 
     // Add some IPs to blocklist
     for ip in SAMPLE_IPS {
@@ -113,7 +113,7 @@ fn bench_reputation_cache_hit(c: &mut Criterion) {
 }
 
 fn bench_reputation_with_blocklist(c: &mut Criterion) {
-    let enricher = ReputationEnricher::new();
+    let mut enricher = ReputationEnricher::new();
 
     // Load a simulated blocklist (1000 IPs + 100 CIDR prefixes)
     for i in 0..1000u32 {
@@ -135,7 +135,7 @@ fn bench_reputation_with_blocklist(c: &mut Criterion) {
 }
 
 fn bench_reputation_prefix_match(c: &mut Criterion) {
-    let enricher = ReputationEnricher::new();
+    let mut enricher = ReputationEnricher::new();
 
     // Add prefixes that will match
     enricher.add_prefix(
@@ -238,7 +238,7 @@ fn bench_risk_from_enrichment(c: &mut Criterion) {
 
 fn bench_full_enrichment_pipeline(c: &mut Criterion) {
     let geoip = GeoIpEnricher::new();
-    let reputation = ReputationEnricher::new();
+    let mut reputation = ReputationEnricher::new();
     let risk = RiskScorer::default();
 
     // Add some blocklist entries

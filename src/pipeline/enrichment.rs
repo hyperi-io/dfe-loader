@@ -51,8 +51,7 @@ impl EnrichmentPipeline {
         };
 
         let reputation = if config.enrichment.reputation.enabled {
-            let enricher = ReputationEnricher::new()
-                .with_cache_capacity(config.enrichment.reputation.cache_capacity);
+            let mut enricher = ReputationEnricher::new();
 
             let mut loaded = 0usize;
             for path in &config.enrichment.reputation.blocklist_files {
@@ -638,7 +637,7 @@ mod tests {
     #[test]
     fn enrich_reputation_only_pipeline() {
         // Create a reputation enricher and load a known malicious IP
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         use std::net::IpAddr;
         let addr: IpAddr = "203.0.113.50".parse().expect("valid IP");
         enricher.add_ip(addr, ThreatType::Botnet, ThreatSource::AbuseCh);
@@ -665,7 +664,7 @@ mod tests {
 
     #[test]
     fn enrich_reputation_plus_risk_pipeline() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         use std::net::IpAddr;
         let addr: IpAddr = "198.51.100.99".parse().expect("valid IP");
         enricher.add_ip(addr, ThreatType::Tor, ThreatSource::TorProject);
@@ -722,7 +721,7 @@ mod tests {
     #[test]
     fn enrich_invalid_ip_string_skips_enrichment() {
         // ReputationEnricher.lookup parses the IP — "not_an_ip" returns None
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         use std::net::IpAddr;
         let addr: IpAddr = "10.0.0.1".parse().expect("valid");
         enricher.add_ip(addr, ThreatType::Scanner, ThreatSource::Custom);
@@ -955,7 +954,7 @@ mod tests {
         // GeoIP is skipped (requires MMDB files), but reputation + risk cover
         // the combined path. This test demonstrates the full pipeline with
         // both non-None reputation and risk scorer.
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         use std::net::IpAddr;
         let addr: IpAddr = "203.0.113.100".parse().expect("valid");
         enricher.add_ip(addr, ThreatType::Botnet, ThreatSource::AbuseCh);
@@ -1001,7 +1000,7 @@ mod tests {
     #[test]
     fn enrich_risk_does_not_overwrite_manually_set_risk_score() {
         // User has pre-computed a risk score — enrichment must not clobber
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         use std::net::IpAddr;
         let addr: IpAddr = "203.0.113.200".parse().expect("valid");
         enricher.add_ip(addr, ThreatType::Malware, ThreatSource::AbuseCh);
@@ -1031,7 +1030,7 @@ mod tests {
 
     #[test]
     fn enrich_second_ip_field_used_when_first_missing() {
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         use std::net::IpAddr;
         let addr: IpAddr = "10.10.10.10".parse().expect("valid");
         enricher.add_ip(addr, ThreatType::Vpn, ThreatSource::AbuseIpdb);
@@ -1058,7 +1057,7 @@ mod tests {
     #[test]
     fn enrich_empty_ip_fields_list_skips_enrichment() {
         // Configuration oversight: reputation enabled but no IP fields listed
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         use std::net::IpAddr;
         let addr: IpAddr = "1.2.3.4".parse().expect("valid");
         enricher.add_ip(addr, ThreatType::Scanner, ThreatSource::Custom);
@@ -1296,7 +1295,7 @@ mod tests {
         use crate::enrich::reputation::{ReputationEnricher, ThreatSource, ThreatType};
         use std::net::IpAddr;
 
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let addr: IpAddr = "203.0.113.5".parse().expect("ip");
         enricher.add_ip(addr, ThreatType::Proxy, ThreatSource::AbuseIpdb);
 

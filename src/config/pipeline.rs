@@ -381,6 +381,8 @@ pub struct ReputationEnrichmentConfig {
     pub enabled: bool,
 
     /// LRU cache capacity for lookup results
+    // Read by nothing: a lookup is one binary search, so no result is cached.
+    // The key stays for the single-app key round.
     pub cache_capacity: usize,
 
     /// Load blocklists from local files (plain text, one IP or CIDR per line)

@@ -93,7 +93,7 @@ risking an OOM kill mid-batch.
 
 The figure it checks is what the kernel charges the loader. That is the cgroup's `memory.current` (v1 `memory.usage_in_bytes` on an older host), else `VmRSS` from `/proc/self/status`. The cgroup figure is the one the OOM killer compares against `memory.max`, and it counts what jemalloc never sees: librdkafka's allocations, thread stacks and pages jemalloc keeps after a free. Only where neither can be read, such as a macOS dev build, does a `jemalloc` build register jemalloc's live heap instead, so the guard is not left counting only the batch engine's reservations. The `usage_source` field on the `memory guard initialised` log line names the source in force: `cgroup-v2`, `cgroup-v1` or `proc-status` on Linux, `explicit` only in that fallback.
 
-`memory.current` counts reclaimable page cache as well, such as the mmap'd MaxMind database or a file DLQ, so the brake can engage a little early. That is the safe direction.
+`memory.current` counts reclaimable page cache as well, such as a file DLQ, so the brake can engage a little early. That is the safe direction.
 
 ## Scaling
 

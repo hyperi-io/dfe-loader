@@ -1604,7 +1604,7 @@ mod tests {
         use crate::enrich::reputation::{ReputationEnricher, ThreatSource, ThreatType};
         use std::net::IpAddr;
 
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let addr: IpAddr = "192.0.2.77".parse().expect("valid IP");
         enricher.add_ip(addr, ThreatType::Tor, ThreatSource::TorProject);
 
@@ -2764,7 +2764,7 @@ mod tests {
         use crate::enrich::reputation::{ReputationEnricher, ThreatSource, ThreatType};
         use std::net::IpAddr;
 
-        let enricher = ReputationEnricher::new();
+        let mut enricher = ReputationEnricher::new();
         let addr: IpAddr = "192.0.2.77".parse().expect("valid IP");
         enricher.add_ip(addr, ThreatType::Tor, ThreatSource::TorProject);
         let mut harness = TestHarness::new();
