@@ -1029,7 +1029,6 @@ name = "dfe-loader"
 version = "1.18.2"
 dependencies = [
  "bytes",
- "cel",
  "clap",
  "clickhouse",
  "compact_str 0.10.0",

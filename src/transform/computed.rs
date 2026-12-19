@@ -20,6 +20,8 @@ use metrics::Counter;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scalo::expression::ExpressionResult;
+use scalo::grippo::expr::names;
+use scalo::grippo::path::PathStep;
 use tracing::{debug, warn};
 
 use crate::config::ComputedColumnsConfig;
@@ -222,10 +224,13 @@ impl ComputedColumnCache {
         for (destination, expr) in &exprs {
             match scalo::expression::compile(expr) {
                 Ok(expression) => {
-                    // scalo compiles only text cel's parser accepts, so this parse succeeds.
-                    if let Ok(program) = cel::Program::compile(expr) {
-                        for variable in program.references().variables() {
-                            if !inputs.iter().any(|input| input == variable) {
+                    // scalo compiled the text, so reading its names succeeds.
+                    if let Ok(read) = names(expr) {
+                        for path in &read.fields {
+                            if let Some(PathStep::Key(variable)) =
+                                path.to_steps().and_then(|steps| steps.first().copied())
+                                && !inputs.iter().any(|input| input == variable)
+                            {
                                 inputs.push(variable.to_string());
                             }
                         }
