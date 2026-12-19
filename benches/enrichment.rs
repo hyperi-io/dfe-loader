@@ -77,7 +77,7 @@ fn bench_geoip_cache_miss_no_db(c: &mut Criterion) {
 }
 
 fn bench_reputation_empty(c: &mut Criterion) {
-    let mut enricher = ReputationEnricher::new();
+    let enricher = ReputationEnricher::new();
 
     c.bench_function("reputation/empty_blocklist", |b| {
         b.iter(|| {
