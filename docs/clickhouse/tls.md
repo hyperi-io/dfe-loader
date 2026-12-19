@@ -27,6 +27,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -50,6 +52,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -64,43 +67,38 @@ config:
 flowchart TB
     accTitle: L4 Detail -- TLS trust
     accDescr: clickhouse.tls.enabled turns TLS on. The system trust store or the ca_paths files supply the CA certificates. The loader verifies the server's certificate chain and host name against them, on the clickhouse.tls profile, before it opens HTTPS or native TLS to ClickHouse.
-
-    subgraph tls["TLS to ClickHouse"]
-        direction TB
-        subgraph R1["1 Verify"]
-            direction LR
-            enabled("<b>clickhouse.tls.enabled</b>")
-            store("<b>Trust store<br/>or ca_paths</b>")
-            verify("<b>Verify chain<br/>and host name</b>")
-            enabled -->|on| verify
-            store -->|CA certs| verify
-        end
-        subgraph R2["2 Connect"]
-            direction LR
-            conn("<b>HTTPS or<br/>native TLS</b>")
-            clickhouse[("<b>ClickHouse</b>")]
-            conn --> clickhouse
-        end
-        R1 -->|verified| R2
+    subgraph R1["1 Verify"]
+        direction LR
+        enabled("<b>clickhouse.tls.enabled</b>")
+        store("<b>Trust store or ca_paths</b>")
+        verify("<b>Verify chain<br/>and host name</b>")
+        enabled -->|on| verify
+        store -->|CA certs| verify
     end
+    subgraph R2["2 Connect"]
+        direction LR
+        conn("<b>HTTPS or<br/>native TLS</b>")
+        clickhouse[("<b>ClickHouse</b>")]
+        conn --> clickhouse
+    end
+    R1 -->|verified| R2
   class enabled,verify,conn part
   class store,clickhouse store
-  class enabled,verify,conn part
-  class store,clickhouse store
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style tls fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style R1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style R2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style R1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    style R2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L4 Detail -- TLS trust. The store is the system trust store, or the `ca_paths` files with `trust: bundle`.* Up: [ClickHouse insert layer](README.md).
