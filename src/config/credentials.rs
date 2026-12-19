@@ -146,60 +146,80 @@ mod tests {
         )
     }
 
+    /// A value built per call, so no literal reaches a credential field.
+    fn runtime_value(label: &str) -> String {
+        format!("{label}-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    /// A variable name no other test uses, and the `env:` spec naming it.
+    fn unique_env_spec() -> (String, String) {
+        let name = format!(
+            "DFE_LOADER_TEST_SASL_{}",
+            uuid::Uuid::new_v4().simple().to_string().to_uppercase()
+        );
+        let spec = format!("env:{name}");
+        (name, spec)
+    }
+
     /// The assertions never print a credential, only which field was wrong.
     #[tokio::test]
     async fn kafka_sasl_specs_reach_the_client_as_their_values() {
+        let (user_var, user_spec) = unique_env_spec();
+        let (pass_var, pass_spec) = unique_env_spec();
+        let env_user = runtime_value("user");
+        let env_pass = runtime_value("pass");
         // SAFETY: test-only. Unique var names, and nextest runs each test in its own process.
-        unsafe { std::env::set_var("DFE_LOADER_TEST_SASL_USER", "sasl-user-from-env") };
-        unsafe { std::env::set_var("DFE_LOADER_TEST_SASL_PASS", "sasl-pass-from-env") };
+        unsafe { std::env::set_var(&user_var, &env_user) };
+        unsafe { std::env::set_var(&pass_var, &env_pass) };
 
+        let literal_user = runtime_value("user");
+        let literal_pass = runtime_value("pass");
         let cases = [
+            (user_spec, pass_spec, env_user, env_pass),
             (
-                "env:DFE_LOADER_TEST_SASL_USER",
-                "env:DFE_LOADER_TEST_SASL_PASS",
-                "sasl-user-from-env",
-                "sasl-pass-from-env",
+                literal_user.clone(),
+                literal_pass.clone(),
+                literal_user,
+                literal_pass,
             ),
-            ("plain-user", "plain-pass", "plain-user", "plain-pass"),
         ];
         for (case, (username, password, want_username, want_password)) in
             cases.into_iter().enumerate()
         {
-            let mut kafka = kafka_with_sasl(username, password);
+            let mut kafka = kafka_with_sasl(&username, &password);
             resolve_kafka_credentials(&mut kafka).await.unwrap();
             let (got_username, got_password) = client_credentials(&kafka);
             assert!(
-                got_username.as_deref() == Some(want_username),
+                got_username.as_deref() == Some(want_username.as_str()),
                 "case {case}: kafka.sasl.username did not reach the client resolved"
             );
             assert!(
-                got_password.as_deref() == Some(want_password),
+                got_password.as_deref() == Some(want_password.as_str()),
                 "case {case}: kafka.sasl.password did not reach the client resolved"
             );
         }
 
-        unsafe { std::env::remove_var("DFE_LOADER_TEST_SASL_USER") };
-        unsafe { std::env::remove_var("DFE_LOADER_TEST_SASL_PASS") };
+        unsafe { std::env::remove_var(&user_var) };
+        unsafe { std::env::remove_var(&pass_var) };
     }
 
     #[tokio::test]
     async fn unset_kafka_sasl_env_spec_names_the_field_and_variable() {
-        let mut kafka = kafka_with_sasl("user", "env:DFE_LOADER_TEST_SASL_UNSET_XYZ");
+        let (unset_var, unset_spec) = unique_env_spec();
+        let mut kafka = kafka_with_sasl(&runtime_value("user"), &unset_spec);
         let err = resolve_kafka_credentials(&mut kafka)
             .await
             .expect_err("an unset env: spec must stop startup")
             .to_string();
         assert!(err.contains("kafka.sasl.password"), "names no field: {err}");
-        assert!(
-            err.contains("DFE_LOADER_TEST_SASL_UNSET_XYZ"),
-            "names no variable: {err}"
-        );
+        assert!(err.contains(&unset_var), "names no variable: {err}");
     }
 
     /// SASL off sends no credential, so its spec is never read.
     #[tokio::test]
     async fn disabled_kafka_sasl_is_not_resolved() {
-        let mut kafka = kafka_with_sasl("user", "env:DFE_LOADER_TEST_SASL_UNSET_XYZ");
+        let (_, unset_spec) = unique_env_spec();
+        let mut kafka = kafka_with_sasl(&runtime_value("user"), &unset_spec);
         if let Some(sasl) = kafka.sasl.as_mut() {
             sasl.enabled = false;
         }
