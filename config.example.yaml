@@ -46,6 +46,7 @@ kafka:
 
   # SASL authentication (optional). A username or password implies enabled:true.
   # oauthbearer, aws_msk_iam and any unrecognised mechanism are startup errors.
+  # username and password take a literal value, env:VAR or file:path.
   # sasl:
   #   enabled: true
   #   mechanism: SCRAM-SHA-512  # PLAIN, SCRAM-SHA-256, SCRAM-SHA-512
@@ -77,10 +78,10 @@ clickhouse:
   hosts:
     - localhost:8123
   database: dfe
-  # username may be a literal value, env:VAR, or vault:path:key
+  # username and password take a literal value, env:VAR or file:path.
+  # vault: and aws: specs stop startup: the loader is built without scalo's
+  # secrets-vault and secrets-aws features.
   username: default
-  # password may be a literal value, env:VAR, or vault:path:key
-  # (vault: requires the `secrets` feature, which the loader does not enable today)
   password: ""
   # Protocol: "http" (default, port 8123 or 8443 with TLS) or "native" (port
   # 9000 or 9440 with TLS). insert_format json_each_row needs "http".

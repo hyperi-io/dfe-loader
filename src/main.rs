@@ -97,9 +97,12 @@ impl ServiceApp for App {
         async move {
             let mut config = config;
 
-            // Resolve env:/vault: credential specs on ClickHouse credentials before
+            // Resolve the ClickHouse and Kafka SASL credential specs before
             // anyone reads them. See src/config/credentials.rs for the spec syntax.
             dfe_loader::config::credentials::resolve_clickhouse_credentials(&mut config.clickhouse)
+                .await
+                .map_err(|e| CliError::Config(e.to_string()))?;
+            dfe_loader::config::credentials::resolve_kafka_credentials(&mut config.kafka)
                 .await
                 .map_err(|e| CliError::Config(e.to_string()))?;
 
