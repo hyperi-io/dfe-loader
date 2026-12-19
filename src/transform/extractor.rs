@@ -787,11 +787,17 @@ fn remove_split(parsed: &mut Map<String, Value>, path: &str) -> Option<Value> {
 ///
 /// The borrowing twin of `remove_path`, for a field a later column still reads.
 #[inline]
-fn get_path<'a>(parsed: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
+pub(crate) fn get_path<'a>(parsed: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
     if let Some(v) = parsed.get(path) {
         return Some(v);
     }
     get_split(parsed, path)
+}
+
+/// [`get_path`] over any JSON value, `None` unless it is an object.
+#[inline]
+pub(crate) fn get_value_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    get_path(value.as_object()?, path)
 }
 
 /// The miss path of `get_path`: descend into each object a prefix of `path` names.
