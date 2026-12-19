@@ -14,6 +14,7 @@ use dfe_loader::config::{BufferConfig, DlqConfig, RoutingConfig};
 use dfe_loader::routing::Router;
 use dfe_loader::transform::Transformer;
 
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::{create_http_test_client, drop_http_test_table};
 
 /// Test that _`org_id` field is populated from the common-header tenant
@@ -245,7 +246,7 @@ async fn test_org_id_insert_to_clickhouse() {
     ];
 
     let inserted = client
-        .insert_json_rows(&full_name, &rows, &[])
+        .insert_json_rows(&full_name, &rows)
         .await
         .expect("Failed to insert rows");
 

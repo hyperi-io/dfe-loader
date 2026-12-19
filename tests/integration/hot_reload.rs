@@ -4,7 +4,7 @@
 //! A routing edit to the mounted config file reaches a running loader with no
 //! restart, and no record is lost or written twice across the reload.
 //!
-//! Runs the real orchestrator and config watcher on the Kafka transport against
+//! Runs the real orchestrator and config reloader on the Kafka transport against
 //! Kafka and `ClickHouse` containers, editing the file while records stream.
 //!
 //! Gated behind `#[cfg(feature = "testcontainers")]`.
@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-use dfe_loader::config::{Config, ConfigWatcher, SharedConfig, WatcherConfig};
+use dfe_loader::config::{Config, SharedConfig, config_reloader};
 use dfe_loader::pipeline::Orchestrator;
 
 use super::grpc_outage::{clickhouse_address, query_client, wait_landed};
@@ -93,16 +93,12 @@ async fn a_routing_edit_applies_with_no_restart_and_loses_nothing() {
 
     // The wiring main.rs does when hot_reload.enabled is on.
     let shared = SharedConfig::new(config.clone());
-    let watcher = ConfigWatcher::new(
-        WatcherConfig {
-            config_path: path.clone(),
-            poll_interval: Duration::from_secs(config.hot_reload.poll_interval_secs),
-            debounce: Duration::from_millis(config.hot_reload.debounce_ms),
-            enabled: true,
-        },
+    let watcher = config_reloader(
+        &path,
+        Duration::from_secs(config.hot_reload.poll_interval_secs),
+        Duration::from_millis(config.hot_reload.debounce_ms),
         shared.clone(),
     )
-    .expect("config watcher")
     .start();
     let mut orchestrator = Orchestrator::new(config.clone()).with_shared_config(shared.clone());
     let shutdown = orchestrator.shutdown_token();

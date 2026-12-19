@@ -15,7 +15,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::field_mapping::{FieldMappingRule, MappingAction, RuleOrigin};
+use super::field_mapping::{FieldMappingRule, MappingAction};
 
 // ============================================================================
 // Built-in Presets (embedded at compile time)
@@ -170,7 +170,6 @@ fn load_csv_str(
                     source_fields: sources,
                     destination: dest,
                     action,
-                    origin: RuleOrigin::ExternalFile(origin.to_string()),
                 })
         })
         .collect();
@@ -215,7 +214,6 @@ fn load_yaml_str(
                 .action
                 .as_deref()
                 .map_or(default_action, MappingAction::parse),
-            origin: RuleOrigin::ExternalFile(origin.to_string()),
         })
         .collect();
 
@@ -245,7 +243,6 @@ fn load_json_str(
                 .action
                 .as_deref()
                 .map_or(default_action, MappingAction::parse),
-            origin: RuleOrigin::ExternalFile(origin.to_string()),
         })
         .collect();
 

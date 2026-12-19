@@ -21,11 +21,13 @@ use std::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scalo::backoff::{Backoff, Delays};
 use scalo::dlq::DlqEntry;
-use scalo::sink_stack::SinkStackConfig;
 use scalo::transport::KafkaToken;
 use tokio::time::Instant;
 
 use crate::buffer::{FlushBatch, KafkaOffset, Purged};
+
+/// First wait before a held row's insert is attempted again.
+const HOLD_RETRY_BASE: Duration = Duration::from_millis(100);
 
 /// A DLQ entry, with the token `recv` handed out with the Kafka record it
 /// came from, which its offset commits with once the DLQ holds it.
@@ -157,12 +159,8 @@ fn lowest_per_partition<'a>(
 impl Unsettled {
     /// An empty hold whose attempts are never further apart than `max_delay`.
     pub(crate) fn new(max_delay: Duration) -> Self {
-        let config = SinkStackConfig {
-            max_backoff_ms: u64::try_from(max_delay.as_millis()).unwrap_or(u64::MAX),
-            ..SinkStackConfig::default()
-        };
         // A held row has no other copy, so the schedule never runs out.
-        let backoff = config.backoff();
+        let backoff = Backoff::new(HOLD_RETRY_BASE, max_delay);
         Self {
             batches: Vec::new(),
             first_held: FxHashMap::default(),

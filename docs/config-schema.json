@@ -23,9 +23,7 @@
         "sasl": null,
         "tls": null,
         "allow_insecure_transport": false,
-        "librdkafka_overrides": {
-          "statistics.interval.ms": "5000"
-        },
+        "librdkafka_overrides": {},
         "acknowledgements": {
           "enabled": true
         }
@@ -512,9 +510,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "default": {
-            "statistics.interval.ms": "5000"
-          }
+          "default": {}
         },
         "acknowledgements": {
           "description": "`enabled: true` (the default) commits an offset only once its row is in\n`ClickHouse` or the DLQ, so a crash re-delivers it. `enabled: false`\ncommits each batch as it is received: a crash or a failed insert loses\nwhat was committed.",
@@ -1536,12 +1532,12 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Enable scaling pressure calculation.",
+          "description": "Enable scaling pressure calculation. scalo's scaling engine reads this\nfrom the `scaling` section itself.",
           "type": "boolean",
           "default": true
         },
         "memory_gate_threshold": {
-          "description": "Memory usage ratio (0.0-1.0) that forces `scaling_pressure` to 100.",
+          "description": "Memory usage ratio (0.0-1.0) that forces `scaling_pressure` to 100.\nscalo's scaling engine reads this from the `scaling` section itself.",
           "type": "number",
           "format": "double",
           "default": 0.8

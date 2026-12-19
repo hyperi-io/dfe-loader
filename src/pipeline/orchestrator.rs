@@ -88,7 +88,6 @@ pub struct Orchestrator {
     /// intake brakes under memory pressure. `None` when self-regulation is
     /// disabled (`self_regulation.enabled = false`).
     governor: Option<SelfRegulationGovernor>,
-    worker_pool: Option<Arc<scalo::worker::AdaptiveWorkerPool>>,
     batch_engine: Option<Arc<scalo::worker::BatchEngine>>,
     /// ClickHouse sink-health latch driving `set_circuit_open`, derived from
     /// insert outcomes. Set when a whole flush cycle fails with zero successful
@@ -184,7 +183,6 @@ impl Orchestrator {
             scaling: None,
             memory_guard,
             governor: None,
-            worker_pool: None,
             batch_engine: None,
             sink_circuit_open: false,
             dead_letters: Vec::new(),
@@ -198,33 +196,11 @@ impl Orchestrator {
 
     /// Create a new orchestrator with config and metrics.
     ///
-    /// Builds a stand-alone memory guard as a test/default fallback. In
-    /// production the runtime's shared guard is injected via
-    /// [`with_memory_guard`](Self::with_memory_guard).
+    /// The memory guard is the stand-alone fallback of [`new`](Self::new).
     pub fn with_metrics(config: Config, metrics: Metrics) -> Self {
-        let memory_guard = Arc::new(MemoryGuard::new(memory_guard_config(&config)));
-        let unsettled = unsettled_for(&config);
-        Self {
-            unsettled,
-            dlq_load: config.dlq_load.clone(),
-            config,
-            shared_config: None,
-            shutdown: CancellationToken::new(),
-            stats: PipelineStats::default(),
-            metrics: Some(metrics),
-            scaling: None,
-            memory_guard,
-            governor: None,
-            worker_pool: None,
-            batch_engine: None,
-            sink_circuit_open: false,
-            dead_letters: Vec::new(),
-            dlq_placed: Vec::new(),
-            acks: AckLedger::default(),
-            holds_answers: false,
-            commits_at_receipt: false,
-            leases: Leases::default(),
-        }
+        let mut orchestrator = Self::new(config);
+        orchestrator.metrics = Some(metrics);
+        orchestrator
     }
 
     /// Set shared config for hot-reload support
@@ -238,13 +214,6 @@ impl Orchestrator {
     #[must_use]
     pub fn with_scaling(mut self, scaling: Arc<ScalingPressure>) -> Self {
         self.scaling = Some(scaling);
-        self
-    }
-
-    /// Set the adaptive worker pool for parallel message processing.
-    #[must_use]
-    pub fn with_worker_pool(mut self, pool: Arc<scalo::worker::AdaptiveWorkerPool>) -> Self {
-        self.worker_pool = Some(pool);
         self
     }
 
@@ -278,9 +247,16 @@ impl Orchestrator {
         self
     }
 
-    /// Access the memory guard (for worker pool integration in main.rs).
+    /// Access the memory guard.
     pub fn memory_guard(&self) -> &Arc<MemoryGuard> {
         &self.memory_guard
+    }
+
+    /// Stop when `shutdown` is cancelled, the runtime's token in production.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     /// Get the shutdown token for external shutdown requests
@@ -980,8 +956,7 @@ impl Orchestrator {
                             let mut fresh = fan.messages;
                             // Before the guard, so the bytes admitted are the
                             // bytes a parsed record later releases.
-                            let pool = self.batch_engine.as_ref().map(|e| e.pool())
-                                .or(self.worker_pool.as_ref());
+                            let pool = self.batch_engine.as_ref().map(|e| e.pool());
                             let parsed = stages.autoparsers.apply(&mut fresh, pool.map(Arc::as_ref));
                             if let Some(ref m) = self.metrics
                                 && !parsed.is_empty()
@@ -1105,11 +1080,9 @@ impl Orchestrator {
                                 default_table: &stages.default_table,
                             };
 
-                            // Process batch — engine pool preferred, then worker pool,
-                            // then sequential. Pre-route indices filter which messages
+                            // Process batch on the engine's pool, else sequentially. Pre-route indices filter which messages
                             // get processed (filtered/DLQ'd messages are skipped).
-                            let pool = self.batch_engine.as_ref().map(|e| e.pool())
-                                .or(self.worker_pool.as_ref());
+                            let pool = self.batch_engine.as_ref().map(|e| e.pool());
 
                             let results: Vec<crate::Result<super::types::ProcessedMessage>> =
                                 match (&pre_route_filtered, pool) {
@@ -2610,11 +2583,17 @@ fn collect_pre_warm_tables(routing: &crate::config::RoutingConfig) -> Vec<String
     tables
 }
 
+/// First wait between pre-warm rounds.
+const PRE_WARM_RETRY_BASE: Duration = Duration::from_millis(500);
+
+/// Longest wait between pre-warm rounds.
+const PRE_WARM_RETRY_MAX: Duration = Duration::from_secs(8);
+
 /// Bounded-backoff retry over still-failing tables.
 ///
 /// `warm` is invoked per round with the tables still needing a schema and
-/// returns per-table success. Backoff between rounds: 500ms, 1s, 2s, 4s, 8s,
-/// then 8s capped. Selects on `shutdown` so it never delays process exit.
+/// returns per-table success. Backoff between rounds: 500 ms doubling to 8 s,
+/// +/-20%. Selects on `shutdown` so it never delays process exit.
 /// A `budget` of 0 means a single attempt with no retry.
 pub(crate) async fn pre_warm_with_retry<F, Fut>(
     mut warm: F,
@@ -2631,8 +2610,7 @@ where
     let deadline = Instant::now() + budget;
     let mut report = PreWarmReport::default();
     let mut to_warm = initial_tables;
-    let backoff_steps = [500u64, 1000, 2000, 4000, 8000];
-    let mut backoff_idx: usize = 0;
+    let mut waits = scalo::backoff::Backoff::new(PRE_WARM_RETRY_BASE, PRE_WARM_RETRY_MAX).delays();
 
     loop {
         if shutdown.is_cancelled() {
@@ -2661,15 +2639,15 @@ where
             return report;
         }
 
-        let sleep_ms = backoff_steps[backoff_idx.min(backoff_steps.len() - 1)];
-        backoff_idx = backoff_idx.saturating_add(1);
+        // `delays()` is endless, so the fallback never runs.
+        let wait = waits.next().unwrap_or(PRE_WARM_RETRY_MAX);
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
                 report.failed = still_failing;
                 return report;
             }
-            () = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+            () = tokio::time::sleep(wait) => {}
         }
         to_warm = still_failing;
     }
@@ -3330,17 +3308,11 @@ enum Placement {
 
 /// The waits between DLQ write attempts: 100 ms doubling to 1 s, +/-20%.
 fn dlq_retry_schedule() -> scalo::backoff::Delays {
-    scalo::sink_stack::SinkStackConfig {
-        min_backoff_ms: 100,
-        max_backoff_ms: DLQ_RETRY_MAX_MS,
-        ..scalo::sink_stack::SinkStackConfig::default()
-    }
-    .backoff()
-    .delays()
+    scalo::backoff::Backoff::new(Duration::from_millis(100), DLQ_RETRY_MAX).delays()
 }
 
 /// Longest wait between DLQ write attempts.
-const DLQ_RETRY_MAX_MS: u64 = 1_000;
+const DLQ_RETRY_MAX: Duration = Duration::from_secs(1);
 
 /// Write every dead letter to the DLQ as one batch and prove it written,
 /// retrying a refused write with backoff until it lands, the DLQ closes,
@@ -3392,9 +3364,7 @@ async fn place_dead_letters(
             warn!(rows = dead_letters.len(), error = %error, "DLQ refused dead letters, retrying with backoff");
         }
         // `delays()` is endless, so the fallback never runs.
-        let wait = schedule
-            .next()
-            .unwrap_or(Duration::from_millis(DLQ_RETRY_MAX_MS));
+        let wait = schedule.next().unwrap_or(DLQ_RETRY_MAX);
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return Placement::GaveUp(format!("{error}, and the loader is stopping")),

@@ -73,4 +73,3 @@ mod schema_pending_e2e;
 mod shared_services;
 #[cfg(feature = "testcontainers")]
 mod tenancy;
-mod transport;

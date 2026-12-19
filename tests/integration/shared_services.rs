@@ -27,6 +27,7 @@ use dfe_loader::clickhouse::{ClickHouseQueryClient, Inserter, InserterConfig};
 use dfe_loader::config::{KafkaConfig, RoutingConfig, SaslConfig, TlsConfig};
 use dfe_loader::kafka::TransportAdapter;
 
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::{
     CLICKHOUSE_HTTP_PORT, CLICKHOUSE_HTTPS_PORT, CLICKHOUSE_NATIVE_PORT,
     CLICKHOUSE_NATIVE_TLS_PORT, SUITE, shared_clickhouse, shared_clickhouse_ca, shared_kafka,

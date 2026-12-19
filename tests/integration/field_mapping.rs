@@ -16,7 +16,7 @@ use dfe_loader::column_meta::{ColumnDirectivesConfig, ColumnMetaCache};
 use dfe_loader::config::{FieldMappingConfig, FieldMappingOverride};
 use dfe_loader::transform::remap_loader::load_builtin;
 use dfe_loader::transform::{
-    BuiltinPreset, FieldMappingCache, FieldMappingRule, MappingAction, MappingBuilder, RuleOrigin,
+    BuiltinPreset, FieldMappingCache, FieldMappingRule, MappingAction, MappingBuilder,
     TableFieldMapping,
 };
 
@@ -57,7 +57,6 @@ fn rename_rule(sources: &[&str], destination: &str) -> FieldMappingRule {
             .collect(),
         destination: destination.to_string(),
         action: MappingAction::Rename,
-        origin: RuleOrigin::Builtin("test".to_string()),
     }
 }
 
@@ -70,7 +69,6 @@ fn copy_rule(sources: &[&str], destination: &str) -> FieldMappingRule {
             .collect(),
         destination: destination.to_string(),
         action: MappingAction::Copy,
-        origin: RuleOrigin::Builtin("test".to_string()),
     }
 }
 
@@ -339,7 +337,6 @@ fn test_builder_column_comment_overrides_builtin() {
         vec!["custom_source_field"],
         "column comment should override builtin rule"
     );
-    assert_eq!(rule.origin, RuleOrigin::ColumnComment);
 }
 
 #[test]

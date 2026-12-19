@@ -352,15 +352,6 @@ impl Router {
         (table != self.default_table).then_some(source)
     }
 
-    /// Whether the topic is a source's own topic rather than the landing topic.
-    ///
-    /// A source topic names a table of its own, so a record from one arriving
-    /// without a routing field is routed by topic rather than to the default.
-    #[inline]
-    pub fn is_source_topic(&self, topic: &str) -> bool {
-        self.source_topic_name(topic).is_some()
-    }
-
     /// Build `RouteResult` from db and table strings
     ///
     /// Uses pre-allocated String with exact capacity to avoid format!() overhead.
@@ -433,20 +424,6 @@ impl Router {
         Some(current)
     }
 
-    /// Route with a pre-extracted source value
-    ///
-    /// Looks up the source value in `source_to_table` for a name mapping,
-    /// falling back to using the source value directly as the table name.
-    pub fn route_source(&self, source: &str) -> RouteResult {
-        let table = if let Some(mapped) = self.source_to_table.get(source) {
-            mapped.as_str()
-        } else {
-            source
-        };
-
-        RouteResult::Table(build_db_table_string(&self.default_db, table))
-    }
-
     /// Extract _source value from parsed JSON Value
     ///
     /// Checks `source_fields` in order (first match wins), skipping a null or
@@ -491,11 +468,6 @@ impl Router {
     pub fn org_id_or_default<'a>(&'a self, value: &'a Value) -> &'a str {
         self.extract_org_id_from_value(value)
             .unwrap_or(&self.default_org_id)
-    }
-
-    /// Get the configured `org_id` field name (if any)
-    pub fn org_id_field(&self) -> Option<&str> {
-        self.org_id_field.as_deref()
     }
 
     /// The tenant a record that carries none lands in.
@@ -730,23 +702,6 @@ mod tests {
             let expected = RouteResult::Table("shared_default.auth".to_string());
             assert_eq!(router.route_value(&value), expected, "{value}");
         }
-    }
-
-    #[test]
-    fn test_route_source() {
-        let router = Router::new(&test_config());
-
-        // "auth" is mapped to "events_auth" in source_to_table
-        assert_eq!(
-            router.route_source("auth"),
-            RouteResult::Table("dfe.events_auth".to_string())
-        );
-
-        // Unmapped source value is used as the table name directly
-        assert_eq!(
-            router.route_source("network"),
-            RouteResult::Table("dfe.network".to_string())
-        );
     }
 
     #[test]
@@ -1079,12 +1034,12 @@ mod tests {
         let router = Router::new(&test_config());
 
         // Suffix stripped, name is not the default table.
-        assert!(router.is_source_topic("elastic_load"));
-        assert!(router.is_source_topic("auth_land"));
+        assert!(router.source_topic_name("elastic_load").is_some());
+        assert!(router.source_topic_name("auth_land").is_some());
         // The landing topic derives the default table itself.
-        assert!(!router.is_source_topic("main_land"));
+        assert!(router.source_topic_name("main_land").is_none());
         // No suffix to strip, and the whole name is the default table.
-        assert!(!router.is_source_topic("main"));
+        assert!(router.source_topic_name("main").is_none());
     }
 
     #[test]
@@ -1095,7 +1050,7 @@ mod tests {
             .insert("legacy".to_string(), "main".to_string());
         let router = Router::new(&config);
 
-        assert!(!router.is_source_topic("legacy_load"));
+        assert!(router.source_topic_name("legacy_load").is_none());
     }
 
     // ---- routing a record by its source topic (#184) ----

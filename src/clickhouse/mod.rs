@@ -12,7 +12,7 @@
 //! `ClickHouse` client abstraction.
 //!
 //! Uses two [`ChClient`]s, HTTP or native as `clickhouse.protocol` selects:
-//! - `ClickHouseQueryClient` wraps one for DDL, schema queries, and health checks
+//! - `ClickHouseQueryClient` wraps one for DDL, schema queries, and the access probe
 //! - `Inserter` uses another for all data inserts (`RowBinary` via `DynamicInsert`,
 //!   `JSONEachRow` via `InsertFormatted`)
 //!
@@ -45,4 +45,4 @@ pub use types::{ColumnInfo, ParsedType, TableSchema};
 
 // Export resilience modules
 pub use inserter::{BatchDisposition, FailedRow, InsertResult, Inserter, InserterConfig};
-pub use schema::{SchemaCache, SchemaCacheConfig, SchemaCacheStats, SharedSchemaCache};
+pub use schema::{SchemaCache, SchemaCacheConfig, SharedSchemaCache};

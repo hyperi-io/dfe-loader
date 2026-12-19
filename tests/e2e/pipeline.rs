@@ -27,7 +27,7 @@ async fn test_transform_pipeline_unit() {
         "timestamp": "2024-01-15T10:30:00Z"
     });
 
-    let result = transformer.transform(input);
+    let result = transformer.transform_with_raw(input, None, None);
     assert!(result.is_ok());
 
     let output = result.unwrap();

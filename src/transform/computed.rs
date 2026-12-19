@@ -48,17 +48,6 @@ impl StageCounter {
     }
 }
 
-/// Origin of a computed column definition (for precedence).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComputedOrigin {
-    /// From `ClickHouse` column COMMENT `@computed:` directive (lowest)
-    ColumnComment,
-    /// From config global `computed_columns.columns` section
-    ConfigGlobal,
-    /// From config per-table `computed_columns.overrides."db.table"` (highest)
-    ConfigOverride,
-}
-
 /// A single compiled computed column.
 #[derive(Debug)]
 struct CompiledColumn {
@@ -66,8 +55,6 @@ struct CompiledColumn {
     destination: String,
     /// Pre-compiled CEL expression
     expression: scalo::expression::Expression,
-    /// Origin for precedence resolution
-    _origin: ComputedOrigin,
     /// Failures evaluating the expression.
     eval_failures: StageCounter,
     /// Set at the first failure, so later ones cost one load instead of a lock.
@@ -178,12 +165,6 @@ impl ComputedColumnCache {
         }
     }
 
-    /// Check whether any computed columns are configured (config or pending).
-    #[must_use]
-    pub fn has_config(&self) -> bool {
-        !self.config.columns.is_empty() || !self.config.overrides.is_empty()
-    }
-
     /// Get pre-compiled computed columns for a table.
     #[must_use]
     pub fn get(&self, table: &str) -> Option<&TableComputedColumns> {
@@ -252,7 +233,6 @@ impl ComputedColumnCache {
                     columns.push(CompiledColumn {
                         destination: destination.clone(),
                         expression,
-                        _origin: ComputedOrigin::ColumnComment,
                         eval_failures: StageCounter::new(table, destination, "eval"),
                         logged: AtomicBool::new(false),
                     });
@@ -288,61 +268,6 @@ impl ComputedColumnCache {
 }
 
 // ============================================================================
-// Directive Parser
-// ============================================================================
-
-/// Parse a `@computed:` directive from a `ClickHouse` column COMMENT.
-///
-/// Returns the CEL expression string if found.
-///
-/// Multiple directives can coexist in one comment, separated by `|`:
-/// ```text
-/// @renamed: first(src/source) | @computed: value + "_processed"
-/// ```
-///
-/// # Examples
-///
-/// ```
-/// use dfe_loader::transform::computed::parse_computed_directive;
-///
-/// assert_eq!(
-///     parse_computed_directive(r#"@computed: risk_score > 80 ? "high" : "low""#),
-///     Some(r#"risk_score > 80 ? "high" : "low""#.to_string())
-/// );
-///
-/// assert_eq!(
-///     parse_computed_directive("@renamed: src_ip | @computed: value + \"_enriched\""),
-///     Some("value + \"_enriched\"".to_string())
-/// );
-///
-/// assert_eq!(parse_computed_directive("some other comment"), None);
-/// ```
-pub fn parse_computed_directive(comment: &str) -> Option<String> {
-    let prefix = "@computed:";
-    let idx = comment.find(prefix)?;
-    let rest = comment[idx + prefix.len()..].trim();
-
-    if rest.is_empty() {
-        return None;
-    }
-
-    // Take until pipe-preceded-by-space or end of string.
-    // We need to be careful not to split on `||` (logical OR in CEL).
-    // Pipe delimiter for directives is ` | ` (space-pipe-space).
-    let expr = if let Some(pipe_idx) = rest.find(" | ") {
-        rest[..pipe_idx].trim()
-    } else {
-        rest.trim()
-    };
-
-    if expr.is_empty() {
-        None
-    } else {
-        Some(expr.to_string())
-    }
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
@@ -352,77 +277,8 @@ mod tests {
     use crate::column_meta::{ColumnDirectives, ColumnDirectivesConfig, ColumnMetaCache};
 
     // ========================================================================
-    // parse_computed_directive tests
-    // ========================================================================
-
-    #[test]
-    fn test_parse_computed_simple() {
-        assert_eq!(
-            parse_computed_directive(r#"@computed: risk_score > 80 ? "high" : "low""#),
-            Some(r#"risk_score > 80 ? "high" : "low""#.to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_computed_with_pipe_delimiter() {
-        assert_eq!(
-            parse_computed_directive(r#"@renamed: src_ip | @computed: value + "_enriched""#),
-            Some(r#"value + "_enriched""#.to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_computed_preserves_logical_or() {
-        // `||` in CEL should NOT be treated as a pipe delimiter
-        assert_eq!(
-            parse_computed_directive(
-                r#"@computed: a.startsWith("10.") || a.startsWith("192.168.")"#
-            ),
-            Some(r#"a.startsWith("10.") || a.startsWith("192.168.")"#.to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_computed_missing() {
-        assert_eq!(parse_computed_directive("some other comment"), None);
-    }
-
-    #[test]
-    fn test_parse_computed_empty() {
-        assert_eq!(parse_computed_directive(""), None);
-    }
-
-    #[test]
-    fn test_parse_computed_empty_directive() {
-        assert_eq!(parse_computed_directive("@computed:"), None);
-    }
-
-    #[test]
-    fn test_parse_computed_whitespace_only() {
-        assert_eq!(parse_computed_directive("@computed:   "), None);
-    }
-
-    // ========================================================================
     // ComputedColumnCache tests
     // ========================================================================
-
-    #[test]
-    fn test_cache_empty_config() {
-        let config = ComputedColumnsConfig::default();
-        let cache = ComputedColumnCache::new(config);
-        assert!(!cache.has_config());
-    }
-
-    #[test]
-    fn test_cache_with_global_config() {
-        let mut config = ComputedColumnsConfig::default();
-        config.columns.insert(
-            "risk_label".to_string(),
-            r#"risk_score > 80 ? "high" : "low""#.to_string(),
-        );
-        let cache = ComputedColumnCache::new(config);
-        assert!(cache.has_config());
-    }
 
     #[test]
     fn test_cache_pending_tables() {
@@ -890,30 +746,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_has_config_empty() {
-        let cache = ComputedColumnCache::new(ComputedColumnsConfig::default());
-        assert!(!cache.has_config());
-    }
-
-    #[test]
-    fn cache_has_config_with_global_columns() {
-        let mut config = ComputedColumnsConfig::default();
-        config.columns.insert("c".to_string(), "1".to_string());
-        let cache = ComputedColumnCache::new(config);
-        assert!(cache.has_config());
-    }
-
-    #[test]
-    fn cache_has_config_with_per_table_overrides() {
-        let mut config = ComputedColumnsConfig::default();
-        let mut t_map = indexmap::IndexMap::new();
-        t_map.insert("colx".to_string(), "true".to_string());
-        config.overrides.insert("db.tbl".to_string(), t_map);
-        let cache = ComputedColumnCache::new(config);
-        assert!(cache.has_config());
-    }
-
-    #[test]
     fn cache_mark_pending_and_take() {
         let mut cache = ComputedColumnCache::new(ComputedColumnsConfig::default());
         cache.mark_pending("t1");
@@ -987,45 +819,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_computed_directive_empty_after_prefix() {
-        // "@computed:   " -> nothing after trim
-        assert!(parse_computed_directive("@computed:   ").is_none());
-        assert!(parse_computed_directive("@computed:").is_none());
-    }
-
-    #[test]
-    fn parse_computed_directive_pipe_without_surrounding_spaces_preserved() {
-        // Pipe without " | " doesn't split — preserved as-is (unlikely CEL though)
-        let result = parse_computed_directive("@computed: a|b");
-        assert_eq!(result, Some("a|b".to_string()));
-    }
-
-    #[test]
-    fn parse_computed_directive_with_double_pipe_or_preserved() {
-        // `||` is CEL OR — should be preserved, not treated as delimiter
-        let result = parse_computed_directive("@computed: a || b");
-        assert_eq!(result, Some("a || b".to_string()));
-    }
-
-    #[test]
-    fn parse_computed_directive_takes_only_first_directive() {
-        let result = parse_computed_directive("@computed: first | @computed: second_ignored");
-        assert_eq!(result, Some("first".to_string()));
-    }
-
-    #[test]
-    fn parse_computed_directive_no_directive() {
-        assert!(parse_computed_directive("no directive here").is_none());
-        assert!(parse_computed_directive("").is_none());
-    }
-
-    #[test]
-    fn parse_computed_directive_with_leading_other_directive() {
-        let result = parse_computed_directive("@renamed: src | @computed: x + 1");
-        assert_eq!(result, Some("x + 1".to_string()));
-    }
-
-    #[test]
     fn cache_per_table_overrides_global() {
         let mut config = ComputedColumnsConfig::default();
         config
@@ -1046,15 +839,5 @@ mod tests {
         tc.evaluate(&mut data);
         // Per-table override wins
         assert_eq!(data.get("col"), Some(&serde_json::json!("per_table")));
-    }
-
-    #[test]
-    fn cache_computed_columns_use_ddl_when_no_config() {
-        // ColumnMetaCache provides computed expressions via DDL annotations.
-        // Without config overrides, DDL columns should be used.
-        // Note: we can't directly populate DDL-based computed columns in tests
-        // without setting up the full cache flow, so we verify the empty case.
-        let cache = ComputedColumnCache::new(ComputedColumnsConfig::default());
-        assert!(!cache.has_config());
     }
 }

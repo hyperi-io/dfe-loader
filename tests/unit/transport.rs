@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
-//! MemoryTransport-based unit tests for pipeline components.
+//! Unit tests for pipeline components over records built in memory.
 //!
-//! These tests verify the transport adapter, message processing, and buffer
-//! management without requiring Kafka or ClickHouse infrastructure.
+//! These tests verify message processing and buffer management without
+//! requiring Kafka or ClickHouse infrastructure.
+
+use std::sync::Arc;
 
 use serde_json::json;
 
@@ -12,112 +14,35 @@ use dfe_loader::buffer::{BufferManager, KafkaOffset};
 use dfe_loader::config::{
     BufferConfig, FieldSanitizationConfig, MetadataConfig, RoutingConfig, TimestampDqConfig,
 };
-use dfe_loader::kafka::MemoryTransportAdapter;
+use dfe_loader::kafka::KafkaMessage;
 use dfe_loader::payload::opens_json_document;
 use dfe_loader::routing::{RouteResult, Router};
 use dfe_loader::transform::Transformer;
 
-// ============================================================================
-// MemoryTransportAdapter Tests
-// ============================================================================
-
-#[tokio::test]
-async fn test_memory_adapter_inject_and_recv() {
-    let adapter = MemoryTransportAdapter::new("test-topic");
-
-    // Inject messages
-    adapter.inject(b"message 1".to_vec()).await.unwrap();
-    adapter.inject(b"message 2".to_vec()).await.unwrap();
-    adapter.inject(b"message 3".to_vec()).await.unwrap();
-
-    // Receive them
-    let messages = adapter.recv(10).await.unwrap();
-
-    assert_eq!(messages.len(), 3);
-    assert_eq!(&messages[0].payload[..], b"message 1");
-    assert_eq!(&messages[1].payload[..], b"message 2");
-    assert_eq!(&messages[2].payload[..], b"message 3");
-
-    // All messages should have the configured topic
-    for msg in &messages {
-        assert_eq!(msg.topic.as_ref(), "test-topic");
-        assert_eq!(msg.partition, 0);
-    }
-}
-
-#[tokio::test]
-async fn test_memory_adapter_with_key() {
-    let adapter = MemoryTransportAdapter::new("keyed-topic");
-
-    adapter
-        .inject_with_key("key-1", b"payload-1".to_vec())
-        .await
-        .unwrap();
-    adapter
-        .inject_with_key("key-2", b"payload-2".to_vec())
-        .await
-        .unwrap();
-
-    let messages = adapter.recv(10).await.unwrap();
-
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].key, Some(b"key-1".to_vec()));
-    assert_eq!(messages[1].key, Some(b"key-2".to_vec()));
-}
-
-#[tokio::test]
-async fn test_memory_adapter_empty_recv() {
-    let adapter = MemoryTransportAdapter::new("empty-topic");
-
-    // Should return empty vec, not error
-    let messages = adapter.recv(10).await.unwrap();
-    assert!(messages.is_empty());
-}
-
-#[tokio::test]
-async fn test_memory_adapter_batch_recv() {
-    let adapter = MemoryTransportAdapter::new("batch-topic");
-
-    // Inject 100 messages
-    for i in 0..100 {
-        adapter
-            .inject(format!("msg-{i}").into_bytes())
-            .await
-            .unwrap();
-    }
-
-    // Receive in batches of 30
-    let batch1 = adapter.recv(30).await.unwrap();
-    let batch2 = adapter.recv(30).await.unwrap();
-    let batch3 = adapter.recv(30).await.unwrap();
-    let batch4 = adapter.recv(30).await.unwrap();
-
-    assert_eq!(batch1.len(), 30);
-    assert_eq!(batch2.len(), 30);
-    assert_eq!(batch3.len(), 30);
-    assert_eq!(batch4.len(), 10); // Remaining 10
-}
-
-#[tokio::test]
-async fn test_memory_adapter_close() {
-    let adapter = MemoryTransportAdapter::new("close-topic");
-
-    assert!(adapter.is_healthy());
-    assert_eq!(adapter.name(), "memory");
-
-    adapter.close().await.unwrap();
-
-    assert!(!adapter.is_healthy());
+/// One record per event, as the transport hands them to the pipeline: one
+/// partition, offsets counting up from 0.
+fn received(topic: &str, events: &[serde_json::Value]) -> Vec<KafkaMessage> {
+    events
+        .iter()
+        .zip(0_i64..)
+        .map(|(event, offset)| KafkaMessage {
+            payload: serde_json::to_vec(event).unwrap().into(),
+            topic: Arc::from(topic),
+            partition: 0,
+            offset,
+            key: None,
+            timestamp_ms: None,
+            token: None,
+        })
+        .collect()
 }
 
 // ============================================================================
 // Message Processing Tests (JSON Gate + Routing + Transform)
 // ============================================================================
 
-#[tokio::test]
-async fn test_json_message_processing() {
-    let adapter = MemoryTransportAdapter::new("json-events");
-
+#[test]
+fn test_json_message_processing() {
     // Create a JSON event
     let event = json!({
         "org_id": "acme",
@@ -127,13 +52,7 @@ async fn test_json_message_processing() {
         "timestamp": "2025-01-01T00:00:00Z"
     });
 
-    adapter
-        .inject(serde_json::to_vec(&event).unwrap())
-        .await
-        .unwrap();
-
-    // Receive and process
-    let messages = adapter.recv(1).await.unwrap();
+    let messages = received("json-events", &[event]);
     assert_eq!(messages.len(), 1);
 
     let msg = &messages[0];
@@ -146,23 +65,14 @@ async fn test_json_message_processing() {
     assert_eq!(value["event_category"], "auth");
 }
 
-#[tokio::test]
-async fn test_routing_from_json() {
-    let adapter = MemoryTransportAdapter::new("routing-events");
-
-    // Inject events with different destinations
+#[test]
+fn test_routing_from_json() {
+    // Events with different destinations
     let events = vec![
         json!({ "_org_id": "org1", "event_category": "auth", "data": "a" }),
         json!({ "_org_id": "org2", "event_category": "network", "data": "b" }),
         json!({ "_org_id": "org1", "event_category": "file", "data": "c" }),
     ];
-
-    for event in &events {
-        adapter
-            .inject(serde_json::to_vec(event).unwrap())
-            .await
-            .unwrap();
-    }
 
     // Configure router with explicit org_routes for per-org database routing
     let routing_config = RoutingConfig {
@@ -183,8 +93,7 @@ async fn test_routing_from_json() {
     };
     let router = Router::new(&routing_config);
 
-    // Receive and route
-    let messages = adapter.recv(10).await.unwrap();
+    let messages = received("routing-events", &events);
     assert_eq!(messages.len(), 3);
 
     let routes: Vec<_> = messages
@@ -201,10 +110,8 @@ async fn test_routing_from_json() {
     assert!(matches!(&routes[2], RouteResult::Table(t) if t == "org1.file"));
 }
 
-#[tokio::test]
-async fn test_routing_with_nested_fields() {
-    let adapter = MemoryTransportAdapter::new("nested-routing");
-
+#[test]
+fn test_routing_with_nested_fields() {
     // Event with nested routing fields
     let event = json!({
         "tags": {
@@ -215,11 +122,6 @@ async fn test_routing_with_nested_fields() {
         },
         "payload": "test"
     });
-
-    adapter
-        .inject(serde_json::to_vec(&event).unwrap())
-        .await
-        .unwrap();
 
     // Configure router with nested field paths and explicit org_route
     let routing_config = RoutingConfig {
@@ -238,7 +140,7 @@ async fn test_routing_with_nested_fields() {
     };
     let router = Router::new(&routing_config);
 
-    let messages = adapter.recv(1).await.unwrap();
+    let messages = received("nested-routing", &[event]);
     let value: serde_json::Value = sonic_rs::from_slice(&messages[0].payload).unwrap();
     let route = router.route_value(&value);
 
@@ -246,20 +148,13 @@ async fn test_routing_with_nested_fields() {
     assert!(matches!(route, RouteResult::Table(t) if t == "nested_org.nested_cat"));
 }
 
-#[tokio::test]
-async fn test_routing_fallback_to_defaults() {
-    let adapter = MemoryTransportAdapter::new("default-routing");
-
+#[test]
+fn test_routing_fallback_to_defaults() {
     // Event without routing fields
     let event = json!({
         "some_field": "value",
         "other_field": 123
     });
-
-    adapter
-        .inject(serde_json::to_vec(&event).unwrap())
-        .await
-        .unwrap();
 
     let routing_config = RoutingConfig {
         table_fields: vec!["event_category".to_string()],
@@ -269,7 +164,7 @@ async fn test_routing_fallback_to_defaults() {
     };
     let router = Router::new(&routing_config);
 
-    let messages = adapter.recv(1).await.unwrap();
+    let messages = received("default-routing", &[event]);
     let value: serde_json::Value = sonic_rs::from_slice(&messages[0].payload).unwrap();
     let route = router.route_value(&value);
 
@@ -281,10 +176,8 @@ async fn test_routing_fallback_to_defaults() {
 // Transform Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_transform_flattens_nested() {
-    let adapter = MemoryTransportAdapter::new("transform-test");
-
+#[test]
+fn test_transform_flattens_nested() {
     let event = json!({
         "org_id": "test",
         "event_category": "test",
@@ -298,21 +191,16 @@ async fn test_transform_flattens_nested() {
         "timestamp": "2025-01-01T00:00:00Z"
     });
 
-    adapter
-        .inject(serde_json::to_vec(&event).unwrap())
-        .await
-        .unwrap();
-
     let transformer = Transformer::new(
         &TimestampDqConfig::default(),
         &MetadataConfig::default(),
         &FieldSanitizationConfig::default(),
     );
 
-    let messages = adapter.recv(1).await.unwrap();
+    let messages = received("transform-test", &[event]);
     let value: serde_json::Value = sonic_rs::from_slice(&messages[0].payload).unwrap();
 
-    let result = transformer.transform(value).unwrap();
+    let result = transformer.transform_with_raw(value, None, None).unwrap();
 
     // Nested fields should be flattened with "." separator
     let data = result.data;
@@ -330,21 +218,14 @@ async fn test_transform_flattens_nested() {
     );
 }
 
-#[tokio::test]
-async fn test_transform_removes_routing_fields() {
-    let adapter = MemoryTransportAdapter::new("routing-removal-test");
-
+#[test]
+fn test_transform_removes_routing_fields() {
     let event = json!({
         "org_id": "a sender field, kept",
         "event_category": "should_be_removed",
         "keep_this": "value",
         "timestamp": "2025-01-01T00:00:00Z"
     });
-
-    adapter
-        .inject(serde_json::to_vec(&event).unwrap())
-        .await
-        .unwrap();
 
     let routing_config = RoutingConfig {
         table_fields: vec!["event_category".to_string()],
@@ -358,10 +239,10 @@ async fn test_transform_removes_routing_fields() {
         &routing_config,
     );
 
-    let messages = adapter.recv(1).await.unwrap();
+    let messages = received("routing-removal-test", &[event]);
     let value: serde_json::Value = sonic_rs::from_slice(&messages[0].payload).unwrap();
 
-    let result = transformer.transform(value).unwrap();
+    let result = transformer.transform_with_raw(value, None, None).unwrap();
     let data = result.data;
 
     // The routing field is removed, and a sender's org_id stays as data.
@@ -382,23 +263,18 @@ async fn test_transform_removes_routing_fields() {
 // Buffer Manager Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_buffer_accumulates_messages() {
-    let adapter = MemoryTransportAdapter::new("buffer-test");
-
-    // Inject multiple messages
-    for i in 0..5 {
-        let event = json!({
-            "org_id": "test",
-            "event_category": "events",
-            "id": i,
-            "timestamp": "2025-01-01T00:00:00Z"
-        });
-        adapter
-            .inject(serde_json::to_vec(&event).unwrap())
-            .await
-            .unwrap();
-    }
+#[test]
+fn test_buffer_accumulates_messages() {
+    let events: Vec<_> = (0..5)
+        .map(|i| {
+            json!({
+                "org_id": "test",
+                "event_category": "events",
+                "id": i,
+                "timestamp": "2025-01-01T00:00:00Z"
+            })
+        })
+        .collect();
 
     let buffer_config = BufferConfig {
         flush_rows: 100, // High threshold so we don't flush
@@ -417,7 +293,7 @@ async fn test_buffer_accumulates_messages() {
     let router = Router::new(&routing_config);
 
     // Process messages through the pipeline
-    let messages = adapter.recv(10).await.unwrap();
+    let messages = received("buffer-test", &events);
     for msg in &messages {
         let value: serde_json::Value = sonic_rs::from_slice(&msg.payload).unwrap();
 
@@ -426,7 +302,7 @@ async fn test_buffer_accumulates_messages() {
             RouteResult::Dlq(_) => panic!("Unexpected DLQ"),
         };
 
-        let result = transformer.transform(value).unwrap();
+        let result = transformer.transform_with_raw(value, None, None).unwrap();
 
         let offset = KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
 
@@ -442,23 +318,18 @@ async fn test_buffer_accumulates_messages() {
     assert_eq!(buffer_manager.pending_bytes(), payload_bytes);
 }
 
-#[tokio::test]
-async fn test_buffer_flush_on_threshold() {
-    let adapter = MemoryTransportAdapter::new("flush-test");
-
-    // Inject 10 messages
-    for i in 0..10 {
-        let event = json!({
-            "org_id": "test",
-            "event_category": "events",
-            "id": i,
-            "timestamp": "2025-01-01T00:00:00Z"
-        });
-        adapter
-            .inject(serde_json::to_vec(&event).unwrap())
-            .await
-            .unwrap();
-    }
+#[test]
+fn test_buffer_flush_on_threshold() {
+    let events: Vec<_> = (0..10)
+        .map(|i| {
+            json!({
+                "org_id": "test",
+                "event_category": "events",
+                "id": i,
+                "timestamp": "2025-01-01T00:00:00Z"
+            })
+        })
+        .collect();
 
     let buffer_config = BufferConfig {
         flush_rows: 5, // Low threshold
@@ -477,14 +348,14 @@ async fn test_buffer_flush_on_threshold() {
     let router = Router::new(&routing_config);
 
     // Process all messages
-    let messages = adapter.recv(10).await.unwrap();
+    let messages = received("flush-test", &events);
     for msg in &messages {
         let value: serde_json::Value = sonic_rs::from_slice(&msg.payload).unwrap();
         let route = match router.route_value(&value) {
             RouteResult::Table(t) => t,
             RouteResult::Dlq(_) => panic!("Unexpected DLQ"),
         };
-        let result = transformer.transform(value).unwrap();
+        let result = transformer.transform_with_raw(value, None, None).unwrap();
         let offset = KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
         buffer_manager.push(&route, result.data, Some(offset), None);
     }
@@ -507,12 +378,10 @@ async fn test_buffer_flush_on_threshold() {
 // End-to-End Message Flow Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_full_message_flow_without_clickhouse() {
+#[test]
+fn test_full_message_flow_without_clickhouse() {
     // This test simulates the full pipeline flow without ClickHouse
-    // It verifies: inject -> recv -> parse -> route -> transform -> buffer
-
-    let adapter = MemoryTransportAdapter::new("full-flow-test");
+    // It verifies: parse -> route -> transform -> buffer
 
     // Create realistic events
     let events = vec![
@@ -539,13 +408,6 @@ async fn test_full_message_flow_without_clickhouse() {
             "timestamp": "2025-01-01T00:00:02Z"
         }),
     ];
-
-    for event in &events {
-        adapter
-            .inject(serde_json::to_vec(event).unwrap())
-            .await
-            .unwrap();
-    }
 
     // Setup pipeline components with explicit org_routes for per-org database routing
     let routing_config = RoutingConfig {
@@ -581,7 +443,7 @@ async fn test_full_message_flow_without_clickhouse() {
     let mut buffer_manager = BufferManager::new(&buffer_config);
 
     // Process all messages
-    let messages = adapter.recv(10).await.unwrap();
+    let messages = received("full-flow-test", &events);
     assert_eq!(messages.len(), 3);
 
     let mut routed_tables = Vec::new();
@@ -598,7 +460,7 @@ async fn test_full_message_flow_without_clickhouse() {
         routed_tables.push(table.clone());
 
         // Transform
-        let result = transformer.transform(value).unwrap();
+        let result = transformer.transform_with_raw(value, None, None).unwrap();
 
         // Buffer
         let offset = KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
@@ -628,26 +490,21 @@ async fn test_full_message_flow_without_clickhouse() {
     }
 }
 
-#[tokio::test]
-async fn test_high_volume_message_processing() {
-    let adapter = MemoryTransportAdapter::new("high-volume-test");
-
+#[test]
+fn test_high_volume_message_processing() {
     const MESSAGE_COUNT: usize = 1000;
 
-    // Inject many messages
-    for i in 0..MESSAGE_COUNT {
-        let event = json!({
-            "org_id": "test_org",
-            "event_category": "events",
-            "id": i,
-            "value": i as f64 * 1.5,
-            "timestamp": "2025-01-01T00:00:00Z"
-        });
-        adapter
-            .inject(serde_json::to_vec(&event).unwrap())
-            .await
-            .unwrap();
-    }
+    let events: Vec<_> = (0..MESSAGE_COUNT)
+        .map(|i| {
+            json!({
+                "org_id": "test_org",
+                "event_category": "events",
+                "id": i,
+                "value": i as f64 * 1.5,
+                "timestamp": "2025-01-01T00:00:00Z"
+            })
+        })
+        .collect();
 
     // Process in batches
     let routing_config = RoutingConfig::default();
@@ -670,19 +527,14 @@ async fn test_high_volume_message_processing() {
     let mut flush_count = 0;
 
     // Process in batches of 100
-    loop {
-        let messages = adapter.recv(100).await.unwrap();
-        if messages.is_empty() {
-            break;
-        }
-
-        for msg in &messages {
+    for messages in received("high-volume-test", &events).chunks(100) {
+        for msg in messages {
             let value: serde_json::Value = sonic_rs::from_slice(&msg.payload).unwrap();
             let table = match router.route_value(&value) {
                 RouteResult::Table(t) => t,
                 RouteResult::Dlq(_) => continue,
             };
-            let result = transformer.transform(value).unwrap();
+            let result = transformer.transform_with_raw(value, None, None).unwrap();
             let offset =
                 KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
             buffer_manager.push(&table, result.data, Some(offset), None);

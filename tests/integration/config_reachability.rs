@@ -12,7 +12,7 @@
 //! the deployment contract rather than a hand-written list, so a secret added to
 //! the contract later is checked without touching this file.
 
-use dfe_loader::config::{Config, KedaConfig, SaslConfig, TlsConfig};
+use dfe_loader::config::{Config, SaslConfig, TlsConfig};
 use scalo::config::sensitive::expose_during;
 use serde_json::Value;
 
@@ -133,30 +133,22 @@ fn every_declared_secret_env_var_reaches_the_config() {
     );
 }
 
-/// The KEDA half of the contract must come from this crate's own `KedaConfig`.
-///
-/// It was `KedaContract::default()` -- scalo's own numbers -- while `KedaConfig`
-/// documented itself as the source. The two agreed, which is exactly why
-/// nothing caught it.
+/// The KEDA numbers the chart renders into its ScaledObject.
 #[test]
-fn keda_contract_tracks_this_crate_s_keda_defaults() {
-    let keda = KedaConfig::default();
+fn keda_contract_carries_the_scaling_numbers() {
     let contract = Config::deployment_contract()
         .keda
         .expect("contract carries a KEDA section");
 
-    assert_eq!(contract.enabled, keda.enabled);
-    assert_eq!(contract.min_replicas, keda.min_replicas);
-    assert_eq!(contract.max_replicas, keda.max_replicas);
-    assert_eq!(contract.polling_interval, keda.polling_interval);
-    assert_eq!(contract.cooldown_period, keda.cooldown_period);
-    assert_eq!(contract.kafka_lag_threshold, keda.kafka_lag_threshold);
-    assert_eq!(
-        contract.activation_lag_threshold,
-        keda.activation_lag_threshold
-    );
-    assert_eq!(contract.cpu_enabled, keda.cpu_enabled);
-    assert_eq!(contract.cpu_threshold, keda.cpu_threshold);
+    assert!(contract.enabled);
+    assert_eq!(contract.min_replicas, 1);
+    assert_eq!(contract.max_replicas, 10);
+    assert_eq!(contract.polling_interval, 15);
+    assert_eq!(contract.cooldown_period, 300);
+    assert_eq!(contract.kafka_lag_threshold, 1000);
+    assert_eq!(contract.activation_lag_threshold, 0);
+    assert!(contract.cpu_enabled);
+    assert_eq!(contract.cpu_threshold, 80);
 }
 
 /// Raw consumer-group lag rises when a downstream stage breaks, so the contract

@@ -183,7 +183,7 @@ pub struct ClickHouseConfig {
 /// This is only a *default* - an explicit `tls` setting always wins upstream.
 #[must_use]
 pub fn host_implies_tls(host: &str) -> bool {
-    if host.contains("clickhouse.cloud") {
+    if is_clickhouse_cloud_host(host) {
         return true;
     }
     host.rsplit(':')
@@ -265,60 +265,6 @@ impl Default for ClickHouseConfig {
 }
 
 impl ClickHouseConfig {
-    /// Create a new config with minimal settings.
-    #[must_use]
-    pub fn new(host: impl Into<String>, database: impl Into<String>) -> Self {
-        Self {
-            hosts: vec![host.into()],
-            database: database.into(),
-            ..Default::default()
-        }
-    }
-
-    /// Create a new HTTP config.
-    #[must_use]
-    pub fn http(host: impl Into<String>, database: impl Into<String>) -> Self {
-        Self {
-            hosts: vec![host.into()],
-            transport: Transport::Http,
-            database: database.into(),
-            ..Default::default()
-        }
-    }
-
-    /// Set transport protocol.
-    #[must_use]
-    pub fn with_transport(mut self, transport: Transport) -> Self {
-        self.transport = transport;
-        self
-    }
-
-    /// Set credentials.
-    #[must_use]
-    pub fn with_credentials(
-        mut self,
-        username: impl Into<String>,
-        password: impl Into<SensitiveString>,
-    ) -> Self {
-        self.username = username.into();
-        self.password = password.into();
-        self
-    }
-
-    /// Add additional hosts for high availability.
-    #[must_use]
-    pub fn with_hosts(mut self, hosts: Vec<String>) -> Self {
-        self.hosts = hosts;
-        self
-    }
-
-    /// Enable TLS.
-    #[must_use]
-    pub fn with_tls(mut self, tls: bool) -> Self {
-        self.tls = tls;
-        self
-    }
-
     /// Bound on opening a TCP connection.
     #[must_use]
     pub fn connect_timeout(&self) -> std::time::Duration {
@@ -332,12 +278,6 @@ impl ClickHouseConfig {
             request: std::time::Duration::from_millis(self.request_timeout_ms),
             insert: std::time::Duration::from_millis(self.insert_timeout_ms),
         }
-    }
-
-    /// Get the first host (primary).
-    #[must_use]
-    pub fn primary_host(&self) -> Option<&str> {
-        self.hosts.first().map(String::as_str)
     }
 
     /// Get the default port for the configured transport.
@@ -443,52 +383,37 @@ mod tests {
     }
 
     #[test]
-    fn test_http_config() {
-        let config = ClickHouseConfig::http("localhost:8123", "mydb");
-        assert_eq!(config.transport, Transport::Http);
-        assert_eq!(config.hosts, vec!["localhost:8123"]);
-        assert_eq!(config.database, "mydb");
-    }
-
-    #[test]
-    fn test_builder_pattern() {
-        let config = ClickHouseConfig::new("ch.example.com:9000", "mydb")
-            .with_credentials("user", "pass")
-            .with_tls(true);
-
-        assert_eq!(config.primary_host(), Some("ch.example.com:9000"));
-        assert_eq!(config.database, "mydb");
-        assert_eq!(config.username, "user");
-        assert_eq!(config.password.expose(), "pass");
-        assert!(config.tls);
-    }
-
-    #[test]
     fn test_default_port() {
         let native = ClickHouseConfig::default();
         assert_eq!(native.default_port(), 9000);
 
-        let http = ClickHouseConfig::default().with_transport(Transport::Http);
+        let http = ClickHouseConfig {
+            transport: Transport::Http,
+            ..Default::default()
+        };
         assert_eq!(http.default_port(), 8123);
     }
 
     #[test]
     fn test_primary_endpoint() {
-        let config = ClickHouseConfig::new("localhost", "db");
+        let endpoint = |host: &str, transport: Transport| {
+            ClickHouseConfig {
+                hosts: vec![host.to_string()],
+                transport,
+                ..Default::default()
+            }
+            .primary_endpoint()
+        };
         assert_eq!(
-            config.primary_endpoint(),
+            endpoint("localhost", Transport::Native),
             Some("localhost:9000".to_string())
         );
-
-        let config = ClickHouseConfig::new("localhost:9001", "db");
         assert_eq!(
-            config.primary_endpoint(),
+            endpoint("localhost:9001", Transport::Native),
             Some("localhost:9001".to_string())
         );
-
-        let config = ClickHouseConfig::http("localhost", "db");
         assert_eq!(
-            config.primary_endpoint(),
+            endpoint("localhost", Transport::Http),
             Some("localhost:8123".to_string())
         );
     }
@@ -642,6 +567,8 @@ mod tests {
         assert!(host_implies_tls("abc123.clickhouse.cloud:9440"));
         assert!(host_implies_tls("abc123.us-east.clickhouse.cloud:8443"));
         assert!(host_implies_tls("abc123.clickhouse.cloud"));
+        // A name that merely holds the domain is not a cloud host
+        assert!(!host_implies_tls("clickhouse.cloud.example.internal:8000"));
         // Secure ports on any host
         assert!(host_implies_tls("ch.internal:9440"));
         assert!(host_implies_tls("ch.internal:8443"));

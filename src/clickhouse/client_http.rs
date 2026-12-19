@@ -3,13 +3,13 @@
 
 // Project:   dfe-loader
 // File:      src/clickhouse/client_http.rs
-// Purpose:   ClickHouse HTTP client for DDL, schema queries, and health checks
+// Purpose:   ClickHouse HTTP client for DDL, schema queries, and the access probe
 // Language:  Rust
 //
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! `ClickHouse` client for DDL, schema queries, and health checks.
+//! `ClickHouse` client for DDL, schema queries, and the access probe.
 //!
 //! Uses a single `clickhouse::Client` over HTTP or HTTPS. Data inserts go
 //! through `DynamicInsert`
@@ -19,8 +19,7 @@
 //! This client handles:
 //! - DDL execution (CREATE, ALTER, DROP)
 //! - Schema fetching from `system.columns`
-//! - Table existence checks
-//! - Health checks (ping)
+//! - The startup access probe
 
 use std::fmt;
 use std::future::Future;
@@ -58,7 +57,7 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// writes by default.
 const READ_BOUND_CEILING: Duration = Duration::from_secs(300);
 
-/// `ClickHouse` client for DDL, schema queries, and health checks.
+/// `ClickHouse` client for DDL, schema queries, and the access probe.
 ///
 /// Wraps a single [`ChClient`]. Data inserts are handled by `Inserter` via
 /// `DynamicInsert` (RowBinary) or `InsertFormatted` (JSONEachRow).
@@ -66,8 +65,6 @@ pub struct ClickHouseQueryClient {
     ch_client: ChClient,
     /// Database name.
     database: String,
-    /// Bounds on each insert.
-    timeouts: Timeouts,
     /// Bound on each query, shared with the inserter's schema reads.
     read_bound: Arc<ReadBound>,
 }
@@ -90,17 +87,6 @@ impl From<clickhouse::Client> for ChClient {
 impl From<TcpClient> for ChClient {
     fn from(client: TcpClient) -> Self {
         Self::Native(client)
-    }
-}
-
-impl ChClient {
-    /// Add a per-query setting on whichever protocol this client speaks.
-    #[must_use]
-    pub fn with_setting(self, name: &str, value: &str) -> Self {
-        match self {
-            Self::Http(client) => Self::Http(client.with_setting(name, value)),
-            Self::Native(client) => Self::Native(client.with_setting(name, value)),
-        }
     }
 }
 
@@ -537,12 +523,6 @@ struct SingleString {
     value: String,
 }
 
-/// Row type for table name queries.
-#[derive(Debug, Deserialize, clickhouse::Row)]
-struct TableName {
-    name: String,
-}
-
 /// Row type for scalar count queries.
 #[derive(Debug, Deserialize, clickhouse::Row)]
 struct CountRow {
@@ -561,13 +541,17 @@ impl ClickHouseQueryClient {
     /// Returns an error if the config has no hosts or names the native transport.
     pub fn new(config: &ClickHouseConfig) -> Result<Self> {
         let ch_client = build_client(config)?;
-        let timeouts = config.timeouts();
         Ok(Self {
             ch_client,
             database: config.database.clone(),
-            timeouts,
-            read_bound: Arc::new(ReadBound::new(timeouts.request)),
+            read_bound: Arc::new(ReadBound::new(config.timeouts().request)),
         })
+    }
+
+    /// The client this one wraps, for a caller that runs its own SQL.
+    #[must_use]
+    pub fn client(&self) -> &ChClient {
+        &self.ch_client
     }
 
     /// The bound on queries, for the inserter's schema reads to share.
@@ -625,8 +609,8 @@ impl ClickHouseQueryClient {
              FROM system.columns \
              WHERE database = {} AND table = {} \
              ORDER BY position",
-            escape_string(&db),
-            escape_string(&tbl)
+            escape_string(db),
+            escape_string(tbl)
         );
 
         let rows: Vec<SystemColumn> = match &self.ch_client {
@@ -666,8 +650,8 @@ impl ClickHouseQueryClient {
         let comment = self.fetch_table_comment(table).await.unwrap_or_default();
 
         Ok(TableSchema {
-            database: db,
-            table: tbl,
+            database: db.to_string(),
+            table: tbl.to_string(),
             columns,
             comment,
         })
@@ -680,8 +664,8 @@ impl ClickHouseQueryClient {
         let (db, tbl) = parse_db_table(table, &self.database);
         let sql = format!(
             "SELECT comment AS value FROM system.tables WHERE database = {} AND name = {}",
-            escape_string(&db),
-            escape_string(&tbl)
+            escape_string(db),
+            escape_string(tbl)
         );
 
         let values: Vec<String> = match &self.ch_client {
@@ -710,8 +694,8 @@ impl ClickHouseQueryClient {
             "SELECT name, comment FROM system.columns \
              WHERE database = {} AND table = {} AND comment != '' \
              ORDER BY position",
-            escape_string(&db),
-            escape_string(&tbl)
+            escape_string(db),
+            escape_string(tbl)
         );
 
         // The clickhouse crate requires a Row type for fetch_all.
@@ -741,76 +725,6 @@ impl ClickHouseQueryClient {
         Ok(rows.into_iter().collect())
     }
 
-    /// Check if a table exists.
-    ///
-    /// Only a `TableNotFound` answers "no". A failed query means the answer is
-    /// unknown and propagates as an error — reporting it as absent would let a
-    /// transient outage look like a deleted table.
-    pub async fn table_exists(&self, table: &str) -> Result<bool> {
-        match self.fetch_table_schema(table).await {
-            Ok(_) => Ok(true),
-            Err(ClickHouseError::TableNotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// List all tables in the database.
-    pub async fn list_tables(&self) -> Result<Vec<String>> {
-        let sql = format!(
-            "SELECT name AS name FROM system.tables WHERE database = {}",
-            escape_string(&self.database)
-        );
-
-        match &self.ch_client {
-            ChClient::Http(client) => self
-                .read_bound
-                .run(client.query(&sql).fetch_all::<TableName>())
-                .await
-                .map(|rows| rows.into_iter().map(|r| r.name).collect())
-                .map_err(|e| super::error::error_text(&e)),
-            ChClient::Native(client) => self
-                .native_blocks(client, &sql)
-                .await
-                .and_then(|blocks| column(&blocks, "name").map_err(|e| e.to_string())),
-        }
-        .map_err(|e| ClickHouseError::Schema(format!("Failed to list tables: {e}")))
-    }
-
-    /// Execute a `SELECT COUNT(*)` query and return the count.
-    ///
-    /// # Arguments
-    ///
-    /// * `table` - Table name (may include "db.table" format)
-    /// * `where_clause` - Optional WHERE condition (without "WHERE" keyword).
-    ///   Restricted to a conservative character set
-    ///   `[A-Za-z0-9_.,= <>!'%-]` and a length cap so SQL fragments cannot
-    ///   smuggle subqueries, semicolons, or comment markers. Anything
-    ///   richer must be expressed as parameter binding (this method is
-    ///   for internal/test usage only).
-    ///
-    /// # Errors
-    ///
-    /// Returns `ClickHouseError::Query` if the WHERE clause contains
-    /// characters outside the allow-list or exceeds 256 bytes.
-    pub async fn query_count(&self, table: &str, where_clause: Option<&str>) -> Result<usize> {
-        let (db, tbl) = parse_db_table(table, &self.database);
-        let fq_table = format!("{}.{}", escape_identifier(&db), escape_identifier(&tbl));
-        let sql = match where_clause {
-            Some(w) => {
-                validate_where_clause(w)?;
-                format!("SELECT COUNT(*) AS _dfe_count FROM {fq_table} WHERE {w}")
-            }
-            None => format!("SELECT COUNT(*) AS _dfe_count FROM {fq_table}"),
-        };
-
-        let count = self
-            .fetch_count(&sql)
-            .await
-            .map_err(ClickHouseError::Query)?;
-
-        Ok(count as usize)
-    }
-
     /// The `_dfe_count` a one-row count query returns.
     async fn fetch_count(&self, sql: &str) -> std::result::Result<u64, String> {
         match &self.ch_client {
@@ -829,23 +743,6 @@ impl ClickHouseQueryClient {
                     .ok_or_else(|| "a count query returned no row".to_string())
             }
         }
-    }
-
-    /// Health check — executes `SELECT 1`.
-    pub async fn health_check(&self) -> Result<()> {
-        match &self.ch_client {
-            ChClient::Http(client) => self
-                .read_bound
-                .run(client.query("SELECT 1").execute())
-                .await
-                .map_err(|e| super::error::error_text(&e)),
-            ChClient::Native(client) => self
-                .read_bound
-                .run(client.query("SELECT 1").execute())
-                .await
-                .map_err(|e| super::error::native_error_text(&e)),
-        }
-        .map_err(|e| ClickHouseError::Connection(format!("Health check failed: {e}")))
     }
 
     /// Log in as the configured user and read `system.tables` and
@@ -874,118 +771,11 @@ impl ClickHouseQueryClient {
     pub fn database(&self) -> &str {
         &self.database
     }
-
-    /// Insert rows as `JSONEachRow` via HTTP.
-    ///
-    /// Convenience method for tests and ad-hoc data injection. Production inserts
-    /// go through `Inserter` which uses `DynamicInsert` (`RowBinary`) by default.
-    ///
-    /// The `_raw_payloads` parameter is ignored — kept for backward compatibility
-    /// with test call sites.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the insert fails.
-    pub async fn insert_json_rows(
-        &self,
-        table: &str,
-        rows: &[serde_json::Map<String, serde_json::Value>],
-        _raw_payloads: &[bytes::Bytes],
-    ) -> Result<usize> {
-        if rows.is_empty() {
-            return Ok(0);
-        }
-
-        let (db, tbl) = parse_db_table(table, &self.database);
-
-        // Build NDJSON body
-        let mut body = Vec::with_capacity(rows.len() * 256);
-        for row in rows {
-            serde_json::to_writer(&mut body, row)
-                .map_err(|e| ClickHouseError::Query(format!("JSON serialise: {e}")))?;
-            body.push(b'\n');
-        }
-
-        // Use InsertFormatted for JSONEachRow via HTTP
-        let sql = format!(
-            "INSERT INTO {}.{} FORMAT JSONEachRow",
-            escape_identifier(&db),
-            escape_identifier(&tbl)
-        );
-        let ChClient::Http(client) = &self.ch_client else {
-            return Err(ClickHouseError::Insert(
-                "JSONEachRow is sent over HTTP: this client speaks the native protocol".into(),
-            ));
-        };
-        let mut insert = insert_sink(client, sql, self.timeouts).buffered();
-
-        insert.write_buffered(&body);
-
-        insert
-            .end()
-            .await
-            .map_err(|e| ClickHouseError::Insert(super::error::error_text(&e)))?;
-
-        Ok(rows.len())
-    }
 }
 
-/// Parse "db.table" format, falling back to default database.
-fn parse_db_table(table: &str, default_db: &str) -> (String, String) {
-    if let Some((db, tbl)) = table.split_once('.') {
-        (db.to_string(), tbl.to_string())
-    } else {
-        (default_db.to_string(), table.to_string())
-    }
-}
-
-/// Validate a `WHERE` fragment against a conservative allow-list before
-/// interpolating it into SQL. Used by `query_count()` (test/internal helper).
-///
-/// Permits identifier chars + comparison operators + quoted-string contents:
-/// `[A-Za-z0-9_.,= <>!'%-]`. Rejects: `;`, `(`, `)`, `--`, `/*`, `*/`, `\\`,
-/// backticks, newlines, tabs, and anything > 256 bytes.
-///
-/// This is defence-in-depth. Real query parameterisation should be used for any
-/// caller-controlled WHERE content.
-fn validate_where_clause(s: &str) -> Result<()> {
-    if s.len() > 256 {
-        return Err(ClickHouseError::Query(format!(
-            "WHERE clause too long ({} bytes, max 256)",
-            s.len()
-        )));
-    }
-    if s.contains(';')
-        || s.contains("--")
-        || s.contains("/*")
-        || s.contains("*/")
-        || s.contains('\\')
-        || s.contains('`')
-        || s.contains('\n')
-        || s.contains('\t')
-        || s.contains('\r')
-    {
-        return Err(ClickHouseError::Query(
-            "WHERE clause contains forbidden characters \
-             (`;`, `--`, `/*`, `*/`, `\\`, backtick, newline, tab)"
-                .into(),
-        ));
-    }
-    let allowed = |c: char| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '_' | '.' | ',' | '=' | ' ' | '<' | '>' | '!' | '\'' | '%' | '-'
-            )
-    };
-    if !s.chars().all(allowed) {
-        return Err(ClickHouseError::Query(
-            "WHERE clause contains characters outside the allow-list \
-             [A-Za-z0-9_.,= <>!'%-]"
-                .into(),
-        ));
-    }
-    Ok(())
+/// Split `db.table` at its first dot, falling back to `default_db` for a bare table name.
+pub(crate) fn parse_db_table<'a>(table: &'a str, default_db: &'a str) -> (&'a str, &'a str) {
+    table.split_once('.').unwrap_or((default_db, table))
 }
 
 /// Escape a ClickHouse identifier (database, table, column name) with backticks.
@@ -1035,22 +825,16 @@ pub type SharedQueryClient = Arc<ClickHouseQueryClient>;
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_db_table() {
-        let (db, tbl) = parse_db_table("mydb.events", "default");
-        assert_eq!(db, "mydb");
-        assert_eq!(tbl, "events");
-
-        let (db, tbl) = parse_db_table("events", "default");
-        assert_eq!(db, "default");
-        assert_eq!(tbl, "events");
-    }
-
-    #[test]
-    fn test_parse_db_table_with_dots() {
-        let (db, tbl) = parse_db_table("my.db.events", "default");
-        assert_eq!(db, "my");
-        assert_eq!(tbl, "db.events");
+    #[test_case::test_case("mydb.events", "default", ("mydb", "events") ; "qualified")]
+    #[test_case::test_case("events", "default", ("default", "events") ; "bare falls back")]
+    #[test_case::test_case("", "my_default", ("my_default", "") ; "empty falls back")]
+    #[test_case::test_case(".events", "defaultdb", ("", "events") ; "leading dot")]
+    #[test_case::test_case("mydb.", "default", ("mydb", "") ; "trailing dot")]
+    #[test_case::test_case("db.schema.table", "default", ("db", "schema.table") ; "first dot wins")]
+    #[test_case::test_case("données.évènements", "default", ("données", "évènements") ; "unicode")]
+    #[test_case::test_case(" db . table ", "default", (" db ", " table ") ; "whitespace kept")]
+    fn test_parse_db_table(table: &str, default_db: &str, expected: (&str, &str)) {
+        assert_eq!(parse_db_table(table, default_db), expected);
     }
 
     #[test]
@@ -1060,44 +844,6 @@ mod tests {
         assert_eq!(escape_identifier("back\\slash"), "`back\\\\slash`");
         // Tab character should be escaped
         assert_eq!(escape_identifier("tab\there"), "`tab\\\there`");
-    }
-
-    #[test]
-    fn test_validate_where_clause_accepts_safe_fragments() {
-        assert!(validate_where_clause("id = 42").is_ok());
-        assert!(validate_where_clause("name = 'alice'").is_ok());
-        assert!(validate_where_clause("ts >= 1700000000").is_ok());
-        assert!(validate_where_clause("status != 'deleted' AND age < 100").is_ok());
-        // Keyword-shaped fragments pass — the validator is character-class
-        // based, not keyword-aware. The point is to block punctuation and
-        // sequences that enable injection (`;`, `--`, `/*`).
-        assert!(validate_where_clause("name LIKE 'foo%'").is_ok());
-    }
-
-    #[test]
-    fn test_validate_where_clause_rejects_injection_attempts() {
-        // Stacked statements
-        assert!(validate_where_clause("1=1; DROP TABLE users").is_err());
-        // SQL line comments
-        assert!(validate_where_clause("1=1 -- and now whatever").is_err());
-        // SQL block comments
-        assert!(validate_where_clause("1=1 /* comment */").is_err());
-        // Backslash escapes
-        assert!(validate_where_clause("name = '\\' OR 1=1").is_err());
-        // Backticks (identifier abuse)
-        assert!(validate_where_clause("`users`.id = 42").is_err());
-        // Newlines
-        assert!(validate_where_clause("id = 1\nOR 1=1").is_err());
-    }
-
-    #[test]
-    fn test_validate_where_clause_length_cap() {
-        let big = "x".repeat(257);
-        assert!(validate_where_clause(&big).is_err());
-        let ok = "x".repeat(256);
-        // 256 'x' characters are all in the allow-list, so this passes the
-        // length check (and the chars-allowed check too).
-        assert!(validate_where_clause(&ok).is_ok());
     }
 
     #[test]
@@ -1126,53 +872,6 @@ mod tests {
         assert!(client.is_ok());
         let client = client.unwrap();
         assert_eq!(client.database(), "dfe");
-    }
-
-    // ============================================================
-    // parse_db_table — additional edge cases
-    // ============================================================
-
-    #[test]
-    fn test_parse_db_table_empty_string_fallback() {
-        let (db, tbl) = parse_db_table("", "my_default");
-        assert_eq!(db, "my_default");
-        assert_eq!(tbl, "");
-    }
-
-    #[test]
-    fn test_parse_db_table_leading_dot() {
-        // Leading dot — empty db string, non-empty table
-        let (db, tbl) = parse_db_table(".events", "defaultdb");
-        assert_eq!(db, "");
-        assert_eq!(tbl, "events");
-    }
-
-    #[test]
-    fn test_parse_db_table_unicode() {
-        let (db, tbl) = parse_db_table("données.évènements", "default");
-        assert_eq!(db, "données");
-        assert_eq!(tbl, "évènements");
-    }
-
-    #[test]
-    fn test_parse_db_table_returns_owned_strings() {
-        // Regression: parse_db_table returns (String, String) - verify independence
-        // from the input lifetime.
-        let result;
-        {
-            let input = String::from("foo.bar");
-            result = parse_db_table(&input, "def");
-        }
-        assert_eq!(result.0, "foo");
-        assert_eq!(result.1, "bar");
-    }
-
-    #[test]
-    fn test_parse_db_table_first_dot_wins() {
-        // split_once uses the FIRST delimiter — dotted table names go to the "table" half
-        let (db, tbl) = parse_db_table("db.schema.table", "default");
-        assert_eq!(db, "db");
-        assert_eq!(tbl, "schema.table");
     }
 
     // ============================================================
@@ -1573,7 +1272,7 @@ mod tests {
         let client = ClickHouseQueryClient::new(&http_config(addr, 5_000, 300)).unwrap();
 
         let started = Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(10), client.health_check())
+        let result = tokio::time::timeout(Duration::from_secs(10), client.execute("SELECT 1"))
             .await
             .expect("a query the server never answered ran past 10 s with a 300 ms bound");
         let elapsed = started.elapsed();
@@ -1585,14 +1284,14 @@ mod tests {
         );
     }
 
-    /// The text a health check against `config` fails with, bounded so a
-    /// resolver that never answers fails the test and does not hang it.
-    async fn health_check_failure(config: &ClickHouseConfig) -> String {
+    /// The text `SELECT 1` against `config` fails with, bounded so a resolver
+    /// that never answers fails the test and does not hang it.
+    async fn select_failure(config: &ClickHouseConfig) -> String {
         let client = ClickHouseQueryClient::new(config).unwrap();
-        tokio::time::timeout(Duration::from_secs(20), client.health_check())
+        tokio::time::timeout(Duration::from_secs(20), client.execute("SELECT 1"))
             .await
-            .expect("the health check ran past 20 s")
-            .expect_err("the health check reported success")
+            .expect("the query ran past 20 s")
+            .expect_err("the query reported success")
             .to_string()
     }
 
@@ -1632,7 +1331,7 @@ mod tests {
         let addr = closed.local_addr().unwrap();
         drop(closed);
 
-        let text = health_check_failure(&http_config(addr, 2_000, 2_000)).await;
+        let text = select_failure(&http_config(addr, 2_000, 2_000)).await;
 
         assert!(text.contains(&format!("connecting to {addr}")), "{text}");
         assert!(text.contains("Connection refused"), "{text}");
@@ -1653,7 +1352,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = health_check_failure(&config).await;
+        let text = select_failure(&config).await;
 
         assert!(
             text.contains("connecting to clickhouse.invalid:8123"),
@@ -1670,7 +1369,7 @@ mod tests {
         let mut config = http_config(addr, 2_000, 2_000);
         config.tls = true;
 
-        let text = health_check_failure(&config).await;
+        let text = select_failure(&config).await;
 
         assert!(text.contains(&format!("connecting to {addr}")), "{text}");
         assert!(text.contains("invalid peer certificate"), "{text}");
@@ -1822,9 +1521,9 @@ mod tests {
         config.client_tls.ca_paths = vec![chain.ca_file.path().to_path_buf()];
         let client = ClickHouseQueryClient::new(&config).unwrap();
 
-        let checked = tokio::time::timeout(Duration::from_secs(20), client.health_check())
+        let checked = tokio::time::timeout(Duration::from_secs(20), client.execute("SELECT 1"))
             .await
-            .expect("the health check ran past 20 s");
+            .expect("the query ran past 20 s");
         let server_saw = tokio::task::spawn_blocking(move || handle.join().unwrap())
             .await
             .unwrap();

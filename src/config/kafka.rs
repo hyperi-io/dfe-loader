@@ -51,19 +51,6 @@ pub struct KafkaConfig {
 
 impl Default for KafkaConfig {
     fn default() -> Self {
-        let mut overrides = HashMap::new();
-        // Enable rdkafka statistics every 5s. scalo's KafkaTransport consumes
-        // these to compute `kafka_consumer_group_lag` (summed over this pod's
-        // ASSIGNED partitions) and the loader pushes that into the unified
-        // ScalingPressure engine's kafka_lag component via
-        // `set_component("kafka_lag", lag)`. With stats disabled ("0") the lag
-        // snapshot is always empty so the kafka_lag term silently reads 0 — the
-        // engine would never scale out on Kafka backlog. 5s is well off the data
-        // hot-path and matches the engine's evaluation tick. scalo routes the
-        // StatsContext output to its own metrics, not the INFO log, so this no
-        // longer spams.
-        overrides.insert("statistics.interval.ms".to_string(), "5000".to_string());
-
         Self {
             brokers: vec!["localhost:9092".to_string()],
             // DFE consumer groups carry the `dfe-` prefix: a managed broker
@@ -76,7 +63,7 @@ impl Default for KafkaConfig {
             sasl: None,
             tls: None,
             allow_insecure_transport: false,
-            librdkafka_overrides: overrides,
+            librdkafka_overrides: HashMap::new(),
             acknowledgements: AcknowledgementsConfig::default(),
         }
     }
@@ -198,24 +185,6 @@ impl SaslMechanism {
             SaslMechanism::OAuthBearer => Some("OAUTHBEARER"),
             SaslMechanism::AwsMskIam => Some("OAUTHBEARER"), // AWS IAM uses OAUTHBEARER
         }
-    }
-
-    /// Check if this mechanism requires username/password
-    pub fn requires_credentials(&self) -> bool {
-        matches!(
-            self,
-            SaslMechanism::Plain | SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512
-        )
-    }
-
-    /// Check if this mechanism uses OAuth
-    pub fn is_oauth(&self) -> bool {
-        matches!(self, SaslMechanism::OAuthBearer)
-    }
-
-    /// Check if this mechanism uses AWS IAM
-    pub fn is_aws_iam(&self) -> bool {
-        matches!(self, SaslMechanism::AwsMskIam)
     }
 }
 

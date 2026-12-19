@@ -17,14 +17,14 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // A build at the x86-64-v3 floor refuses an older CPU with a message instead of SIGILL.
 scalo::require_cpu_floor!();
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use tracing::{debug, info, warn};
 
-use dfe_loader::config::{Config, ConfigWatcher, SharedConfig, WatcherConfig};
+use dfe_loader::config::{Config, SharedConfig, config_reloader};
 use dfe_loader::metrics::{Metrics, ServerState};
 use dfe_loader::pipeline::Orchestrator;
 use scalo::cli::{
@@ -125,25 +125,13 @@ impl ServiceApp for App {
                 "Resolved configuration"
             );
 
-            // Share the runtime's single ScalingPressure engine (registered via
-            // the `scaling_components` override below and served at
-            // /scaling/pressure to KEDA). If the scaling feature/section is off the runtime hands back
-            // None; fall back to a standalone engine with the same components.
-            let scaling = runtime
-                .scaling
-                .clone()
-                .unwrap_or_else(|| Arc::new(config.scaling.build_pressure()));
-
-            // The engine KEDA reads takes its gates from scalo's cascade, so a
-            // gate it did not pick up is reported here.
-            if scaling.is_enabled() != config.scaling.enabled {
-                warn!(
-                    configured = config.scaling.enabled,
-                    effective = scaling.is_enabled(),
-                    "scaling.enabled did not reach the scaling engine, set \
-                     DFE_LOADER_SCALING__ENABLED (one underscore after the prefix)"
-                );
-            }
+            // The runtime's single ScalingPressure engine, registered via the
+            // `scaling_components` override below and served at /scaling/pressure
+            // to KEDA. scalo builds it from the `scaling` section whenever its
+            // `scaling` feature is on, which `cli-service` turns on.
+            let scaling = runtime.scaling.clone().ok_or_else(|| {
+                CliError::Service("the runtime built no scaling engine".to_string())
+            })?;
 
             // Register loader-specific metrics using runtime's MetricsManager
             let metrics = Metrics::new(&runtime.metrics);
@@ -173,56 +161,29 @@ impl ServiceApp for App {
                 .with_shared_config(shared_config.clone())
                 .with_scaling(Arc::clone(&scaling))
                 .with_memory_guard(Arc::clone(&runtime.memory_guard))
+                .with_shutdown(runtime.shutdown.clone())
                 .with_governor(governor);
-
-            // Use runtime worker pool if available
-            if let Some(ref pool) = runtime.worker_pool {
-                orchestrator = orchestrator.with_worker_pool(Arc::clone(pool));
-            }
 
             // Use runtime batch engine if available (SIMD parse, pre-route, parallel transform)
             if let Some(ref engine) = runtime.batch_engine {
                 orchestrator = orchestrator.with_batch_engine(Arc::clone(engine));
             }
 
-            let shutdown_token = orchestrator.shutdown_token();
-
-            // Connect runtime shutdown to orchestrator's shutdown token
-            let runtime_shutdown = runtime.shutdown.clone();
-            let orch_shutdown = shutdown_token.clone();
-            tokio::spawn(async move {
-                runtime_shutdown.cancelled().await;
-                orch_shutdown.cancel();
-            });
-
-            // Wire worker pool to orchestrator's memory guard (single instance, shared state)
-            if let Some(ref pool) = runtime.worker_pool {
-                pool.set_memory_guard(Arc::clone(orchestrator.memory_guard()));
-            }
-
             // Start config watcher if hot-reload is enabled
             if config.hot_reload.enabled {
                 if let Some(config_path) = config_path.as_deref() {
-                    let watcher_config = WatcherConfig {
-                        config_path: PathBuf::from(config_path),
-                        poll_interval: Duration::from_secs(config.hot_reload.poll_interval_secs),
-                        debounce: Duration::from_millis(config.hot_reload.debounce_ms),
-                        enabled: true,
-                    };
-
-                    match ConfigWatcher::new(watcher_config, shared_config.clone()) {
-                        Ok(watcher) => {
-                            let _handle = watcher.start();
-                            info!(
-                                path = config_path,
-                                poll_secs = config.hot_reload.poll_interval_secs,
-                                "Config hot-reload enabled"
-                            );
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "Failed to start config watcher, hot-reload disabled");
-                        }
-                    }
+                    let _handle = config_reloader(
+                        Path::new(config_path),
+                        Duration::from_secs(config.hot_reload.poll_interval_secs),
+                        Duration::from_millis(config.hot_reload.debounce_ms),
+                        shared_config.clone(),
+                    )
+                    .start();
+                    info!(
+                        path = config_path,
+                        poll_secs = config.hot_reload.poll_interval_secs,
+                        "Config hot-reload enabled"
+                    );
                 } else {
                     warn!(
                         "Hot-reload enabled but no config file path provided (--config), skipping"

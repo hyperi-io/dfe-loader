@@ -104,7 +104,7 @@ proptest! {
         let transformer = Transformer::default();
         let event = json!({ field_name.clone(): value.clone() });
 
-        let result = transformer.transform(event);
+        let result = transformer.transform_with_raw(event, None, None);
         prop_assert!(result.is_ok());
 
         let data = result.unwrap().data;
@@ -130,7 +130,7 @@ proptest! {
         }
 
         let transformer = Transformer::default();
-        let result = transformer.transform(event);
+        let result = transformer.transform_with_raw(event, None, None);
 
         prop_assert!(result.is_ok());
 
@@ -162,7 +162,7 @@ proptest! {
         });
 
         let transformer = Transformer::default();
-        let result = transformer.transform(event);
+        let result = transformer.transform_with_raw(event, None, None);
 
         prop_assert!(result.is_ok());
 
@@ -279,7 +279,7 @@ proptest! {
             });
 
             let transformer = Transformer::default();
-            let result = transformer.transform(event);
+            let result = transformer.transform_with_raw(event, None, None);
 
             prop_assert!(result.is_ok(),
                 "Should handle timestamp from {}-{:02}-{:02}", year, month, day);
@@ -315,7 +315,7 @@ proptest! {
             });
 
             let transformer = Transformer::default();
-            let result = transformer.transform(event);
+            let result = transformer.transform_with_raw(event, None, None);
 
             prop_assert!(result.is_ok(),
                 "Should handle RFC3339 timestamp");

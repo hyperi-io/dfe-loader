@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 use dfe_loader::clickhouse::config::{ClickHouseConfig, InsertFormat, Transport};
 use dfe_loader::clickhouse::{ClickHouseQueryClient, Inserter, InserterConfig};
 
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::TestInfrastructure;
 use crate::common::{
     ClickHouseTestConfig, TestMode, create_http_test_client, on_cluster_clause, unique_table_name,
@@ -134,7 +135,7 @@ async fn test_integer_types() {
         json!({"i8_col": 127, "i16_col": 32767, "i32_col": 2147483647, "i64_col": 9223372036854775807_i64, "u8_col": 255, "u16_col": 65535, "u32_col": 4294967295_u64, "u64_col": 18446744073709551615_u64}).as_object().unwrap().clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(result.is_ok(), "Integer insert failed: {:?}", result.err());
     assert_eq!(result.unwrap(), 3);
 
@@ -172,7 +173,7 @@ async fn test_float_types() {
             .clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(result.is_ok(), "Float insert failed: {:?}", result.err());
     assert_eq!(result.unwrap(), 3);
 
@@ -210,7 +211,7 @@ async fn test_string_types() {
             .clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(result.is_ok(), "String insert failed: {:?}", result.err());
     assert_eq!(result.unwrap(), 3);
 
@@ -255,7 +256,7 @@ async fn test_datetime_types() {
             .clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(result.is_ok(), "DateTime insert failed: {:?}", result.err());
     assert_eq!(result.unwrap(), 3);
 
@@ -284,7 +285,7 @@ async fn test_boolean_type() {
         json!({"bool_col": false}).as_object().unwrap().clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(result.is_ok(), "Boolean insert failed: {:?}", result.err());
     assert_eq!(result.unwrap(), 4);
 
@@ -332,7 +333,7 @@ async fn test_nullable_types() {
             .clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(result.is_ok(), "Nullable insert failed: {:?}", result.err());
     assert_eq!(result.unwrap(), 5);
 
@@ -369,7 +370,7 @@ async fn test_low_cardinality_type() {
         })
         .collect();
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     assert!(
         result.is_ok(),
         "LowCardinality insert failed: {:?}",
@@ -434,7 +435,7 @@ async fn test_realistic_event_table() {
         .collect();
 
     let start = std::time::Instant::now();
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     let elapsed = start.elapsed();
 
     assert!(result.is_ok(), "Event insert failed: {:?}", result.err());

@@ -13,6 +13,7 @@ use dfe_loader::payload::parse_payload;
 use dfe_loader::routing::{RouteResult, Router};
 use dfe_loader::transform::Transformer;
 
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::{create_http_test_client, drop_http_test_table, unique_table_name};
 
 #[test]
@@ -141,7 +142,7 @@ fn test_error_deeply_nested_json() {
         nested = json!({ format!("level_{}", i): nested });
     }
 
-    let result = transformer.transform(nested);
+    let result = transformer.transform_with_raw(nested, None, None);
     assert!(result.is_ok());
 
     let output = result.unwrap();
@@ -163,7 +164,7 @@ fn test_error_array_in_value() {
         }
     });
 
-    let result = transformer.transform(msg);
+    let result = transformer.transform_with_raw(msg, None, None);
     assert!(result.is_ok());
 
     let output = result.unwrap();
@@ -182,7 +183,7 @@ fn test_error_special_characters_in_keys() {
         "key/with/slashes": "value"
     });
 
-    let result = transformer.transform(msg);
+    let result = transformer.transform_with_raw(msg, None, None);
     assert!(result.is_ok());
 
     let output = result.unwrap();
@@ -250,7 +251,7 @@ async fn test_error_insert_nonexistent_table() {
     ];
 
     let result = client
-        .insert_json_rows("nonexistent_table_12345", &rows, &[])
+        .insert_json_rows("nonexistent_table_12345", &rows)
         .await;
     assert!(result.is_err());
     eprintln!("✓ Non-existent table error: {:?}", result.err().unwrap());
@@ -279,7 +280,7 @@ async fn test_error_insert_schema_mismatch() {
     let rows: Vec<serde_json::Map<String, serde_json::Value>> =
         vec![json!({"id": 1, "name": 1.5}).as_object().unwrap().clone()];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     // ClickHouse coerces float to string in JSONEachRow
     match result {
         Ok(n) => eprintln!("Insert succeeded with coercion: {n} rows"),
@@ -312,7 +313,7 @@ async fn test_error_insert_missing_column() {
     let rows: Vec<serde_json::Map<String, serde_json::Value>> =
         vec![json!({"id": 1}).as_object().unwrap().clone()];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     match result {
         Ok(n) => eprintln!("Insert succeeded with default fill: {n} rows"),
         Err(e) => eprintln!("✓ Missing column error: {e}"),
@@ -347,7 +348,7 @@ async fn test_error_insert_extra_column() {
             .clone(),
     ];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     match result {
         Ok(n) => eprintln!("Insert succeeded (extra column ignored): {n} rows"),
         Err(e) => eprintln!("✓ Extra column error: {e}"),
@@ -377,7 +378,7 @@ async fn test_error_empty_batch_insert() {
     // Empty row list
     let rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![];
 
-    let result = client.insert_json_rows(&table_name, &rows, &[]).await;
+    let result = client.insert_json_rows(&table_name, &rows).await;
     match result {
         Ok(n) => {
             assert_eq!(n, 0);
@@ -425,7 +426,7 @@ fn test_edge_unicode_in_data() {
         "mixed": "ASCII and 中文 and 🎉"
     });
 
-    let result = transformer.transform(msg);
+    let result = transformer.transform_with_raw(msg, None, None);
     assert!(result.is_ok());
 
     let output = result.unwrap();
@@ -446,7 +447,7 @@ fn test_edge_very_long_strings() {
         "long_data": long_string
     });
 
-    let result = transformer.transform(msg);
+    let result = transformer.transform_with_raw(msg, None, None);
     assert!(result.is_ok());
 
     let output = result.unwrap();
@@ -473,7 +474,7 @@ fn test_edge_numeric_precision() {
         "infinity_check": f64::MAX
     });
 
-    let result = transformer.transform(msg);
+    let result = transformer.transform_with_raw(msg, None, None);
     assert!(result.is_ok());
 
     let output = result.unwrap();

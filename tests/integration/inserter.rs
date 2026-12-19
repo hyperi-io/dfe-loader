@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use dfe_loader::clickhouse::config::InsertFormat;
 use dfe_loader::clickhouse::{Inserter, InserterConfig};
 
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::{
     create_ch_test_client, create_http_test_client, drop_http_test_table,
     unique_qualified_table_name, unique_table_name,

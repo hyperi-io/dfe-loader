@@ -8,6 +8,7 @@
 //! - `"docker"`: dfe-docker `clickhouse` and `kafka-redpanda` profiles (localhost, no auth, no TLS)
 #![allow(dead_code)]
 
+pub mod clickhouse_client;
 pub mod containers;
 pub mod metrics;
 pub use scalo::deployment::test_support::shared_service;

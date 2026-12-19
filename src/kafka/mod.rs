@@ -18,9 +18,6 @@ use crate::buffer::KafkaOffset;
 
 pub use transport::{TransportAdapter, TransportBackend};
 
-#[cfg(feature = "transport-memory")]
-pub use transport::MemoryTransportAdapter;
-
 /// Kafka message with metadata
 ///
 /// Uses `Arc<str>` for topic to enable zero-cost sharing with `KafkaOffset`.
