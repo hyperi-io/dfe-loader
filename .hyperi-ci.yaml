@@ -55,6 +55,19 @@ build:
       - x86_64-unknown-linux-gnu
       - aarch64-unknown-linux-gnu
 
+# What `hyperi-ci bench table` builds and runs: the instr target's W workloads under
+# Gungraun. docs/performance.md has the run steps.
+bench:
+  version: 1
+  profile: bench
+  fixtures: benches/instr/fixtures
+  sources:
+    - kind: gungraun
+      package: dfe-loader
+      target: instr
+      # The instr target's required-features, as Cargo.toml declares them.
+      features: [jemalloc, bench-internals]
+
 # docs/deployment/publishing.md describes the release artefacts.
 release:
   enabled: true
