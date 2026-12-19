@@ -51,6 +51,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -74,6 +76,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -88,45 +91,40 @@ config:
 flowchart TB
     accTitle: L4 Detail -- Column directive resolution
     accDescr: A column marked skip is left out of the insert. Any other column reads the paths its source or renamed directive lists, else the field named like the column. A field found is written. A column with no field found takes its computed or default value.
-
-    subgraph resolve["Column directive resolution"]
-        direction TB
-        subgraph R1["1 Skip"]
-            direction LR
-            skip{"<b>@skip?</b>"}
-            left(["<b>Left out</b>"])
-            skip -->|yes| left
-        end
-        subgraph R2["2 Read"]
-            direction LR
-            read("<b>Listed paths<br/>or column name</b>")
-            found{"<b>Field<br/>found?</b>"}
-            value(["<b>Field's value</b>"])
-            fill(["<b>@computed or<br/>@default value</b>"])
-            read --> found
-            found -->|yes| value
-            found -->|no| fill
-        end
-        R1 -->|no| R2
+    subgraph R1["1 Skip"]
+        direction LR
+        skip{"<b>@skip?</b>"}
+        left(["<b>Left out</b>"])
+        skip -->|yes| left
     end
+    subgraph R2["2 Read"]
+        direction LR
+        read("<b>Listed paths<br/>or column name</b>")
+        found{"<b>Field<br/>found?</b>"}
+        value(["<b>Field's<br/>value</b>"])
+        fill(["<b>@computed or<br/>@default value</b>"])
+        read --> found
+        found -->|yes| value
+        found -->|no| fill
+    end
+    R1 -->|no| R2
   class skip,found decision
   class read,left,value,fill part
-  class skip,found decision
-  class read,left,value,fill part
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style resolve fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style R1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style R2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style R1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    style R2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L4 Detail -- Column directive resolution. `_org_id` and `_timestamp` read fixed fields and skip this path.* Up: [ClickHouse insert layer](README.md).

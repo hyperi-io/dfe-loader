@@ -29,6 +29,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -52,6 +54,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -63,53 +66,46 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
     accTitle: L4 Detail -- Insert format and protocol
     accDescr: A rowbinary insert goes as RowBinaryWithNamesAndTypes over HTTP or as Native blocks over the native protocol. A jsoneachrow insert goes as JSONEachRow over HTTP, and the pipeline refuses it at start over native.
-
-    subgraph choice["Format and protocol"]
-        direction TB
-        format{"<b>insert_format?</b>"}
-        subgraph RB["rowbinary"]
-            direction LR
-            binproto{"<b>protocol?</b>"}
-            rowbinary(["<b>RowBinaryWithNamesAndTypes<br/>over HTTP</b>"])
-            native(["<b>Native blocks<br/>over TCP</b>"])
-            binproto -->|http| rowbinary
-            binproto -->|native| native
-        end
-        subgraph JE["jsoneachrow"]
-            direction LR
-            jsonproto{"<b>protocol?</b>"}
-            jsonrows(["<b>JSONEachRow<br/>over HTTP</b>"])
-            refused(["<b>Refused at<br/>pipeline start</b>"])
-            jsonproto -->|http| jsonrows
-            jsonproto -->|native| refused
-        end
-        format -->|rowbinary| RB
-        RB ~~~ JE
-        format -->|jsoneachrow| JE
+    format{"<b>insert_format?</b>"}
+    subgraph RB["rowbinary"]
+        direction LR
+        binproto{"<b>protocol?</b>"}
+        rowbinary(["<b>RowBinaryWithNames<br/>AndTypes over HTTP</b>"])
+        native(["<b>Native blocks<br/>over TCP</b>"])
+        binproto -->|http| rowbinary
+        binproto -->|native| native
     end
+    subgraph JE["jsoneachrow"]
+        direction LR
+        jsonproto{"<b>protocol?</b>"}
+        jsonrows(["<b>JSONEachRow<br/>over HTTP</b>"])
+        refused(["<b>Refused at<br/>pipeline start</b>"])
+        jsonproto -->|http| jsonrows
+        jsonproto -->|native| refused
+    end
+    format -->|rowbinary| RB
+    format -->|jsoneachrow| JE
   class format,binproto,jsonproto decision
   class rowbinary,native,jsonrows part
   class refused error
-  class format,binproto,jsonproto decision
-  class rowbinary,native,jsonrows part
-  class refused error
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style choice fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style RB fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style JE fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style RB fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    style JE fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L4 Detail -- Insert format and protocol. jsoneachrow over native is the pair the loader rejects.* Up: [ClickHouse insert layer](README.md).

@@ -29,6 +29,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -52,6 +54,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -66,49 +69,43 @@ config:
 flowchart TB
     accTitle: L4 Detail -- Schema cache read and recovery
     accDescr: An insert uses the cached schema when it is fresh, else reads system.columns. The rows are encoded and inserted. A drift error invalidates the table's entry so the retry reads the schema again, and any other answer ends the attempt.
-
-    subgraph cache["Schema cache"]
-        direction TB
-        subgraph R1["1 Schema"]
-            direction LR
-            fresh{"<b>Cached and<br/>fresh?</b>"}
-            cached("<b>Cached schema</b>")
-            fetch("<b>Read columns</b>")
-            fresh -->|yes| cached
-            fresh -->|no| fetch
-        end
-        subgraph R2["2 Insert"]
-            direction LR
-            insert("<b>Encode, insert</b>")
-            drift{"<b>Drift<br/>error?</b>"}
-            done(["<b>Attempt ends</b>"])
-            invalidate(["<b>Invalidate</b>"])
-            insert --> drift
-            drift -->|no| done
-            drift -->|yes| invalidate
-        end
-        R1 -->|schema| R2
+    subgraph R1["1 Schema"]
+        direction LR
+        fresh{"<b>Cached and<br/>fresh?</b>"}
+        cached("<b>Cached schema</b>")
+        fetch("<b>Read columns</b>")
+        fresh -->|yes| cached
+        fresh -->|no| fetch
     end
+    subgraph R2["2 Insert"]
+        direction LR
+        insert("<b>Encode, insert</b>")
+        drift{"<b>Drift<br/>error?</b>"}
+        done(["<b>Attempt ends</b>"])
+        invalidate(["<b>Invalidate</b>"])
+        insert --> drift
+        drift -->|no| done
+        drift -->|yes| invalidate
+    end
+    R1 --> R2
   class fresh,drift decision
   class cached store
   class fetch,insert,done,invalidate part
-  class fresh,drift decision
-  class cached store
-  class fetch,insert,done,invalidate part
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style cache fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style R1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style R2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style R1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    style R2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L4 Detail -- Schema cache read and recovery, with `schema.refresh_on_error` on.* Up: [ClickHouse insert layer](README.md).
