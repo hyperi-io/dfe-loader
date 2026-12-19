@@ -111,6 +111,8 @@ flowchart TB
 
 Nested ENV names are derived from the key: `clickhouse.protocol` -> `DFE_LOADER_CLICKHOUSE__PROTOCOL` (a double underscore for each level of nesting). A nested ENV value is parsed as a number, bool or list where it looks like one, so `DFE_LOADER_BUFFER__FLUSH_ROWS=50000` is a number. A secret field is the exception and is read as the exact string, so a numeric password or MaxMind account ID arrives as written.
 
+`clickhouse.username`, `clickhouse.password`, `kafka.sasl.username` and `kafka.sasl.password` take a literal value or a reference: `env:VAR` reads the variable and `file:path` reads the file. A reference is read once at startup, and one that can't be read stops startup with an error naming the variable or path, never the value. `vault:` and `aws:` references stop startup, because the loader is built without scalo's `secrets-vault` and `secrets-aws` features. SASL credentials are read only while SASL is on.
+
 A file that `--config` or `DFE_LOADER_CONFIG` names must exist. A missing one stops startup rather than running on the defaults.
 
 A `.env` is read when `--config` names no file, and then just the one in the working directory, into the environment the two ENV layers read. A `.env` in a parent directory belongs to another project and is never loaded.
