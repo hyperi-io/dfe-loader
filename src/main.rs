@@ -255,8 +255,8 @@ fn heap_allocated_bytes() -> usize {
 /// counts what jemalloc cannot see (librdkafka's glibc allocations, thread
 /// stacks, pages jemalloc keeps after a free), so jemalloc beats only the
 /// reservations fallback. The cost of keeping the kernel figure is that
-/// `memory.current` also counts reclaimable page cache, such as the mmap'd
-/// MaxMind database or a file DLQ, so the brake can engage a little early.
+/// `memory.current` also counts reclaimable page cache, such as a file DLQ, so
+/// the brake can engage a little early.
 #[cfg(any(feature = "jemalloc", test))]
 fn wants_heap_source(source: &scalo::memory::UsageSource) -> bool {
     use scalo::memory::UsageSource;

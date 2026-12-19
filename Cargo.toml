@@ -28,8 +28,8 @@ tokio = { version = ">=1.54.2, <2", features = ["full"] }
 tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-# `grippo-json` reads a record's top-level keys for the repeated-header check. Autoparse takes `parse`, `grippo-format-*` and `grippo-record`.
-scalo = { version = ">=2.14.81, <3", features = ["grippo-json", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
+# `grippo-json` reads a record's top-level keys for the repeated-header check. `grippo-field` holds the reputation blocklists. Autoparse takes `parse`, `grippo-format-*` and `grippo-record`.
+scalo = { version = ">=2.14.81, <3", features = ["grippo-json", "grippo-field", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order", "indexmap2"] }
@@ -55,8 +55,8 @@ metrics = ">=0.24.6, <0.25"
 tikv-jemalloc-ctl = { version = ">=0.8.0, <0.9", optional = true, features = ["stats"] }
 tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
 
-# GeoIP enrichment (mmap for long-running apps). scalo's geoip-download provisions the files.
-maxminddb = { version = ">=0.33.0, <0.34", features = ["mmap"] }
+# GeoIP enrichment. scalo's geoip-download provisions the files.
+maxminddb = ">=0.33.0, <0.34"
 
 # The official ClickHouse HTTP client. rustls-tls + rustls-tls-native-roots:
 # HTTPS for clients built with Client::default().

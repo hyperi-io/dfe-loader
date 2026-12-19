@@ -12,7 +12,7 @@
 
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use maxminddb::{Reader, geoip2};
@@ -328,80 +328,37 @@ impl Default for GeoIpEnricher {
     }
 }
 
-/// Check if an IP address is private/internal (RFC1918, loopback, link-local, etc.)
+/// Whether an IP address is private or internal: RFC 1918, loopback, link-local,
+/// broadcast, documentation, unspecified, carrier-grade NAT and IPv6 unique-local.
 ///
-/// This is a fast path to skip MMDB lookups for internal addresses.
+/// An IPv4-mapped IPv6 address is read as the IPv4 address it carries. A fast
+/// path to skip MMDB lookups for internal addresses.
 #[inline]
 pub fn is_private_ip(addr: &IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(ipv4) => is_private_ipv4(ipv4),
-        IpAddr::V6(ipv6) => is_private_ipv6(ipv6),
+    match addr.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || is_shared_address_space(v4)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
     }
 }
 
-/// Check if IPv4 address is private
+/// `100.64.0.0/10`, the carrier-grade NAT range of RFC 6598. std's `is_shared` is unstable.
 #[inline]
-fn is_private_ipv4(addr: &Ipv4Addr) -> bool {
-    // RFC1918 private ranges
-    addr.is_private()
-        // Loopback (127.0.0.0/8)
-        || addr.is_loopback()
-        // Link-local (169.254.0.0/16)
-        || addr.is_link_local()
-        // Broadcast
-        || addr.is_broadcast()
-        // Documentation/TEST-NET (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)
-        || is_documentation_ipv4(addr)
-        // Shared address space (100.64.0.0/10) - RFC6598 CGNAT
-        || is_shared_address_space(addr)
-        // Unspecified (0.0.0.0)
-        || addr.is_unspecified()
-}
-
-/// Check if IPv4 is in documentation range
-#[inline]
-fn is_documentation_ipv4(addr: &Ipv4Addr) -> bool {
-    let octets = addr.octets();
-    // TEST-NET-1: 192.0.2.0/24
-    (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-        // TEST-NET-2: 198.51.100.0/24
-        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-        // TEST-NET-3: 203.0.113.0/24
-        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-}
-
-/// Check if IPv4 is in CGNAT shared address space (100.64.0.0/10)
-#[inline]
-fn is_shared_address_space(addr: &Ipv4Addr) -> bool {
-    let octets = addr.octets();
-    octets[0] == 100 && (octets[1] & 0xC0) == 64
-}
-
-/// Check if IPv6 address is private/internal
-#[inline]
-fn is_private_ipv6(addr: &Ipv6Addr) -> bool {
-    // Loopback (::1)
-    addr.is_loopback()
-        // Unspecified (::)
-        || addr.is_unspecified()
-        // Unique local addresses (fc00::/7)
-        || is_unique_local_ipv6(addr)
-        // Link-local (fe80::/10)
-        || is_link_local_ipv6(addr)
-}
-
-/// Check if IPv6 is unique local (`fc00::/7`)
-#[inline]
-fn is_unique_local_ipv6(addr: &Ipv6Addr) -> bool {
-    let segments = addr.segments();
-    (segments[0] & 0xFE00) == 0xFC00
-}
-
-/// Check if IPv6 is link-local (`fe80::/10`)
-#[inline]
-fn is_link_local_ipv6(addr: &Ipv6Addr) -> bool {
-    let segments = addr.segments();
-    (segments[0] & 0xFFC0) == 0xFE80
+fn is_shared_address_space(addr: Ipv4Addr) -> bool {
+    let [first, second, ..] = addr.octets();
+    first == 100 && second & 0xC0 == 64
 }
 
 #[cfg(test)]
@@ -881,22 +838,14 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_ipv6_mapped_ipv4_private_counts_as_public() {
-        // IPv4-mapped IPv6 addresses ::ffff:10.0.0.1 do NOT match any of our
-        // IPv6 private patterns — they parse as IPv6 and fall through.
-        // This is a known limitation documented by this test.
-        let addr: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
-        // The is_private function does NOT unwrap mapped v4 → returns false
-        assert!(!is_private_ip(&addr));
-    }
-
-    #[test]
-    fn test_ipv6_mapped_ipv4_zero_is_unspecified() {
-        // ::ffff:0.0.0.0 is NOT "::" unspecified — it's a mapped IPv4.
-        // Parses as Ipv6 with non-zero segments (0xFFFF).
-        let addr: IpAddr = "::ffff:0.0.0.0".parse().unwrap();
-        assert!(!is_private_ip(&addr));
+    #[test_case::test_case("::ffff:10.0.0.1", true ; "mapped rfc1918")]
+    #[test_case::test_case("::ffff:127.0.0.1", true ; "mapped loopback")]
+    #[test_case::test_case("::ffff:100.64.0.1", true ; "mapped carrier-grade nat")]
+    #[test_case::test_case("::ffff:0.0.0.0", true ; "mapped unspecified")]
+    #[test_case::test_case("::ffff:8.8.8.8", false ; "mapped public")]
+    fn an_ipv4_mapped_address_reads_as_the_ipv4_it_carries(text: &str, private: bool) {
+        let addr: IpAddr = text.parse().unwrap();
+        assert_eq!(is_private_ip(&addr), private, "{text}");
     }
 
     #[test]
