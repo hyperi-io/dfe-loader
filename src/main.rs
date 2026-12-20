@@ -17,7 +17,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // A build at the x86-64-v3 floor refuses an older CPU with a message instead of SIGILL.
 scalo::require_cpu_floor!();
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,10 +41,6 @@ struct App {
 
     #[command(subcommand)]
     command: Option<StandardCommand>,
-
-    /// Generate Dockerfile from deployment contract and exit (default output: ./Dockerfile)
-    #[arg(long, value_name = "FILE", default_missing_value = "Dockerfile", num_args = 0..=1)]
-    emit_dockerfile: Option<PathBuf>,
 }
 
 impl ServiceApp for App {
@@ -279,23 +275,6 @@ async fn main() {
 
     let app = App::parse();
 
-    if let Some(output) = &app.emit_dockerfile {
-        let contract = Config::deployment_contract();
-        let content = match scalo::deployment::generate_dockerfile(&contract, None) {
-            Ok(content) => content,
-            Err(e) => {
-                eprintln!("fatal: the deployment contract is invalid: {e}");
-                std::process::exit(1);
-            }
-        };
-        if let Err(e) = std::fs::write(output, &content) {
-            eprintln!("fatal: could not write Dockerfile: {e}");
-            std::process::exit(1);
-        }
-        println!("Dockerfile generated at {}", output.display());
-        return;
-    }
-
     if let Err(e) = run_app(app).await {
         eprintln!("fatal: {e}");
         std::process::exit(1);
@@ -308,6 +287,8 @@ async fn main() {
     reason = "the tests set the process env, unsafe in edition 2024"
 )]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     /// The scalo cascade is a `OnceLock` and the env is process-global, so the

@@ -3,7 +3,7 @@
 
 //! JSON payload parsing, and the split of a message carrying several records.
 
-use scalo::framing::{DecodeLimits, Framing, JsonArray, JsonConcat};
+use scalo::framing::{DecodeLimits, Decoded, Framing, JsonArray, JsonConcat};
 
 use crate::Result;
 use crate::payload::LeadingBytes;
@@ -69,7 +69,8 @@ pub fn opens_json_array(payload: &[u8]) -> bool {
 /// a non-empty array of objects with nothing after its closing bracket is a
 /// batch of records: a scalar array, an empty one, or a body that does not
 /// parse is left untouched, so the format check and the DLQ still see exactly
-/// what arrived.
+/// what arrived. A body with an item the framing can't read is one that does
+/// not parse.
 pub fn split_json_array(payload: &[u8]) -> Option<Vec<&[u8]>> {
     if !opens_json_array(payload) {
         return None;
@@ -79,11 +80,36 @@ pub fn split_json_array(payload: &[u8]) -> Option<Vec<&[u8]>> {
         return None;
     }
 
-    let records = JsonArray
-        .decode(payload, &DecodeLimits::UNBOUNDED)
-        .ok()?
-        .records;
-    (!records.is_empty() && records.iter().all(|r| r.first() == Some(&b'{'))).then_some(records)
+    let records = well_formed(JsonArray.decode(payload, &DecodeLimits::UNBOUNDED).ok()?)?;
+    let is_batch = !records.is_empty()
+        && records.iter().all(|r| r.first() == Some(&b'{'))
+        && comma_separated(payload, &records);
+    is_batch.then_some(records)
+}
+
+/// True when one comma and only whitespace sits between each pair of
+/// neighbouring `records`, each a subslice of `payload`.
+///
+/// The array framing reads two values with no comma between them as two
+/// records, so a body missing one would split rather than stay whole.
+fn comma_separated(payload: &[u8], records: &[&[u8]]) -> bool {
+    let start = payload.as_ptr().addr();
+    records.windows(2).all(|pair| {
+        let gap = pair[0].as_ptr().addr() + pair[0].len() - start..pair[1].as_ptr().addr() - start;
+        payload.get(gap).is_some_and(|gap| {
+            gap.iter()
+                .filter(|b| !b.is_ascii_whitespace())
+                .eq(b",".iter())
+        })
+    })
+}
+
+/// The records of a unit that holds no item the framing could not read.
+///
+/// The framing decodes the values around a bad item, and splitting the unit
+/// would leave the bad item's bytes behind, so a unit holding one stays whole.
+fn well_formed(decoded: Decoded<'_>) -> Option<Vec<&[u8]>> {
+    decoded.malformed.is_empty().then_some(decoded.records)
 }
 
 /// True when the payload carries a record boundary -- a closing brace meeting
@@ -127,10 +153,7 @@ pub fn split_ndjson(payload: &[u8]) -> Option<Vec<&[u8]>> {
     if !has_ndjson_boundary(payload) {
         return None;
     }
-    let records = JsonConcat
-        .decode(payload, &DecodeLimits::UNBOUNDED)
-        .ok()?
-        .records;
+    let records = well_formed(JsonConcat.decode(payload, &DecodeLimits::UNBOUNDED).ok()?)?;
     (records.len() > 1 && records.iter().all(|r| r.first() == Some(&b'{'))).then_some(records)
 }
 
@@ -271,10 +294,14 @@ mod tests {
             br#"[{"a": 1}] junk"#.as_slice(),
             br#"[{"a":1}], {"b":2}]"#,
             br#"[{"a":1}]]"#,
+            br#"[{"a":1},, {"b":2}]"#,
+            br#"[{"a":1} {"b":2}]"#,
+            br"[{}{]]",
+            br#"[{"a":1}, junk, {"b":2}]"#,
         ] {
             assert!(
                 split_json_array(trailing).is_none(),
-                "bytes after the closing bracket keep {} whole for the DLQ",
+                "bytes the framing can't read keep {} whole for the DLQ",
                 String::from_utf8_lossy(trailing)
             );
         }
@@ -363,6 +390,10 @@ mod tests {
         assert!(
             split_ndjson(b"{\"a\": 1}\n{\"b\": 2}\njunk").is_none(),
             "a body the stream stops short of is not a batch of records"
+        );
+        assert!(
+            split_ndjson(b"{\"a\": 1}\njunk\n{\"b\": 2}").is_none(),
+            "bytes between records keep the body whole for the DLQ"
         );
         assert!(
             split_ndjson(b"{\"a\": 1}\n[2]\n{\"b\": 3}").is_none(),

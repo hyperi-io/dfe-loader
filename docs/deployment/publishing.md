@@ -137,7 +137,7 @@ release:
 
 `library` moves with the scalo version in `Cargo.toml`: a scalo-service release ships the schema for, and renders, only the contract version its scalo release writes. To see the chart a release would ship, build the binary and run `hyperi-ci chart assemble --binary target/debug/dfe-loader --image ghcr.io/hyperi-io/dfe-loader:<tag>@sha256:<digest> --version <version>`. It prints the chart directory it wrote.
 
-The `Dockerfile` is generated from the app's deployment contract by scalo and copies in the binary CI built. Do not edit it by hand. Regenerate it with `dfe-loader --emit-dockerfile`. `tests/integration/helm_contract.rs` fails when the committed `Dockerfile` drifts from the contract.
+The `Dockerfile` is generated from the app's deployment contract by scalo and copies in the binary CI built. Do not edit it by hand. Regenerate it with `dfe-loader emit-dockerfile > Dockerfile`. `tests/integration/helm_contract.rs` fails when the committed `Dockerfile` drifts from the contract.
 
 For a stable release `v<version>`:
 
