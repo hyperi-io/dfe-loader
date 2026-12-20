@@ -6,7 +6,7 @@
 //! The reloader polls the file's mtime (which works on S3, NFS and FUSE
 //! mounts), reloads on SIGHUP, and debounces rapid changes. This module adds
 //! the loader's own rules: a reload loads with [`Config::load`] and applies
-//! only a config that passes [`validate_config`].
+//! only a config that passes `validate_config`.
 //!
 //! ```ignore
 //! use dfe_loader::config::{Config, SharedConfig, config_reloader};
@@ -33,7 +33,7 @@ use crate::Result;
 /// A reloader for the config file at `path`, started with `.start()`.
 ///
 /// Rereads the file every `poll_interval` and on SIGHUP, waiting `debounce`
-/// between reloads, and applies a config only once [`validate_config`] accepts it.
+/// between reloads, and applies a config only once `validate_config` accepts it.
 pub fn config_reloader(
     path: &Path,
     poll_interval: Duration,
