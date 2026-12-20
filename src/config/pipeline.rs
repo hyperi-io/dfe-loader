@@ -239,7 +239,7 @@ pub use scalo::geoip_download::GeoIpProvider;
 /// contract mounts a writable volume for them.
 pub(crate) const GEOIP_DATA_DIR: &str = "/var/lib/dfe/geoip";
 
-/// Auto-download settings for `GeoIP` databases: scalo's shape, with the loader's data directory.
+/// Auto-download settings for `GeoIP` databases: scalo's fields, with the loader's data directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct AutoDownloadConfig {

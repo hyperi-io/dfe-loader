@@ -1225,7 +1225,7 @@ $defs:
       type: string
       const: custom
   AutoDownloadConfig:
-    description: "Auto-download settings for `GeoIP` databases: scalo's shape, with the loader's data directory."
+    description: "Auto-download settings for `GeoIP` databases: scalo's fields, with the loader's data directory."
     type: object
     properties:
       enabled:
