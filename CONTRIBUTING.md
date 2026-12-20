@@ -38,6 +38,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -61,6 +63,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -82,15 +85,17 @@ flowchart LR
     end
     subgraph transform["2 Transform"]
         direction TB
-        router["<b>Router</b>"] ~~~ extractor["<b>HeaderExtractor</b>"] ~~~ enrichment["<b>EnrichmentPipeline</b>"]
+        router["<b>Router</b>"] ~~~ extractor["<b>HeaderExtractor</b>"]
+        enrichment["<b>EnrichmentPipeline</b>"]
     end
     subgraph insertlayer["3 Buffer and insert"]
         direction TB
-        buffers["<b>BufferManager</b>"] ~~~ inserter["<b>Inserter</b>"]
+        buffers["<b>BufferManager</b>"]
+        inserter["<b>Inserter</b>"]
     end
     subgraph chlayer["4 ClickHouse layer"]
         direction TB
-        queryclient["<b>ClickHouseQueryClient</b>"] ~~~ schemacache["<b>SchemaCache</b>"] ~~~ dynamic["<b>dfe_clickhouse</b><br/><span>dynamic</span>"] ~~~ chclient["<b>ChClient</b>"]
+        queryclient["<b>ClickHouseQueryClient</b>"] ~~~ schemacache["<b>SchemaCache</b>"] ~~~ dynamic["<b>dfe_clickhouse::dynamic</b>"] ~~~ chclient["<b>ChClient</b>"]
     end
     orchestration --> transform
     orchestration --> insertlayer
@@ -160,7 +165,7 @@ A passing run lies three ways. `require_clickhouse!()` returns early, and the te
 Inbound, declared in `dfe-infra/suite.yaml`:
 
 - scalo-rs -> dfe-loader (`cargo-dep`): `Cargo.toml` takes `scalo` by range for transports, config cascade, CLI, metrics, deployment contract and DLQ. A scalo release reaches this repo here.
-- scalo-rs -> dfe-loader (`generated-file`, lockstep): `Dockerfile` is emitted by `scalo::deployment::generate_dockerfile()` at the schema version its header names. Regenerate with `dfe-loader --emit-dockerfile` and commit the diff.
+- scalo-rs -> dfe-loader (`generated-file`, lockstep): `Dockerfile` is emitted by `scalo::deployment::generate_dockerfile()` at the schema version its header names. Regenerate with `dfe-loader emit-dockerfile > Dockerfile` and commit the diff.
 
 Outbound, so what a change here can break:
 
