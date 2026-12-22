@@ -402,8 +402,8 @@ against the current schema. Over native the block declares the types.
 A rejected insert is classified by the server's exception code, read with
 `dfe_clickhouse::ServerException::parse` over HTTP and carried structurally
 over native, never by the words of the message:
-a parse rejection echoes the offending row back. The loader keeps at most 1 MiB
-of any error text, because the client reads a whole error body into memory.
+a parse rejection echoes the offending row back. The loader keeps the
+first 4 KB of any error text, with the full length beside it.
 
 ## Key metrics
 
