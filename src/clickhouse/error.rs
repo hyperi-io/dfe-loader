@@ -290,7 +290,7 @@ pub fn classify_json_insert_error(err: &clickhouse::error::Error) -> ErrorCatego
         };
     }
 
-    match classify_from_message(&error_text(err)) {
+    match classify_from_message(&with_causes(err)) {
         ErrorCategory::Data => ErrorCategory::Transient,
         category => category,
     }
@@ -299,7 +299,7 @@ pub fn classify_json_insert_error(err: &clickhouse::error::Error) -> ErrorCatego
 /// Longest error text the loader keeps. A proxy page or a server rejection that
 /// quotes a record would otherwise ride whole into every log line and dead-letter
 /// reason.
-pub(crate) const ERROR_TEXT_CAP: usize = 4096;
+pub(crate) const ERROR_TEXT_CAP: usize = 1024;
 
 /// `text`, or where it is longer than `max` bytes its head and its full length.
 ///

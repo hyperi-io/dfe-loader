@@ -403,7 +403,7 @@ A rejected insert is classified by the server's exception code, read with
 `dfe_clickhouse::ServerException::parse` over HTTP and carried structurally
 over native, never by the words of the message:
 a parse rejection echoes the offending row back. The loader keeps the
-first 4 KB of any error text, with the full length beside it.
+first 1 KB of any error text, with the full length beside it.
 
 ## Key metrics
 

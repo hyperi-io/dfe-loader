@@ -94,7 +94,7 @@ fn count_external_replaced(topic: &str, replaced: TenantReplaced) {
 }
 
 /// Most unstored field names one log line holds, and the longest name it holds.
-const UNSTORED_LOGGED: (usize, usize) = (20, 128);
+const UNSTORED_LOGGED: (usize, usize) = (8, 128);
 
 /// The field names a log line shows. The sender picks both their number and
 /// their length.
@@ -723,7 +723,7 @@ mod tests {
         let mut fields: Vec<String> = (0..30).map(|n| format!("field_{n}")).collect();
         fields[1] = "k".repeat(1 << 20);
         let shown = shown_fields(&fields);
-        assert_eq!(shown.len(), 20);
+        assert_eq!(shown.len(), 8);
         assert_eq!(shown[0], "field_0");
         assert_eq!(shown[1], "... (1048576 bytes)");
     }
