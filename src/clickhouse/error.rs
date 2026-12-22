@@ -363,7 +363,7 @@ fn server_text(code: i32, message: &str) -> String {
 }
 
 /// `text` cut to `ERROR_TEXT_CAP`.
-pub(crate) fn capped(text: String) -> String {
+fn capped(text: String) -> String {
     match cut_text(&text, ERROR_TEXT_CAP) {
         Cow::Borrowed(_) => text,
         Cow::Owned(cut) => cut,

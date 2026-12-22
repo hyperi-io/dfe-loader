@@ -54,8 +54,8 @@ use crate::clickhouse::client_http::{
 };
 use crate::clickhouse::config::{InsertFormat, Timeouts};
 use crate::clickhouse::error::{
-    ErrorCategory, capped, classify_dynamic_error, classify_json_insert_error, error_text,
-    is_schema_drift_error, is_server_refusal, retries, server_code,
+    ERROR_TEXT_CAP, ErrorCategory, classify_dynamic_error, classify_json_insert_error, cut_text,
+    error_text, is_schema_drift_error, is_server_refusal, retries, server_code,
 };
 use crate::clickhouse::{ClickHouseQueryClient, SchemaCache};
 
@@ -583,13 +583,15 @@ impl Inserter {
         encoded_against: Option<&DynamicSchema>,
     ) -> DynamicVerdict {
         let (db, tbl) = parse_db_table(table, &self.database);
-        let message = capped(format!("RowBinary insert: {e}"));
+        // Every decision reads the whole text. The error handed back holds the cut.
+        let text = format!("RowBinary insert: {e}");
+        let message = cut_text(&text, ERROR_TEXT_CAP).into_owned();
         // A transport failure or a schema mismatch can carry the server's own
         // answer, and that answer is read like any other refusal.
         let answered = matches!(
             e,
             DynamicError::Transport { .. } | DynamicError::SchemaMismatch { .. }
-        ) && server_code(&message).is_some();
+        ) && server_code(&text).is_some();
         // Another attempt inside this cycle only keeps the event loop
         // blocked, so a timeout or a dropped connection goes back to be held.
         if e.is_timed_out() || (matches!(e, DynamicError::Transport { .. }) && !answered) {
@@ -600,8 +602,8 @@ impl Inserter {
             return DynamicVerdict::Return(crate::Error::ClickHouse(message));
         }
         if is_server_refusal(e) || answered {
-            return match server_code(&message) {
-                Some(code) if retries(code, &message) => {
+            return match server_code(&text) {
+                Some(code) if retries(code, &text) => {
                     DynamicVerdict::Return(crate::Error::ClickHouse(message))
                 }
                 Some(_) if self.schema_unchanged(db, tbl, encoded_against).await => {
@@ -616,7 +618,7 @@ impl Inserter {
                 Some(_) => DynamicVerdict::Retry(crate::Error::ClickHouse(message)),
                 // No code: nothing was decided about the rows, and only the
                 // client's own drift wording is worth a fresh schema.
-                None if is_schema_drift_error(&message) => {
+                None if is_schema_drift_error(&text) => {
                     DynamicVerdict::Retry(crate::Error::ClickHouse(message))
                 }
                 None => DynamicVerdict::Return(crate::Error::ClickHouse(message)),
@@ -631,7 +633,7 @@ impl Inserter {
             | DynamicError::EmptySchema { .. } => {
                 DynamicVerdict::Retry(crate::Error::ClickHouse(message))
             }
-            _ if is_schema_drift_error(&message) => {
+            _ if is_schema_drift_error(&text) => {
                 DynamicVerdict::Retry(crate::Error::ClickHouse(message))
             }
             // Only an encoding failure is a verdict on the payload. A type
@@ -757,7 +759,7 @@ impl Inserter {
                 warn!(
                     table = %table,
                     attempt,
-                    error = %e,
+                    error = %cut_text(&e.to_string(), ERROR_TEXT_CAP),
                     delay_ms = delay.as_millis(),
                     refresh_on_error = self.refresh_on_error,
                     "Schema issue during the insert, retrying against the table's current schema"
