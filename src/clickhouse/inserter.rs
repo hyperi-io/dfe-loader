@@ -54,7 +54,7 @@ use crate::clickhouse::client_http::{
 };
 use crate::clickhouse::config::{InsertFormat, Timeouts};
 use crate::clickhouse::error::{
-    ErrorCategory, classify_dynamic_error, classify_json_insert_error, error_text,
+    ErrorCategory, capped, classify_dynamic_error, classify_json_insert_error, error_text,
     is_schema_drift_error, is_server_refusal, retries, server_code,
 };
 use crate::clickhouse::{ClickHouseQueryClient, SchemaCache};
@@ -583,7 +583,7 @@ impl Inserter {
         encoded_against: Option<&DynamicSchema>,
     ) -> DynamicVerdict {
         let (db, tbl) = parse_db_table(table, &self.database);
-        let message = format!("RowBinary insert: {e}");
+        let message = capped(format!("RowBinary insert: {e}"));
         // A transport failure or a schema mismatch can carry the server's own
         // answer, and that answer is read like any other refusal.
         let answered = matches!(
@@ -596,7 +596,7 @@ impl Inserter {
             return DynamicVerdict::Return(crate::Error::ClickHouse(message));
         }
         if classify_dynamic_error(e) == ErrorCategory::Fatal {
-            error!(table = %table, error = %e, "Fatal error, not retrying");
+            error!(table = %table, error = %message, "Fatal error, not retrying");
             return DynamicVerdict::Return(crate::Error::ClickHouse(message));
         }
         if is_server_refusal(e) || answered {

@@ -24,6 +24,7 @@ use scalo::grippo::expr::names;
 use scalo::grippo::path::PathStep;
 use tracing::{debug, warn};
 
+use crate::clickhouse::error::{ERROR_TEXT_CAP, cut_text};
 use crate::config::ComputedColumnsConfig;
 use crate::metrics::names;
 
@@ -78,7 +79,7 @@ impl CompiledColumn {
                 table = %table,
                 column = %self.destination,
                 stage = failures.stage,
-                error = %error,
+                error = %cut_text(&error.to_string(), ERROR_TEXT_CAP),
                 "Computed column expression failed, leaving the column unset (logged once per table and column)"
             );
         }
