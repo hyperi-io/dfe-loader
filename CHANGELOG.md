@@ -3,6 +3,51 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.18.78](https://github.com/hyperi-io/dfe-loader/compare/v1.18.77...v1.18.78) (2026-12-22)
+
+### What's Changed
+* fix(build): add pclmulqdq to the local x86_64 CPU floor by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/409
+* fix: serve the gRPC Push listener over TLS by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/407
+* fix(ci): grant id-token write for release signing by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/408
+* fix(deps): move to scalo 2.14.68 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/410
+* fix(kafka): commit with the tokens recv handed out by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/412
+* fix(test): drop assignment check from test_kafka_transport_commit_offset by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/413
+* fix(test): raise topic lifecycle cut-off to 480 s by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/414
+* fix(security): move serde_json to 1.0.157 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/415
+* fix(tls): take ClickHouse client TLS from scalo by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/416
+* fix(grpc): add allow_insecure_transport opt-in by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/417
+* fix(tls): move to scalo 2.14.73 and cnsa2 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/418
+* fix(tls): add a releases exception to the version check by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/419
+* fix(deps): move to scalo 2.14.74 and grippo 0.4.0 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/420
+* fix(deps): move serde to 1.0.230 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/421
+* fix(payload): read header keys with grippo by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/422
+* fix(buffer): drop the unused object pool by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/424
+* fix(parse): use std's subslice_range for batch element ends by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/426
+* perf(payload): keep the transport's payload buffer by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/427
+* fix(security): cap record-supplied table names and pushed topics by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/428
+* fix(datetime): clamp epoch nanos, add fuzz targets by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/429
+* fix(routing): share the table name check with the fuzz bodies by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/430
+* test(bench): add the instr bench target by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/423
+* fix: autoparse and move to scalo 2.14.81 and grippo 0.5.0 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/431
+* fix(deps): move to grippo 0.5.1 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/432
+* fix(deps): move to grippo 0.5.4 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/433
+* fix(column-meta): merge config and DDL directives per field by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/435
+* fix: resolve the kafka SASL secret spec by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/436
+* fix: remove dead code from the loader by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/437
+* fix: use grippo and scalo for names, arrays and paths by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/438
+* fix: read private and blocked IPs through std and IpSet by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/439
+* fix(docs): redraw 14 diagrams to the house style by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/440
+* fix(bench): move to bench-harness 8dcd5f6 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/441
+* fix: move to scalo 2.14.83 and grippo 0.5.7 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/442
+* fix(docs): stop linking public docs to a private fn by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/443
+* docs: say RowBinary cuts ClickHouse ingest CPU by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/444
+* fix(docs): name the GeoIP settings fields by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/445
+* fix(docs): link CEL to cel.dev on the pages that name it by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/446
+* fix(deps): update redpandadata/redpanda Docker tag to v26.2.8 by @renovate[bot] in https://github.com/hyperi-io/dfe-loader/pull/447
+* fix(deps): update Rust crate dfe-clickhouse to >=0.1.12, <0.2 by @renovate[bot] in https://github.com/hyperi-io/dfe-loader/pull/448
+* fix(deps): move to scalo 2.14.84 and grippo 0.5.10 by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/449
+* fix(clickhouse): keep logged error text to 1 KB by @catinspace-au in https://github.com/hyperi-io/dfe-loader/pull/450
+
 ## [1.18.77](https://github.com/hyperi-io/dfe-loader/compare/v1.18.76...v1.18.77) (2026-12-01)
 
 ### What's Changed
