@@ -11,6 +11,7 @@
 //! Created per-batch in the orchestrator's event loop. Borrows are released
 //! before the sequential phase begins — the borrow checker enforces this.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -19,6 +20,7 @@ use tracing::{debug, error, trace, warn};
 
 use crate::clickhouse::SharedSchemaCache;
 use crate::clickhouse::TableSchema;
+use crate::clickhouse::error::cut_text;
 use crate::column_meta::ColumnMetaCache;
 use crate::config::{CaptureMode, Config};
 use crate::metrics::names;
@@ -91,6 +93,20 @@ fn count_external_replaced(topic: &str, replaced: TenantReplaced) {
     }
 }
 
+/// Most unstored field names one log line holds, and the longest name it holds.
+const UNSTORED_LOGGED: (usize, usize) = (8, 128);
+
+/// The field names a log line shows. The sender picks both their number and
+/// their length.
+fn shown_fields(fields: &[String]) -> Vec<Cow<'_, str>> {
+    let (most, longest) = UNSTORED_LOGGED;
+    fields
+        .iter()
+        .take(most)
+        .map(|field| cut_text(field, longest))
+        .collect()
+}
+
 /// Report payload fields that land nowhere, at most once a minute, so a source
 /// field a table has no column for is not lost unseen.
 fn log_fields_unstored(table: &str, fields: &[String]) {
@@ -99,7 +115,8 @@ fn log_fields_unstored(table: &str, fields: &[String]) {
     if scalo::logger::log_debounced(&UNSTORED_TS, 60_000) {
         warn!(
             table = %table,
-            fields = ?fields,
+            fields = ?shown_fields(fields),
+            total = fields.len(),
             "Payload fields match no column and the table has no _json column, so they are not stored (max 1 per 60s)"
         );
     }
@@ -534,7 +551,7 @@ mod tests {
     use crate::routing::Router;
     use crate::transform::{ComputedColumnCache, HeaderExtractor, Transformer};
 
-    use super::MessageProcessor;
+    use super::{MessageProcessor, shown_fields};
 
     /// Helper: build all dependencies from default configs for processor tests.
     struct TestHarness {
@@ -700,6 +717,16 @@ mod tests {
     // ========================================================================
     // Format detection and parsing
     // ========================================================================
+
+    #[test]
+    fn shown_fields_bounds_the_names_a_sender_picks() {
+        let mut fields: Vec<String> = (0..30).map(|n| format!("field_{n}")).collect();
+        fields[1] = "k".repeat(1 << 20);
+        let shown = shown_fields(&fields);
+        assert_eq!(shown.len(), 8);
+        assert_eq!(shown[0], "field_0");
+        assert_eq!(shown[1], "... (1048576 bytes)");
+    }
 
     #[test]
     fn process_valid_json_produces_processed_message() {

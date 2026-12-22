@@ -22,6 +22,8 @@
 //! - **Fatal**: Don't retry, fail the batch
 //!   - Auth failures, unknown table, syntax errors
 
+use std::borrow::Cow;
+
 use dfe_clickhouse::ServerException;
 use dfe_clickhouse::dynamic::DynamicError;
 use thiserror::Error;
@@ -288,19 +290,32 @@ pub fn classify_json_insert_error(err: &clickhouse::error::Error) -> ErrorCatego
         };
     }
 
-    match classify_from_message(&error_text(err)) {
+    match classify_from_message(&with_causes(err)) {
         ErrorCategory::Data => ErrorCategory::Transient,
         category => category,
     }
 }
 
-/// Longest client error text the loader keeps: the client reads a whole error
-/// body into memory, and a proxy page that size would otherwise ride into every
-/// log line and dead-letter reason.
-const ERROR_TEXT_CAP: usize = 1 << 20;
+/// Longest error text the loader keeps. A proxy page or a server rejection that
+/// quotes a record would otherwise ride whole into every log line and dead-letter
+/// reason.
+pub(crate) const ERROR_TEXT_CAP: usize = 1024;
 
-/// The text a client error is classified, logged and dead-lettered by, at most
-/// `ERROR_TEXT_CAP` bytes. A server rejection reads
+/// `text`, or where it is longer than `max` bytes its head and its full length.
+///
+/// The cut falls on the last white space, so no part of a longer value is left
+/// for the log scrubber to miss.
+pub(crate) fn cut_text(text: &str, max: usize) -> Cow<'_, str> {
+    if text.len() <= max {
+        return Cow::Borrowed(text);
+    }
+    let head = &text[..text.floor_char_boundary(max)];
+    let kept = head.rfind(char::is_whitespace).unwrap_or(0);
+    Cow::Owned(format!("{}... ({} bytes)", &head[..kept], text.len()))
+}
+
+/// The text a client error is classified, logged and dead-lettered by, cut to
+/// `ERROR_TEXT_CAP`. A server rejection reads
 /// `server error code {code}: {message}`, which [`server_code`] reads back.
 #[must_use]
 pub fn error_text(err: &clickhouse::error::Error) -> String {
@@ -347,9 +362,12 @@ fn server_text(code: i32, message: &str) -> String {
     format!("server error code {code}: {message}")
 }
 
-fn capped(mut text: String) -> String {
-    text.truncate(text.floor_char_boundary(ERROR_TEXT_CAP));
-    text
+/// `text` cut to `ERROR_TEXT_CAP`.
+fn capped(text: String) -> String {
+    match cut_text(&text, ERROR_TEXT_CAP) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(cut) => cut,
+    }
 }
 
 /// The server's exception code in error text, wherever it is nested: the
@@ -794,14 +812,30 @@ mod tests {
     }
 
     #[test]
-    fn error_text_is_capped_on_a_char_boundary() {
-        let page = format!(
-            "Code: 1000. DB::Exception: {}x",
-            "\u{e9}".repeat(ERROR_TEXT_CAP)
-        );
-        let text = error_text(&clickhouse::error::Error::BadResponse(page));
-        assert!(text.len() <= ERROR_TEXT_CAP, "{}", text.len());
-        assert!(text.starts_with("server error code 1000: "));
+    fn cut_text_keeps_whole_words_and_names_the_length() {
+        for (text, max, expected) in [
+            ("short", 5, "short"),
+            ("", 0, ""),
+            ("path a.b.c twice", 10, "path... (16 bytes)"),
+            ("onelongtoken", 4, "... (12 bytes)"),
+            ("a \u{e9}\u{e9}\u{e9}", 5, "a... (8 bytes)"),
+        ] {
+            assert_eq!(cut_text(text, max), expected, "{text:?} at {max}");
+        }
+    }
+
+    #[test]
+    fn a_rejection_that_quotes_a_record_keeps_its_code_and_verdict() {
+        let path = "\u{e9}k".repeat(1 << 18);
+        let err = clickhouse::error::Error::BadResponse(format!(
+            "Code: 117. DB::Exception: Cannot insert data into JSON column: Duplicate path \
+             found during parsing JSON object: {path}. (INCORRECT_DATA)"
+        ));
+        let text = error_text(&err);
+        assert!(text.len() < ERROR_TEXT_CAP + 32, "{}", text.len());
+        assert!(!text.contains('\u{e9}'), "part of the path is left: {text}");
+        assert_eq!(server_code(&text), Some(117));
+        assert_eq!(classify_json_insert_error(&err), ErrorCategory::Data);
     }
 
     #[test]
