@@ -12,7 +12,7 @@ services:
   clickhouse:
     # Matches CLICKHOUSE_TAG in tests/common/containers.rs and dfe-infra's
     # services.clickhouse-version.
-    image: clickhouse/clickhouse-server:26.3.42.3@sha256:21d572843e59539c7d100286b6f5a6053c341fe4b33c2d7b74b1ff7cb24c5399
+    image: clickhouse/clickhouse-server:26.8.66.20@sha256:c787699094569e879f7cb8e51145b75096785f7782eaca24aa88ddba19cb1fda
     container_name: clickhouse-dev
     ports:
       - "9000:9000"

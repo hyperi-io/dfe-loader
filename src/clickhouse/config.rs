@@ -20,13 +20,13 @@ use serde::{Deserialize, Serialize};
 pub enum Transport {
     /// Native TCP protocol (port 9000, 9440 with TLS), through
     /// `dfe_clickhouse::TcpClient`. `RowBinary` inserts only.
-    #[default]
     Native,
 
     /// HTTP protocol (port 8123).
     ///
     /// Better compatibility with proxies, load balancers, and firewalls.
     /// Uses `JSONEachRow` format for dynamic schema inserts.
+    #[default]
     Http,
 }
 
@@ -90,19 +90,19 @@ impl std::fmt::Display for InsertFormat {
 /// ```rust
 /// use dfe_loader::clickhouse::{ClickHouseConfig, Transport};
 ///
-/// // Native protocol (default, port 9000)
+/// // Native protocol (port 9000)
 /// let native_config = ClickHouseConfig {
 ///     hosts: vec!["clickhouse-1:9000".to_string()],
+///     transport: Transport::Native,
 ///     database: "events".to_string(),
 ///     username: "app_user".to_string(),
 ///     password: "secret".into(),
 ///     ..Default::default()
 /// };
 ///
-/// // HTTP protocol (port 8123)
+/// // HTTP protocol (default, port 8123)
 /// let http_config = ClickHouseConfig {
 ///     hosts: vec!["clickhouse-1:8123".to_string()],
-///     transport: Transport::Http,
 ///     database: "events".to_string(),
 ///     username: "app_user".to_string(),
 ///     password: "secret".into(),
@@ -248,8 +248,8 @@ const fn default_compression() -> bool {
 impl Default for ClickHouseConfig {
     fn default() -> Self {
         Self {
-            hosts: vec!["localhost:9000".to_string()],
-            transport: Transport::Native,
+            hosts: vec!["localhost:8123".to_string()],
+            transport: Transport::default(),
             insert_format: InsertFormat::RowBinary,
             database: "dfe".to_string(),
             username: "default".to_string(),
@@ -368,8 +368,8 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = ClickHouseConfig::default();
-        assert_eq!(config.hosts, vec!["localhost:9000"]);
-        assert_eq!(config.transport, Transport::Native);
+        assert_eq!(config.hosts, vec!["localhost:8123"]);
+        assert_eq!(config.transport, Transport::Http);
         assert_eq!(config.database, "dfe");
         assert_eq!(config.username, "default");
         assert_eq!(config.password.expose(), "");
@@ -384,14 +384,14 @@ mod tests {
 
     #[test]
     fn test_default_port() {
-        let native = ClickHouseConfig::default();
-        assert_eq!(native.default_port(), 9000);
+        let http = ClickHouseConfig::default();
+        assert_eq!(http.default_port(), 8123);
 
-        let http = ClickHouseConfig {
-            transport: Transport::Http,
+        let native = ClickHouseConfig {
+            transport: Transport::Native,
             ..Default::default()
         };
-        assert_eq!(http.default_port(), 8123);
+        assert_eq!(native.default_port(), 9000);
     }
 
     #[test]
@@ -594,6 +594,7 @@ mod tests {
     fn validate_cloud_host_without_tls_warns() {
         let config = ClickHouseConfig {
             hosts: vec!["abc.clickhouse.cloud:9440".to_string()],
+            transport: Transport::Native,
             tls: false,
             ..Default::default()
         };
@@ -610,6 +611,7 @@ mod tests {
     fn validate_cloud_host_with_tls_is_clean() {
         let config = ClickHouseConfig {
             hosts: vec!["abc.clickhouse.cloud:9440".to_string()],
+            transport: Transport::Native,
             tls: true,
             ..Default::default()
         };

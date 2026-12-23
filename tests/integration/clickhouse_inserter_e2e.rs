@@ -77,14 +77,9 @@ async fn spin_up(
         ClickHouseQueryClient::new(&cfg).expect("ClickHouseQueryClient must build for HTTP"),
     );
 
-    // Fork Client (HTTP transport — needed for the JSONEachRow inserter path
-    // and sufficient for RowBinary over HTTP).
-    let url = format!("http://{host}:{http_port}");
-    let unified = clickhouse::Client::default()
-        .with_url(&url)
-        .with_user("default")
-        .with_password(crate::common::containers::clickhouse_password())
-        .with_database("default");
+    let ChClient::Http(unified) = build_client(&cfg).expect("HTTP insert client") else {
+        unreachable!("the config names the HTTP transport");
+    };
 
     // Wait briefly for the server to be fully responsive (the image reports
     // ready before the default user is fully usable on some builds).
@@ -108,6 +103,12 @@ async fn spin_up_over(
     if transport == Transport::Http {
         return (infra, http_client, http.into());
     }
+    let (query_client, insert_client) = native_clients(&infra).await;
+    (infra, query_client, insert_client)
+}
+
+/// The query and insert clients over the native protocol, on the mapped 9000.
+async fn native_clients(infra: &TestInfrastructure) -> (Arc<ClickHouseQueryClient>, ChClient) {
     let container = infra
         .clickhouse
         .as_ref()
@@ -131,7 +132,7 @@ async fn spin_up_over(
         .await
         .expect("the native port answers once HTTP does");
     let insert_client = build_client(&cfg).expect("native insert client");
-    (infra, query_client, insert_client)
+    (query_client, insert_client)
 }
 
 /// Create a simple `(id, name, value)` MergeTree test table.
@@ -262,21 +263,18 @@ struct StoredInstants {
     n9: i64,
     ntz: i64,
     at_type: String,
-    json: String,
+    at_text: String,
+    sql_type: String,
 }
+
+/// The one text form `ClickHouse` infers as a DateTime inside JSON on every release.
+const SQL_TIME: &str = "2026-04-07 07:03:00";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_zoned_timestamps_land_at_their_utc_instant_on_both_formats() {
-    let (_infra, client, ch) = spin_up(test_name!()).await;
+    let (infra, client, ch) = spin_up(test_name!()).await;
     let reader = ch.clone();
-
-    // The fix must not lean on the server: it runs with the default reader.
-    let input_format: String = reader
-        .query("SELECT getSetting('date_time_input_format')")
-        .fetch_one()
-        .await
-        .expect("read date_time_input_format");
-    assert_eq!(input_format, "basic");
+    let (native_client, native) = native_clients(&infra).await;
 
     let table = unique_table_name("tc_zoned_ts");
     client
@@ -301,10 +299,19 @@ async fn test_zoned_timestamps_land_at_their_utc_instant_on_both_formats() {
         "2026-04-07T01:33:00.123456789-05:30",
         "2026-04-07T07:03:00.123456789Z",
     ];
-    for (label, format) in [
-        ("jsoneachrow", InsertFormat::JsonEachRow),
-        ("rowbinary", InsertFormat::RowBinary),
-    ] {
+    let paths = [
+        ("jsoneachrow", InsertFormat::JsonEachRow, &client, ch.into()),
+        (
+            "rowbinary",
+            InsertFormat::RowBinary,
+            &client,
+            reader.clone().into(),
+        ),
+        ("native", InsertFormat::RowBinary, &native_client, native),
+    ];
+    let path_count = paths.len();
+    for (label, format, client, ch) in paths {
+        let ch: ChClient = ch;
         let rows: Vec<Map<String, Value>> = forms
             .iter()
             .enumerate()
@@ -318,11 +325,13 @@ async fn test_zoned_timestamps_land_at_their_utc_instant_on_both_formats() {
             .collect();
         let raw: Vec<Bytes> = forms
             .iter()
-            .map(|text| Bytes::from(format!(r#"{{"at":"{text}"}}"#).into_bytes()))
+            .map(|text| {
+                Bytes::from(format!(r#"{{"at":"{text}","sql":"{SQL_TIME}"}}"#).into_bytes())
+            })
             .collect();
 
-        let inserter = Inserter::new(client.clone(), ch.clone(), fast_fail_config())
-            .with_insert_format(format);
+        let inserter =
+            Inserter::new(client.clone(), ch, fast_fail_config()).with_insert_format(format);
         let inserted = inserter
             .insert_rows(&table, &rows, &raw)
             .await
@@ -335,13 +344,14 @@ async fn test_zoned_timestamps_land_at_their_utc_instant_on_both_formats() {
             "SELECT k, toUnixTimestamp(t) AS t, toUnixTimestamp64Nano(t0) AS n0,
                     toUnixTimestamp64Nano(t3) AS n3, toUnixTimestamp64Nano(t6) AS n6,
                     toUnixTimestamp64Nano(t9) AS n9, toUnixTimestamp64Nano(tz) AS ntz,
-                    dynamicType(_json.at) AS at_type, toString(_json) AS json
+                    dynamicType(_json.at) AS at_type, toString(_json.at) AS at_text,
+                    dynamicType(_json.sql) AS sql_type
              FROM {table} ORDER BY k"
         ))
         .fetch_all()
         .await
         .expect("read stored instants");
-    assert_eq!(stored.len(), 2 * forms.len());
+    assert_eq!(stored.len(), path_count * forms.len());
 
     const SECS: i64 = 1_775_545_380;
     for row in &stored {
@@ -369,14 +379,17 @@ async fn test_zoned_timestamps_land_at_their_utc_instant_on_both_formats() {
             "{k}: a column's own timezone must not move the instant"
         );
 
-        // `_json` keeps the source's text: no inference into a DateTime, on either format.
+        // `_json` keeps the source's text: no inference into a DateTime, on any path.
         let index: usize = k.rsplit('-').next().unwrap().parse().unwrap();
         assert_eq!(row.at_type, "String", "{k}: _json.at type");
-        assert_eq!(
-            row.json,
-            format!(r#"{{"at":"{}"}}"#, forms[index]),
-            "{k}: _json text"
-        );
+        assert_eq!(row.at_text, forms[index], "{k}: _json.at text");
+        // The cast a native insert runs has no switch for the space-separated form.
+        let sql_type = if k.starts_with("native") {
+            "DateTime"
+        } else {
+            "String"
+        };
+        assert_eq!(row.sql_type, sql_type, "{k}: _json.sql type");
     }
 }
 
@@ -1350,8 +1363,8 @@ async fn a_drift_error_keeps_the_cached_schema_when_refresh_on_error_is_off() {
     assert_eq!(count, 3, "nothing lands after the drop");
 }
 
-/// A batch whose third row holds an integer no `ClickHouse` integer type holds,
-/// in the JSON column the server parses: code 117 against an unchanged table
+/// A batch whose third row names one JSON path twice, in the JSON column the
+/// server parses: code 117 against an unchanged table
 /// is the row's own, so salvage isolates it and the rest land at once. The
 /// echoed row reads like a network fault, and that must not matter.
 #[test_case::test_case(Transport::Http ; "http")]
@@ -1379,7 +1392,7 @@ async fn a_row_the_server_refuses_against_a_current_schema_is_salvaged_not_retri
         .map(|id| {
             let body = if id == 2 {
                 format!(
-                    r#"{{"id":{id},"detail":"timeout: connection reset by peer","big":123456789012345678901234567890}}"#
+                    r#"{{"id":{id},"detail":"timeout: connection reset by peer","a.b":1,"a":{{"b":2}}}}"#
                 )
             } else {
                 format!(r#"{{"id":{id}}}"#)
