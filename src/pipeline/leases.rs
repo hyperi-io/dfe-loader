@@ -45,6 +45,11 @@ impl<L: Copy + Eq> Leases<L> {
         }
     }
 
+    /// The lease recorded for `topic`/`partition`.
+    pub(crate) fn current(&self, topic: &Arc<str>, partition: i32) -> Option<L> {
+        self.held.get(&(Arc::clone(topic), partition)).copied()
+    }
+
     /// Take out every partition whose lease `holds` no longer accepts.
     pub(crate) fn take_ended(
         &mut self,

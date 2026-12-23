@@ -61,6 +61,7 @@ pub struct PipelineStats {
 // TableResolutionResult moved to super::types (types.rs)
 
 use super::acks::AckLedger;
+use super::ahead::WrittenAhead;
 use super::capture::CaptureOverrides;
 use super::enrichment::EnrichmentPipeline;
 use super::leases::Leases;
@@ -106,6 +107,8 @@ pub struct Orchestrator {
     /// the cycle's other offsets. A partition carrying only rejected records
     /// has no batch to commit them with otherwise.
     dlq_placed: Vec<KafkaOffset>,
+    /// Offsets written above a row still held, which a later commit takes.
+    ahead: WrittenAhead,
     /// Received records whose Push answer waits on their rows.
     acks: AckLedger,
     /// Whether the transport answers each Push only once it is released, set
@@ -187,6 +190,7 @@ impl Orchestrator {
             sink_circuit_open: false,
             dead_letters: Vec::new(),
             dlq_placed: Vec::new(),
+            ahead: WrittenAhead::default(),
             acks: AckLedger::default(),
             holds_answers: false,
             commits_at_receipt: false,
@@ -1581,7 +1585,8 @@ impl Orchestrator {
         // Committed at receipt already, and a lower offset committed now
         // would rewind the watermark.
         if !self.commits_at_receipt {
-            let to_commit = committable_offsets(committable, &withheld);
+            self.forget_ended_ahead(transport);
+            let to_commit = self.bounded_commit(committable, &withheld);
             commit_offsets(transport, &self.metrics, &to_commit).await;
         }
 
@@ -1755,7 +1760,33 @@ impl Orchestrator {
     /// flush cycle's commit does.
     fn dlq_commit(&mut self, mut withheld: Vec<KafkaOffset>) -> Vec<KafkaOffset> {
         withheld.extend(self.unsettled.offsets());
-        committable_offsets(std::mem::take(&mut self.dlq_placed), &withheld)
+        let placed = std::mem::take(&mut self.dlq_placed);
+        self.bounded_commit(placed, &withheld)
+    }
+
+    /// What to commit for the `written` offsets while `withheld` rows are
+    /// unwritten: everything below them, and what was written above them
+    /// earlier once they land.
+    fn bounded_commit(
+        &mut self,
+        written: Vec<KafkaOffset>,
+        withheld: &[KafkaOffset],
+    ) -> Vec<KafkaOffset> {
+        let mut ready = Vec::new();
+        self.ahead.release(&written, withheld, &mut ready);
+        ready.extend(committable_offsets(written, withheld));
+        ready
+    }
+
+    /// Forget what was written ahead on a partition whose lease has ended,
+    /// which a rebalance served during an insert does.
+    fn forget_ended_ahead(&mut self, transport: &TransportBackend) {
+        let leases = &self.leases;
+        self.ahead.retain_held(|topic, partition| {
+            leases
+                .current(topic, partition)
+                .is_some_and(|lease| transport.holds(topic, partition, lease))
+        });
     }
 
     /// Queue dead letters for the next flush, tracking their bytes until then.
@@ -1858,6 +1889,7 @@ impl Orchestrator {
                 .await;
             self.unsettled.rearm();
             if !self.commits_at_receipt {
+                self.forget_ended_ahead(transport);
                 let to_commit = self.dlq_commit(still_held);
                 commit_offsets(transport, &self.metrics, &to_commit).await;
             }
@@ -1961,6 +1993,7 @@ impl Orchestrator {
         self.unsettled
             .purge_partition(topic, partition, &mut purged);
         purge_dead_letters(&mut self.dead_letters, topic, partition, &mut purged);
+        self.ahead.forget(topic, partition);
         self.memory_guard.release(purged.bytes);
         purged
     }
