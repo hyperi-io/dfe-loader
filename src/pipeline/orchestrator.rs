@@ -2935,6 +2935,14 @@ const ABSENT_TABLE_CAPACITY: usize = 1024;
 /// rows it was waiting on -- a refused row is held and offered again.
 const DLQ_ROUTE_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long a rejected Kafka commit holds the loop, so a commit the broker
+/// will never take costs each flush no more than this.
+const COMMIT_RETRY_WINDOW: Duration = Duration::from_secs(2);
+
+/// First and longest wait between two attempts at a rejected Kafka commit.
+const COMMIT_RETRY_BASE: Duration = Duration::from_millis(50);
+const COMMIT_RETRY_MAX: Duration = Duration::from_millis(500);
+
 /// How long a row whose sender waits on it sits in a buffer before it flushes.
 const EARLY_FLUSH_AGE: Duration = Duration::from_millis(200);
 
@@ -3137,6 +3145,25 @@ fn committable_offsets(
         .collect()
 }
 
+/// Commit `offsets`, trying again for [`COMMIT_RETRY_WINDOW`] because a broker
+/// rejects a commit sent as its group changes generation, and dropping one for
+/// written rows lets the partition's next owner write them again.
+async fn commit_with_retry(transport: &TransportBackend, offsets: &[KafkaOffset]) -> Result<()> {
+    let give_up = tokio::time::Instant::now() + COMMIT_RETRY_WINDOW;
+    let mut waits = scalo::backoff::Backoff::new(COMMIT_RETRY_BASE, COMMIT_RETRY_MAX).delays();
+    loop {
+        let Err(error) = transport.commit(offsets).await else {
+            return Ok(());
+        };
+        let wait = waits.next().unwrap_or(COMMIT_RETRY_MAX);
+        if tokio::time::Instant::now() + wait >= give_up {
+            return Err(error);
+        }
+        warn!(%error, "Kafka commit failed, trying again");
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Commit a batch's Kafka offsets.
 async fn commit_offsets(
     transport: &TransportBackend,
@@ -3146,7 +3173,7 @@ async fn commit_offsets(
     if offsets.is_empty() {
         return;
     }
-    match transport.commit(offsets).await {
+    match commit_with_retry(transport, offsets).await {
         Ok(()) => {
             // gRPC has no broker-side offsets, so its no-op commit must not tick
             // a kafka-named counter on a broker-less deployment (#125).
