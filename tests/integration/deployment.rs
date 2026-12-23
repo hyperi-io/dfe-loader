@@ -80,7 +80,9 @@ fn test_generated_compose_fragment() {
 
     assert!(compose.contains("dfe-loader:"));
     assert!(compose.contains("ghcr.io/hyperi-io/dfe-loader"));
-    assert!(compose.contains("9090:9090"));
+    // The metrics port has no authentication, so it stays inside the network.
+    assert!(compose.contains("    expose:\n      - \"9090\"\n"));
+    assert!(!compose.contains("9090:9090"));
     assert!(compose.contains("kafka:"));
     assert!(compose.contains("clickhouse:"));
     // The image has no curl, so the check is the image's own bash probe.
