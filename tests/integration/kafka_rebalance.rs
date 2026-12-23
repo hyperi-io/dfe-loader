@@ -18,16 +18,21 @@
 
 #![cfg(feature = "testcontainers")]
 
+use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dfe_loader::metrics::Metrics;
 use dfe_loader::pipeline::Orchestrator;
-use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
+use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use scalo::metrics::MetricsManager;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 use super::grpc_outage::{clickhouse_address, counter_value, query_client};
 use super::kafka_offset_floor::{kafka_bootstrap, kafka_loader};
@@ -259,5 +264,252 @@ async fn a_partition_moved_mid_buffer_lands_each_row_once() {
         second_guard.reserved_bytes(),
         0,
         "the second loader's written rows left bytes reserved"
+    );
+}
+
+/// How often the steady producer writes one record to each partition.
+const BURST_EVERY: Duration = Duration::from_millis(60);
+
+/// Times a third loader joins and leaves: each is two rebalances.
+const SCALE_ROUNDS: usize = 4;
+
+/// How long traffic runs after a member joins or leaves, which spans the
+/// rebalance it sets off.
+const REBALANCE_WINDOW: Duration = Duration::from_secs(8);
+
+/// Counts the commits the broker rejected, from the loader's own events.
+#[derive(Clone, Default)]
+struct RejectedCommits(Arc<AtomicU64>);
+
+impl<S: tracing::Subscriber> Layer<S> for RejectedCommits {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let mut text = EventText::default();
+        event.record(&mut text);
+        if text.0.contains("Commit error") {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Every field of an event as text.
+#[derive(Default)]
+struct EventText(String);
+
+impl tracing::field::Visit for EventText {
+    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let _ = write!(self.0, "{value:?} ");
+    }
+}
+
+/// The offsets `group` has committed on `topic`, summed over its partitions.
+fn committed_total(bootstrap: &str, group: &str, topic: &str) -> u64 {
+    let consumer: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", bootstrap)
+        .set("group.id", group)
+        .create()
+        .expect("offset reader");
+    let mut wanted = TopicPartitionList::new();
+    for partition in 0..PARTITIONS {
+        wanted.add_partition(topic, partition);
+    }
+    consumer
+        .committed_offsets(wanted, Duration::from_secs(10))
+        .expect("committed offsets")
+        .elements()
+        .iter()
+        .map(|element| match element.offset() {
+            Offset::Offset(next) => u64::try_from(next).expect("an offset"),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Records produced in bursts until told to pause.
+struct SteadyProducer {
+    pause: tokio::sync::watch::Sender<bool>,
+    sent: Arc<AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SteadyProducer {
+    fn start(producer: FutureProducer, topic: String) -> Self {
+        let (pause, paused) = tokio::sync::watch::channel(false);
+        let sent = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&sent);
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(BURST_EVERY);
+            while paused.has_changed().is_ok() {
+                tick.tick().await;
+                if *paused.borrow() {
+                    continue;
+                }
+                let burst: Vec<_> = (0..PARTITIONS)
+                    .map(|partition| {
+                        let id = count.fetch_add(1, Ordering::SeqCst);
+                        let payload = format!(r#"{{"id":{id}}}"#);
+                        producer
+                            .send_result(
+                                FutureRecord::<(), str>::to(&topic)
+                                    .partition(partition)
+                                    .payload(&payload),
+                            )
+                            .unwrap_or_else(|(e, _)| panic!("queue record {id}: {e}"))
+                    })
+                    .collect();
+                for delivery in burst {
+                    delivery
+                        .await
+                        .expect("delivery report")
+                        .unwrap_or_else(|(e, _)| panic!("deliver a record: {e}"));
+                }
+            }
+        });
+        Self { pause, sent, task }
+    }
+
+    fn sent(&self) -> u64 {
+        self.sent.load(Ordering::SeqCst)
+    }
+
+    async fn stop(self) -> u64 {
+        drop(self.pause);
+        self.task.await.expect("producer");
+        self.sent.load(Ordering::SeqCst)
+    }
+}
+
+/// What a check of a paused pipeline reads.
+struct Pipeline<'a> {
+    bootstrap: &'a str,
+    group: &'a str,
+    topic: &'a str,
+    clickhouse: &'a str,
+    table: &'a str,
+}
+
+impl Pipeline<'_> {
+    /// Let traffic run across a rebalance, stopping it the moment the broker
+    /// rejects a commit, so no later commit covers the rejected one. Then every
+    /// record written must be committed.
+    async fn across_a_rebalance(
+        &self,
+        producer: &SteadyProducer,
+        rejected: &RejectedCommits,
+        step: &str,
+    ) {
+        let before = rejected.0.load(Ordering::SeqCst);
+        let until = tokio::time::Instant::now() + REBALANCE_WINDOW;
+        while tokio::time::Instant::now() < until && rejected.0.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        producer.pause.send_replace(true);
+        let deadline = tokio::time::Instant::now() + BUDGET;
+        let mut short = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let sent = producer.sent();
+            let (rows, ids) = row_counts(self.clickhouse, self.table).await;
+            let committed = committed_total(self.bootstrap, self.group, self.topic);
+            if ids == sent && committed == sent {
+                assert_eq!(rows, sent, "{step}: records landed twice");
+                break;
+            }
+            // Every row written and the offsets still short for this long.
+            short = if ids == sent { short + 1 } else { 0 };
+            assert!(
+                short < 5 && tokio::time::Instant::now() < deadline,
+                "{step}: {sent} sent, {ids} written, {committed} committed -- \
+                 the next owner of a partition writes the difference again"
+            );
+        }
+        producer.pause.send_replace(false);
+    }
+}
+
+/// A loader scaled 2 -> 3 -> 2 under steady load commits every record it wrote,
+/// a commit the broker rejects mid-rebalance included, and lands each one once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scaling_under_load_commits_every_written_record() {
+    let rejected = RejectedCommits::default();
+    let logs = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("warn,dfe_loader=info"))
+            .with(rejected.clone())
+            .with(tracing_subscriber::fmt::layer().with_test_writer()),
+    );
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+
+    let table = unique_table_name("kafka_scale");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{table} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+    let topic = format!("scale-{table}");
+    let group = format!("dfe-{table}");
+    create_topic(&bootstrap, &topic).await;
+
+    let start = || {
+        let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &table);
+        config.buffer.flush_rows = usize::try_from(PARTITIONS).expect("fits");
+        let mut loader = Orchestrator::new(config);
+        let stop = loader.shutdown_token();
+        let task = tokio::spawn(
+            async move { loader.run().await.expect("loader run") }.with_subscriber(logs.clone()),
+        );
+        (stop, task)
+    };
+    let pipeline = Pipeline {
+        bootstrap: &bootstrap,
+        group: &group,
+        topic: &topic,
+        clickhouse: &clickhouse,
+        table: &table,
+    };
+
+    let mut running = vec![start()];
+    let producer = SteadyProducer::start(make_producer(&bootstrap), topic.clone());
+    pipeline
+        .across_a_rebalance(&producer, &rejected, "one loader")
+        .await;
+    running.push(start());
+    pipeline
+        .across_a_rebalance(&producer, &rejected, "scale to 2")
+        .await;
+    for round in 0..SCALE_ROUNDS {
+        running.push(start());
+        pipeline
+            .across_a_rebalance(&producer, &rejected, &format!("round {round}, scale to 3"))
+            .await;
+        let (stop, task) = running.pop().expect("the third loader");
+        stop.cancel();
+        task.await.expect("loader");
+        pipeline
+            .across_a_rebalance(&producer, &rejected, &format!("round {round}, scale to 2"))
+            .await;
+    }
+
+    let sent = producer.stop().await;
+    settled_rows(&clickhouse, &table).await;
+    for (stop, task) in running {
+        stop.cancel();
+        task.await.expect("loader");
+    }
+    let (rows, ids) = row_counts(&clickhouse, &table).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+
+    let rejections = rejected.0.load(Ordering::SeqCst);
+    eprintln!("{sent} sent, {rows} rows, {ids} distinct ids, {rejections} rejected commits");
+    assert_eq!(ids, sent, "a record was lost");
+    assert_eq!(rows, sent, "records landed twice");
+    assert!(
+        rejections > 0,
+        "the broker rejected no commit, so this run checked nothing"
     );
 }
