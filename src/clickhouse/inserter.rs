@@ -872,7 +872,10 @@ impl Inserter {
                     "JSONEachRow insert: insert_format json_each_row needs protocol http".into(),
                 ));
             };
-            let mut insert = insert_sink(client, sql.clone(), self.timeouts);
+            // A date-like string in `_json` stays a String, as on the RowBinary path.
+            let mut insert = insert_sink(client, sql.clone(), self.timeouts)
+                .with_setting("input_format_try_infer_dates", "0")
+                .with_setting("input_format_try_infer_datetimes", "0");
 
             // One INSERT carries one verdict, and which call surfaces it is an
             // accident of buffering: the client queues the body on a channel, so

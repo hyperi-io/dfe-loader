@@ -1546,15 +1546,13 @@ async fn no_unroutable_record_is_lost_while_the_dlq_refuses_writes() {
     );
 }
 
-/// A record whose JSON holds an integer no `ClickHouse` integer type holds.
+/// A record whose JSON names one path twice, which `ClickHouse` refuses.
 fn overflow_payload(id: u64) -> String {
-    format!(
-        r#"{{"id":{id},"message":"an integer no ClickHouse integer type holds","big":123456789012345678901234567890}}"#
-    )
+    format!(r#"{{"id":{id},"message":"one JSON path named twice","a.b":1,"a":{{"b":2}}}}"#)
 }
 
-/// A record `ClickHouse` refuses for its data -- an integer no integer type
-/// holds, in the JSON column the default `RowBinary` insert has the server
+/// A record `ClickHouse` refuses for its data -- one path named twice, in the
+/// JSON column the default `RowBinary` insert has the server
 /// parse (code 117) -- is dead-lettered with the server's reason, and the good
 /// records flushed with it land. The refusal is not taken for schema drift, so
 /// nothing behind it waits.

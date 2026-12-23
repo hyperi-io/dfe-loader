@@ -41,12 +41,12 @@ mod testcontainers_impl {
     /// a bare tag on the line below the annotation and stops at a colon, so a
     /// `tag@sha256:...` value would take the pin out of review.
     // renovate: datasource=docker depName=clickhouse/clickhouse-server
-    pub const CLICKHOUSE_TAG: &str = "26.3.42.3";
+    pub const CLICKHOUSE_TAG: &str = "26.8.66.20";
 
     /// Digest of `CLICKHOUSE_TAG`. Docker resolves the reference by digest, so
     /// a tag moved without this one still pulls the old server.
     pub const CLICKHOUSE_DIGEST: &str =
-        "sha256:21d572843e59539c7d100286b6f5a6053c341fe4b33c2d7b74b1ff7cb24c5399";
+        "sha256:c787699094569e879f7cb8e51145b75096785f7782eaca24aa88ddba19cb1fda";
 
     /// ClickHouse's HTTP port inside the container.
     pub const CLICKHOUSE_HTTP_PORT: u16 = 8123;
