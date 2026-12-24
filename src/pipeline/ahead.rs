@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
-//! Offsets written ahead of a row still held on their partition.
+//! Written offsets the broker has not been told of yet.
 //!
 //! A table that flushes early writes offsets above the ones another table still
-//! buffers. The commit stops below the buffered row, and these offsets are
-//! remembered so that it moves past them once that row is written.
+//! buffers, and the commit stops below the buffered row. A broker also refuses a
+//! commit while its group changes or its offsets topic cannot take a write.
+//! Either way the offsets are remembered and sent with a later commit.
 
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use rustc_hash::FxHashMap;
 
 use crate::buffer::KafkaOffset;
 
-/// One partition's offsets written ahead of the commit.
+/// One partition's offsets still to be committed.
 struct Ahead {
     /// The highest offset written.
     highest: i64,
@@ -21,7 +22,7 @@ struct Ahead {
     sent: i64,
 }
 
-/// The offsets written ahead of the commit, one entry per partition.
+/// The offsets still to be committed, one entry per partition.
 #[derive(Default)]
 pub(crate) struct WrittenAhead {
     partitions: FxHashMap<(Arc<str>, i32), Ahead>,
@@ -81,6 +82,22 @@ impl WrittenAhead {
                 }
             }
         });
+    }
+
+    /// Take back a commit that failed, so the next [`Self::release`] sends it
+    /// again.
+    pub(crate) fn owe(&mut self, failed: &[KafkaOffset]) {
+        for off in failed {
+            let ahead = self
+                .partitions
+                .entry((Arc::clone(&off.topic), off.partition))
+                .or_insert(Ahead {
+                    highest: off.offset,
+                    sent: -1,
+                });
+            ahead.highest = ahead.highest.max(off.offset);
+            ahead.sent = -1;
+        }
     }
 
     /// Forget every partition `holds` no longer accepts, since its next owner
@@ -148,6 +165,21 @@ mod tests {
                     "{case}, cycle {step}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_failed_commit_is_handed_out_again_until_its_lease_ends() {
+        // With nothing held, and below a held row already handed out once.
+        for (written, withheld, want) in [(&[4][..], &[][..], 4), (&[6], &[3], 2)] {
+            let mut ahead = WrittenAhead::default();
+            let first = release(&mut ahead, written, withheld);
+            ahead.owe(&offsets(&[want]));
+            assert_eq!(release(&mut ahead, &[], withheld), [want], "{first:?}");
+
+            ahead.owe(&offsets(&[want]));
+            ahead.retain_held(|_, _| false);
+            assert_eq!(release(&mut ahead, &[], &[]), [] as [i64; 0]);
         }
     }
 

@@ -974,7 +974,7 @@ impl Orchestrator {
                                 }
                             }
                             if self.commits_at_receipt {
-                                commit_offsets(&transport, &self.metrics, &received_offsets(&fresh)).await;
+                                self.commit(&transport, received_offsets(&fresh)).await;
                             }
                             let received = fresh.len() + fan.too_deep.len() + fan.duplicated.len();
                             self.stats.messages_received += received as u64;
@@ -1288,6 +1288,11 @@ impl Orchestrator {
             &mut pending_schema_buffer,
         )
         .await;
+        // A last try for a commit the broker refused.
+        self.forget_ended_ahead(&transport);
+        let held = self.unsettled.offsets();
+        let owed = self.bounded_commit(Vec::new(), &held);
+        self.commit(&transport, owed).await;
         self.release_settled(&transport).await;
         if self.acks.open() > 0 {
             warn!(
@@ -1584,11 +1589,14 @@ impl Orchestrator {
         // order is not even deterministic.
         // Committed at receipt already, and a lower offset committed now
         // would rewind the watermark.
-        if !self.commits_at_receipt {
-            self.forget_ended_ahead(transport);
-            let to_commit = self.bounded_commit(committable, &withheld);
-            commit_offsets(transport, &self.metrics, &to_commit).await;
+        // Committed at receipt, only a commit that failed there is left to send.
+        if self.commits_at_receipt {
+            committable.clear();
+            withheld.clear();
         }
+        self.forget_ended_ahead(transport);
+        let to_commit = self.bounded_commit(committable, &withheld);
+        self.commit(transport, to_commit).await;
 
         // Refresh the ClickHouse rows-per-second gauge once per flush cycle.
         if let Some(ref m) = self.metrics {
@@ -1778,7 +1786,15 @@ impl Orchestrator {
         ready
     }
 
-    /// Forget what was written ahead on a partition whose lease has ended,
+    /// Commit `offsets`, keeping them for a later commit if the broker does not
+    /// take them.
+    async fn commit(&mut self, transport: &TransportBackend, offsets: Vec<KafkaOffset>) {
+        if !commit_offsets(transport, &self.metrics, &offsets).await {
+            self.ahead.owe(&offsets);
+        }
+    }
+
+    /// Forget what is still to be committed on a partition whose lease has ended,
     /// which a rebalance served during an insert does.
     fn forget_ended_ahead(&mut self, transport: &TransportBackend) {
         let leases = &self.leases;
@@ -1888,11 +1904,13 @@ impl Orchestrator {
             self.settle_dead_letters(transport, dlq, dead_letters, dlq_deadline)
                 .await;
             self.unsettled.rearm();
-            if !self.commits_at_receipt {
-                self.forget_ended_ahead(transport);
-                let to_commit = self.dlq_commit(still_held);
-                commit_offsets(transport, &self.metrics, &to_commit).await;
-            }
+            self.forget_ended_ahead(transport);
+            let to_commit = if self.commits_at_receipt {
+                self.bounded_commit(Vec::new(), &[])
+            } else {
+                self.dlq_commit(still_held)
+            };
+            self.commit(transport, to_commit).await;
         } else {
             self.flush_batches_transport(
                 inserter, transport, dlq, batches, still_held, buffers, pending,
@@ -3197,14 +3215,14 @@ async fn commit_with_retry(transport: &TransportBackend, offsets: &[KafkaOffset]
     }
 }
 
-/// Commit a batch's Kafka offsets.
+/// Commit a batch's Kafka offsets, `false` when the broker did not take them.
 async fn commit_offsets(
     transport: &TransportBackend,
     metrics: &Option<Metrics>,
     offsets: &[KafkaOffset],
-) {
+) -> bool {
     if offsets.is_empty() {
-        return;
+        return true;
     }
     match commit_with_retry(transport, offsets).await {
         Ok(()) => {
@@ -3216,8 +3234,12 @@ async fn commit_offsets(
                     m.record_offsets_committed(offsets.len());
                 }
             }
+            true
         }
-        Err(e) => error!(error = %e, "Failed to commit Kafka offsets"),
+        Err(e) => {
+            warn!(error = %e, "Failed to commit Kafka offsets, keeping them for the next commit");
+            false
+        }
     }
 }
 
