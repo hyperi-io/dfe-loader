@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
-//! One batch through the per-record stages on a worker pool, at 1, 4 and 12
-//! threads, where a lock or counter every record takes shows as lost scaling.
+//! One batch through the per-record stages on a worker pool at 1, 4 and 12
+//! threads, as far as the host has them. A lock or counter every record takes
+//! shows as lost scaling.
+//!
+//! ```text
+//! env BENCH_FIXTURES=benches/instr/fixtures cargo bench --bench contention --features jemalloc,bench-internals
+//! ```
 
 #![allow(
     clippy::missing_panics_doc,
@@ -34,7 +39,9 @@ fn bench_contention(c: &mut Criterion) {
     let batch = sinks::messages(&sinks::records("w1/events.ndjson", BATCH));
     let mut group = c.benchmark_group("process_batch");
     group.throughput(Throughput::Elements(BATCH as u64));
-    for threads in [1, 4, 12] {
+    // The pool refuses more threads than the host has.
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    for threads in [1, 4, 12].into_iter().filter(|&threads| threads <= cpus) {
         let pool = AdaptiveWorkerPool::new(WorkerPoolConfig {
             min_threads: threads,
             max_threads: threads,
