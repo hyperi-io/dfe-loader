@@ -785,6 +785,15 @@ impl Orchestrator {
                                 fm.build_and_cache(table, &schema, &col_meta_cache);
                                 debug!(table = %table, "Applied field mapping from background resolver");
                             }
+                            if enrichment.reputation.is_some()
+                                && schema_cache.get(table).is_none()
+                                && !schema.columns.iter().any(|c| c.name.starts_with("rep_"))
+                            {
+                                warn!(
+                                    table = %table,
+                                    "Reputation enrichment is on and the table declares no rep_* column, so no verdict is stored"
+                                );
+                            }
                             // Populate SchemaCache for HeaderExtractor (Change A)
                             schema_cache.insert(table.clone(), schema);
                         }
