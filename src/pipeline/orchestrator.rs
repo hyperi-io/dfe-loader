@@ -2726,16 +2726,10 @@ async fn read_listed(
 /// `schema` as the resolution a single table's read gives, column directives
 /// included.
 fn listed_resolution(schema: crate::clickhouse::TableSchema) -> TableResolutionResult {
-    let comments = schema
-        .columns
-        .iter()
-        .filter(|column| !column.comment.is_empty())
-        .map(|column| (column.name.clone(), column.comment.clone()))
-        .collect();
     TableResolutionResult {
         table: format!("{}.{}", schema.database, schema.table),
         comment: Some(schema.comment.clone()),
-        column_directives: directives_from(Ok::<_, ClickHouseError>(comments)),
+        column_directives: Some(column_directives(schema.column_comments())),
         schema: SchemaResolution::Resolved(schema),
     }
 }
@@ -2912,44 +2906,56 @@ async fn run_resolver<F, Fut>(
     }
 }
 
-/// Fetch `table`'s schema, table COMMENT and column directives, with the fetch
+/// Fetch `table`'s schema, table COMMENT and column directives, with the read
 /// error behind an `Unavailable` answer so the caller can name it.
 async fn resolve_table(
     client: &ClickHouseQueryClient,
     table: String,
 ) -> (TableResolutionResult, Option<ClickHouseError>) {
-    let (comment_res, schema_res, comments_res) = tokio::join!(
-        client.fetch_table_comment(&table),
-        client.fetch_table_schema(&table),
-        client.fetch_column_comments(&table),
-    );
-    let column_directives = directives_from(comments_res);
+    // Keep the reason: the event loop can only fall back to the default table
+    // safely if it can tell an absent table from an unreachable ClickHouse.
+    let (result, fault) = match client.fetch_table_schema(&table).await {
+        Ok(schema) => (listed_resolution(schema), None),
+        // A failed read changes nothing, so no comment and no directive is given.
+        Err(e) => {
+            let absent = matches!(e, ClickHouseError::TableNotFound(_));
+            let result = TableResolutionResult {
+                comment: absent.then(String::new),
+                column_directives: absent.then(Default::default),
+                schema: if absent {
+                    SchemaResolution::TableNotFound
+                } else {
+                    SchemaResolution::Unavailable
+                },
+                table: table.clone(),
+            };
+            (result, (!absent).then_some(e))
+        }
+    };
     // DDL cannot be refused at startup the way the config's coerce directive is.
-    for (column, _) in column_directives
+    for (column, _) in result
+        .column_directives
         .iter()
         .flatten()
         .filter(|(_, directives)| directives.coerce.is_some())
     {
         warn!(
-            table = %table,
+            table = %result.table,
             column = %column,
             "The @coerce directive reaches no encoder -- the dynamic insert applies fixed coercion rules"
         );
     }
-    // Keep the reason: the event loop can only fall back to the default table
-    // safely if it can tell an absent table from an unreachable ClickHouse.
-    let (schema, fault) = match schema_res {
-        Ok(s) => (SchemaResolution::Resolved(s), None),
-        Err(ClickHouseError::TableNotFound(_)) => (SchemaResolution::TableNotFound, None),
-        Err(e) => (SchemaResolution::Unavailable, Some(e)),
-    };
-    let result = TableResolutionResult {
-        table,
-        comment: comment_res.ok(),
-        schema,
-        column_directives,
-    };
     (result, fault)
+}
+
+/// The directives the column COMMENTs declare.
+fn column_directives(
+    comments: rustc_hash::FxHashMap<String, String>,
+) -> rustc_hash::FxHashMap<String, crate::column_meta::ColumnDirectives> {
+    comments
+        .into_iter()
+        .map(|(col, comment)| (col, parse_directives(&comment)))
+        .collect()
 }
 
 /// Apply a resolution's column directives to the directive and computed-column
@@ -2974,19 +2980,6 @@ fn apply_directives(
         }
         (_, None) => {}
     }
-}
-
-/// Column directives from a column-comment read, or `None` when the read
-/// failed: an empty map would replace the table's working directives.
-fn directives_from<E>(
-    comments: std::result::Result<rustc_hash::FxHashMap<String, String>, E>,
-) -> Option<rustc_hash::FxHashMap<String, crate::column_meta::ColumnDirectives>> {
-    comments.ok().map(|comments| {
-        comments
-            .into_iter()
-            .map(|(col, comment)| (col, parse_directives(&comment)))
-            .collect()
-    })
 }
 
 /// Resolve the tables the config names, retrying a failed fetch within
@@ -4818,7 +4811,7 @@ mod tests {
             &col_meta,
             &mut computed,
             "dfe.real",
-            directives_from(Ok::<_, &str>(comments)),
+            Some(column_directives(comments)),
             &SchemaResolution::Unavailable,
         );
         assert_eq!(
@@ -4837,23 +4830,19 @@ mod tests {
         assert_eq!((col_meta.ddl_tables(), computed.tables()), (0, 0));
     }
 
-    /// A column-comment read that failed changes nothing, where it used to
-    /// arrive as an empty set that erased the table's renames, defaults and
-    /// computed columns until the next refresh.
-    #[test]
-    fn a_failed_comment_read_keeps_the_directives_the_table_had() {
-        let failed: std::result::Result<rustc_hash::FxHashMap<String, String>, &str> =
-            Err("connection reset");
-        assert!(directives_from(failed).is_none());
+    #[tokio::test]
+    async fn a_failed_read_gives_no_comment_and_no_directive() {
+        let config = crate::clickhouse::ClickHouseConfig {
+            hosts: vec!["127.0.0.1:1".to_string()],
+            ..Default::default()
+        };
+        let client = ClickHouseQueryClient::new(&config).expect("client");
 
-        let mut comments = rustc_hash::FxHashMap::default();
-        comments.insert("ip".to_string(), "@renamed: src_ip".to_string());
-        let read = directives_from(Ok::<_, &str>(comments)).expect("a read that answered");
-        assert!(read.contains_key("ip"));
-        assert!(
-            directives_from(Ok::<_, &str>(rustc_hash::FxHashMap::default()))
-                .is_some_and(|d| d.is_empty())
-        );
+        let (result, fault) = resolve_table(&client, "dfe.events".to_string()).await;
+
+        assert!(fault.is_some(), "the fault names why");
+        assert!(matches!(result.schema, SchemaResolution::Unavailable));
+        assert!(result.comment.is_none() && result.column_directives.is_none());
     }
 
     #[tokio::test]

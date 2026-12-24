@@ -323,8 +323,9 @@ async fn test_schema_cache_background_refresh_keeps_warm() {
     let schema = client.fetch_table_schema(&table_name).await.unwrap();
     cache.insert(table_name.clone(), schema);
     let warm_comments = client
-        .fetch_column_comments(&table_name)
+        .fetch_table_schema(&table_name)
         .await
+        .map(|schema| schema.column_comments())
         .expect("Failed to read the column comments");
     col_meta.apply_ddl(
         &table_name,
@@ -352,7 +353,11 @@ async fn test_schema_cache_background_refresh_keeps_warm() {
         let col_meta = Arc::clone(&col_meta);
         tokio::spawn(async move {
             while let Some(table) = rx.recv().await {
-                if let Ok(comments) = client.fetch_column_comments(&table).await {
+                if let Ok(comments) = client
+                    .fetch_table_schema(&table)
+                    .await
+                    .map(|schema| schema.column_comments())
+                {
                     let directives = comments
                         .into_iter()
                         .map(|(col, comment)| (col, parse_directives(&comment)))
