@@ -159,6 +159,12 @@ pub fn split_ndjson(payload: &[u8]) -> Option<Vec<&[u8]>> {
     (records.len() > 1 && records.iter().all(|r| r.first() == Some(&b'{'))).then_some(records)
 }
 
+/// Where one dead-lettered part lies in its message, and the records it holds.
+pub(crate) struct Part {
+    pub(crate) span: Range<usize>,
+    pub(crate) records: usize,
+}
+
 /// Where to cut a batch into parts of at most `limit` bytes, between records.
 ///
 /// `records` are subslices of `payload`, in order. For newline-separated
@@ -170,7 +176,7 @@ pub(crate) fn part_spans(
     records: &[&[u8]],
     array: bool,
     limit: usize,
-) -> Vec<Range<usize>> {
+) -> Vec<Part> {
     let start_of = |i: usize| records[i].as_ptr().addr() - payload.as_ptr().addr();
     let limit = if array {
         limit.saturating_sub(2)
@@ -184,6 +190,7 @@ pub(crate) fn part_spans(
         0
     };
     let mut to = from;
+    let mut first = 0;
     for i in 0..records.len() {
         let end = if array {
             start_of(i) + records[i].len()
@@ -193,24 +200,31 @@ pub(crate) fn part_spans(
             payload.len()
         };
         if to > from && end - from > limit {
-            spans.push(from..to);
+            spans.push(Part {
+                span: from..to,
+                records: i - first,
+            });
             from = start_of(i);
+            first = i;
         }
         to = end;
     }
     if to > from {
-        spans.push(from..to);
+        spans.push(Part {
+            span: from..to,
+            records: records.len() - first,
+        });
     }
     spans
 }
 
 /// Cut `bytes` at [`part_spans`], taking each part off the end, so the message
 /// and its parts are never both held whole.
-pub(crate) fn cut_parts(mut bytes: Vec<u8>, spans: &[Range<usize>], array: bool) -> Vec<Vec<u8>> {
+pub(crate) fn cut_parts(mut bytes: Vec<u8>, spans: &[Part], array: bool) -> Vec<Vec<u8>> {
     let mut parts: Vec<Vec<u8>> = spans
         .iter()
         .rev()
-        .map(|span| {
+        .map(|Part { span, .. }| {
             let part = if array {
                 let mut part = Vec::with_capacity(span.len() + 2);
                 part.push(b'[');
@@ -261,7 +275,12 @@ mod tests {
                     is_array,
                     limit,
                 );
+                let counted: usize = spans.iter().map(|part| part.records).sum();
+                assert_eq!(counted, records.len(), "limit {limit}");
                 let parts = cut_parts(payload.to_vec(), &spans, is_array);
+                for (part, span) in parts.iter().zip(&spans) {
+                    assert_eq!(split(part).len(), span.records, "limit {limit}");
+                }
 
                 let read: Vec<Vec<u8>> = parts.iter().flat_map(|part| split(part)).collect();
                 assert_eq!(read, records, "limit {limit}, array {is_array}");

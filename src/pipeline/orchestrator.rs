@@ -1866,7 +1866,7 @@ impl Orchestrator {
             let parts =
                 crate::payload::parse::cut_parts(Vec::from(payload), &over.parts, over.array);
             let (records, count) = (over.records, parts.len());
-            for (at, part) in parts.into_iter().enumerate() {
+            for (at, (part, span)) in parts.into_iter().zip(&over.parts).enumerate() {
                 let reason = format!(
                     "message holds {records} records, over the loader's limit of {cap} a \
                      message, part {} of {count}",
@@ -1881,7 +1881,9 @@ impl Orchestrator {
                     timestamp_ms,
                     token: token.clone(),
                 };
-                dead_letters.push(self.intake_dead_letter(part, "record_cap", reason));
+                let mut letter = self.intake_dead_letter(part, "record_cap", reason);
+                letter.records = span.records;
+                dead_letters.push(letter);
             }
         }
         self.queue_dead_letters(dead_letters);
@@ -2203,7 +2205,7 @@ impl Orchestrator {
     /// and released `Dropped` to a sender waiting on them, since a retry
     /// would fail the same way at every hop.
     fn drop_dead_letters(&mut self, dead_letters: &[DeadLetter], reason: &'static str) {
-        self.record_rows_lost(dead_letters.len());
+        self.record_rows_lost(dead_letters.iter().map(|letter| letter.records).sum());
         crate::metrics::count_dead_letters_dropped(reason, dead_letters.len() as u64);
         if self.holds_answers {
             self.settle_dead_letters_as(dead_letters, DeliveryStatus::Dropped);
@@ -2217,6 +2219,7 @@ impl Orchestrator {
             rows = dropped.len(),
             "The DLQ's broker refused dead letters for their size -- dropped, counted in pipeline_dead_letters_dropped_total and dfe_loader_rows_lost_total"
         );
+        log_dropped_sources(dropped);
         self.drop_dead_letters(dropped, DROPPED_TOO_LARGE);
     }
 
@@ -2286,8 +2289,14 @@ impl Orchestrator {
     fn drop_refused(&mut self, dlq: &Dlq, dead_letters: Vec<DeadLetter>) -> Vec<DeadLetter> {
         let mut kept = Vec::with_capacity(dead_letters.len());
         let mut refused: Vec<(DeadLetter, DeadLetterReason)> = Vec::new();
-        for DeadLetter { entry, token } in dead_letters {
-            let letter = DeadLetter::new(dlq.cap(entry), token);
+        for DeadLetter {
+            entry,
+            token,
+            records,
+        } in dead_letters
+        {
+            let mut letter = DeadLetter::new(dlq.cap(entry), token);
+            letter.records = records;
             match dlq.refusal(&letter) {
                 Some(reason) => refused.push((letter, reason)),
                 None => kept.push(letter),
@@ -2305,6 +2314,7 @@ impl Orchestrator {
             );
         }
         for (entry, reason) in refused {
+            log_dropped_sources(std::slice::from_ref(&entry));
             self.drop_dead_letters(std::slice::from_ref(&entry), reason.as_str());
         }
         kept
@@ -3529,6 +3539,23 @@ async fn place_dead_letters(
     }
 }
 
+/// Name the message each dropped dead letter was read from, one line each.
+fn log_dropped_sources(dropped: &[DeadLetter]) {
+    let mut sources = std::collections::BTreeMap::<_, usize>::new();
+    for letter in dropped {
+        if let Some(source) = &letter.entry.source {
+            let at = (source.topic.as_deref(), source.partition, source.offset);
+            *sources.entry(at).or_default() += letter.records;
+        }
+    }
+    for ((topic, partition, offset), records) in sources {
+        warn!(
+            topic,
+            partition, offset, records, "Records of this message were dropped, no DLQ takes them"
+        );
+    }
+}
+
 /// Split `dead_letters` into those `is_refused` names and the rest.
 fn split_refused(
     dead_letters: &[DeadLetter],
@@ -3598,7 +3625,7 @@ pub(crate) struct OverCap {
     pub(crate) msg: crate::kafka::KafkaMessage,
     pub(crate) records: usize,
     /// Where the message cuts into dead letters the DLQ keeps whole.
-    pub(crate) parts: Vec<std::ops::Range<usize>>,
+    pub(crate) parts: Vec<crate::payload::parse::Part>,
     /// Whether it is a JSON array, else newline-separated records.
     pub(crate) array: bool,
 }

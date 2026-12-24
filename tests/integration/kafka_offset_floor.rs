@@ -27,9 +27,11 @@ use dfe_loader::clickhouse::InsertFormat;
 use dfe_loader::config::{Config, SharedConfig};
 use dfe_loader::metrics::Metrics;
 use dfe_loader::pipeline::Orchestrator;
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
+use scalo::dlq::DlqEntry;
 use scalo::memory::UsageSource;
 use scalo::metrics::MetricsManager;
 use scalo::{MemoryGuard, MemoryGuardConfig, SelfRegulationConfig};
@@ -1491,4 +1493,135 @@ async fn a_message_over_the_record_cap_is_dead_lettered_in_parts_that_load(array
     assert_eq!(counted, 1.0, "one message, however many parts");
     assert_eq!(after, Some(offset + 1));
     assert_eq!(rows, want, "the reloaded parts did not give every record");
+}
+
+/// A field of hex noise, which compresses to about half.
+fn noise(seed: u64) -> String {
+    let mut state = seed;
+    let mut hex = String::new();
+    for _ in 0..12 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        hex.push_str(&format!("{state:016x}"));
+    }
+    hex
+}
+
+/// A part the DLQ's broker refuses for its size is counted lost by its
+/// records, while the other parts land and the message commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_part_is_counted_lost_by_its_records() {
+    let infra = TestInfrastructure::new("record_cap_refused", true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let landing = unique_table_name("kafka_cap_refused");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{landing} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+    let topic = format!("{landing}_land");
+    let dlq_topic = format!("{landing}_dlq");
+    let group = format!("dfe-{landing}");
+    ensure_topic(&bootstrap, &topic).await;
+    // Compressed, only the part holding the noise is over this.
+    let admin: AdminClient<_> = ClientConfig::new()
+        .set("bootstrap.servers", &bootstrap)
+        .create()
+        .expect("admin client");
+    let small =
+        NewTopic::new(&dlq_topic, 1, TopicReplication::Fixed(1)).set("max.message.bytes", "60000");
+    admin
+        .create_topics(&[small], &AdminOptions::new())
+        .await
+        .expect("create the DLQ topic");
+
+    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &landing);
+    config.routing.dlq.enabled = true;
+    config.routing.dlq.mode = "kafka_only".to_string();
+    config.routing.dlq.kafka_enabled = true;
+    config.routing.dlq.file_enabled = false;
+    config.routing.dlq.topic.clone_from(&dlq_topic);
+    // Every part travels alone, so the broker's refusal names it and no other.
+    config
+        .kafka
+        .librdkafka_overrides
+        .insert("batch.size".to_string(), "1000".to_string());
+    config.memory.limit_bytes = 64 * 1024 * 1024;
+    let manager = MetricsManager::new("loader_cap_refused_it");
+    let metrics = Metrics::new(&manager);
+    let state = readiness_state(metrics.clone());
+    let (shutdown, loader) = start_ready(Orchestrator::with_metrics(config, metrics), &state);
+    let producer = make_producer(&bootstrap);
+    wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
+
+    let noisy: String = (1..=1000)
+        .map(|seed| format!(r#"{{"x":"{}"}}"#, noise(seed)) + "\n")
+        .collect();
+    let message = noisy + &"{}\n".repeat(OVER_CAP - 1000);
+    let offset = produce(&producer, &topic, &message).await;
+    let after = wait_committed(&bootstrap, &group, &topic, offset + 1).await;
+    let landed = {
+        let (bootstrap, dlq_topic) = (bootstrap.clone(), dlq_topic.clone());
+        tokio::task::spawn_blocking(move || dlq_entries(&bootstrap, &dlq_topic))
+            .await
+            .expect("DLQ reader thread")
+    };
+    let lost = counter_value(&manager, "rows_lost_total", "");
+    let dropped = counter_value(&manager, "dead_letters_dropped_total", "too_large");
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{landing}"))
+        .await;
+
+    let kept: usize = landed
+        .iter()
+        .map(|part| {
+            part.payload
+                .split(|byte| *byte == b'\n')
+                .filter(|record| !record.is_empty())
+                .count()
+        })
+        .sum();
+    let parts = format!("of {}", landed.len() + 1);
+    assert!(
+        !landed.is_empty() && landed.iter().all(|part| part.reason.ends_with(&parts)),
+        "one part of the message should be missing from the {} landed",
+        landed.len()
+    );
+    assert_eq!(dropped, 1.0, "one part was refused");
+    assert!(
+        OVER_CAP - kept > 1000,
+        "the refused part holds many records"
+    );
+    assert_eq!(lost, (OVER_CAP - kept) as f64);
+    assert_eq!(after, Some(offset + 1));
+}
+
+/// Every entry on a DLQ topic, read until none arrives for five seconds.
+fn dlq_entries(bootstrap: &str, topic: &str) -> Vec<DlqEntry> {
+    let consumer: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", bootstrap)
+        .set("group.id", format!("{topic}-reader"))
+        .set("auto.offset.reset", "earliest")
+        .create()
+        .expect("DLQ reader");
+    consumer
+        .subscribe(&[topic])
+        .expect("subscribe to the DLQ topic");
+    let mut entries = Vec::new();
+    let mut quiet = std::time::Instant::now() + BUDGET;
+    while std::time::Instant::now() < quiet {
+        if let Some(Ok(message)) = consumer.poll(Duration::from_millis(500)) {
+            let entry = message.payload().expect("a DLQ entry");
+            entries.push(serde_json::from_slice(entry).expect("parse a DLQ entry"));
+            quiet = std::time::Instant::now() + Duration::from_secs(5);
+        }
+    }
+    entries
 }
