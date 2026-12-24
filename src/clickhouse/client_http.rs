@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use dfe_clickhouse::TcpClient;
 use dfe_clickhouse::native::DecodedBlock;
+use dfe_clickhouse::sql;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -672,8 +673,8 @@ impl ClickHouseQueryClient {
              FROM system.columns \
              WHERE database = {} AND table = {} \
              ORDER BY position",
-            escape_string(db),
-            escape_string(tbl)
+            sql::string(db),
+            sql::string(tbl)
         );
 
         let rows: Vec<SystemColumn> = match &self.ch_client {
@@ -710,7 +711,7 @@ impl ClickHouseQueryClient {
             })
             .collect();
 
-        let comment = self.fetch_table_comment(table).await.unwrap_or_default();
+        let comment = self.fetch_table_comment(table).await?;
 
         Ok(TableSchema {
             database: db.to_string(),
@@ -727,7 +728,7 @@ impl ClickHouseQueryClient {
             .iter()
             .map(|table| {
                 let (db, tbl) = parse_db_table(table, &self.database);
-                format!("({}, {})", escape_string(db), escape_string(tbl))
+                format!("({}, {})", sql::string(db), sql::string(tbl))
             })
             .collect();
         let wanted = wanted.join(", ");
@@ -807,13 +808,13 @@ impl ClickHouseQueryClient {
 
     /// Fetch a table's COMMENT string from system.tables.
     ///
-    /// Returns empty string if no comment is set or fetch fails.
-    pub async fn fetch_table_comment(&self, table: &str) -> Result<String> {
+    /// Returns empty string if no comment is set.
+    async fn fetch_table_comment(&self, table: &str) -> Result<String> {
         let (db, tbl) = parse_db_table(table, &self.database);
         let sql = format!(
             "SELECT comment AS value FROM system.tables WHERE database = {} AND name = {}",
-            escape_string(db),
-            escape_string(tbl)
+            sql::string(db),
+            sql::string(tbl)
         );
 
         let values: Vec<String> = match &self.ch_client {
@@ -831,46 +832,6 @@ impl ClickHouseQueryClient {
         .map_err(|e| ClickHouseError::Schema(format!("Failed to fetch table comment: {e}")))?;
 
         Ok(values.into_iter().next().unwrap_or_default())
-    }
-
-    /// Fetch column comments for a table.
-    ///
-    /// Returns a map of `column_name` -> comment for columns with non-empty comments.
-    pub async fn fetch_column_comments(&self, table: &str) -> Result<FxHashMap<String, String>> {
-        let (db, tbl) = parse_db_table(table, &self.database);
-        let sql = format!(
-            "SELECT name, comment FROM system.columns \
-             WHERE database = {} AND table = {} AND comment != '' \
-             ORDER BY position",
-            escape_string(db),
-            escape_string(tbl)
-        );
-
-        // The clickhouse crate requires a Row type for fetch_all.
-        // For two-column results, use a simple struct.
-        #[derive(Deserialize, clickhouse::Row)]
-        struct NameComment {
-            name: String,
-            comment: String,
-        }
-
-        let rows: Vec<(String, String)> = match &self.ch_client {
-            ChClient::Http(client) => self
-                .read_bound
-                .run(client.query(&sql).fetch_all::<NameComment>())
-                .await
-                .map(|rows| rows.into_iter().map(|r| (r.name, r.comment)).collect())
-                .map_err(|e| super::error::error_text(&e)),
-            ChClient::Native(client) => self.native_blocks(client, &sql).await.and_then(|blocks| {
-                let names: Vec<String> = column(&blocks, "name").map_err(|e| e.to_string())?;
-                let comments: Vec<String> =
-                    column(&blocks, "comment").map_err(|e| e.to_string())?;
-                Ok(names.into_iter().zip(comments).collect())
-            }),
-        }
-        .map_err(|e| ClickHouseError::Schema(format!("Failed to fetch column comments: {e}")))?;
-
-        Ok(rows.into_iter().collect())
     }
 
     /// The `_dfe_count` a one-row count query returns.
@@ -905,7 +866,7 @@ impl ClickHouseQueryClient {
         for table in ["system.tables", "system.columns"] {
             let sql = format!(
                 "SELECT count() AS _dfe_count FROM {table} WHERE database = {}",
-                escape_string(&self.database)
+                sql::string(&self.database)
             );
             self.fetch_count(&sql)
                 .await
@@ -924,46 +885,6 @@ impl ClickHouseQueryClient {
 /// Split `db.table` at its first dot, falling back to `default_db` for a bare table name.
 pub(crate) fn parse_db_table<'a>(table: &'a str, default_db: &'a str) -> (&'a str, &'a str) {
     table.split_once('.').unwrap_or((default_db, table))
-}
-
-/// Escape a ClickHouse identifier (database, table, column name) with backticks.
-///
-/// Escapes backslashes, single quotes, backticks, tabs, and newlines inside
-/// the identifier. Mirrors the client's `sql::escape::identifier()`.
-pub(crate) fn escape_identifier(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
-    out.push('`');
-    for ch in name.chars() {
-        match ch {
-            '\\' | '\'' | '`' | '\t' | '\n' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('`');
-    out
-}
-
-/// Escape a ClickHouse string value with single quotes.
-///
-/// Escapes backslashes, single quotes, backticks, tabs, and newlines inside
-/// the value. Mirrors the client's `sql::escape::string()`.
-pub(crate) fn escape_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('\'');
-    for ch in value.chars() {
-        match ch {
-            '\\' | '\'' | '`' | '\t' | '\n' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('\'');
-    out
 }
 
 /// Thread-safe reference to HTTP `ClickHouse` client.
@@ -986,24 +907,6 @@ mod tests {
     }
 
     #[test]
-    fn test_escape_identifier() {
-        assert_eq!(escape_identifier("events"), "`events`");
-        assert_eq!(escape_identifier("my`table"), "`my\\`table`");
-        assert_eq!(escape_identifier("back\\slash"), "`back\\\\slash`");
-        // Tab character should be escaped
-        assert_eq!(escape_identifier("tab\there"), "`tab\\\there`");
-    }
-
-    #[test]
-    fn test_escape_string() {
-        assert_eq!(escape_string("hello"), "'hello'");
-        assert_eq!(escape_string("it's"), "'it\\'s'");
-        assert_eq!(escape_string("back\\slash"), "'back\\\\slash'");
-        // Newline character should be escaped
-        assert_eq!(escape_string("new\nline"), "'new\\\nline'");
-    }
-
-    #[test]
     fn test_client_new_no_hosts() {
         let config = ClickHouseConfig {
             hosts: vec![],
@@ -1020,88 +923,6 @@ mod tests {
         assert!(client.is_ok());
         let client = client.unwrap();
         assert_eq!(client.database(), "dfe");
-    }
-
-    // ============================================================
-    // escape_identifier — edge cases
-    // ============================================================
-
-    #[test]
-    fn test_escape_identifier_empty() {
-        assert_eq!(escape_identifier(""), "``");
-    }
-
-    #[test]
-    fn test_escape_identifier_unicode() {
-        // Non-ASCII characters pass through unescaped — only the 5 special chars get escaped.
-        assert_eq!(escape_identifier("événements"), "`événements`");
-        assert_eq!(escape_identifier("テーブル"), "`テーブル`");
-    }
-
-    #[test]
-    fn test_escape_identifier_all_special_chars_at_once() {
-        let input = "a\\b'c`d\te\nf";
-        let expected = "`a\\\\b\\'c\\`d\\\te\\\nf`";
-        assert_eq!(escape_identifier(input), expected);
-    }
-
-    #[test]
-    fn test_escape_identifier_quote_wrap_always_added() {
-        // Even pathological input is wrapped in backticks
-        assert_eq!(escape_identifier("x"), "`x`");
-        assert_eq!(escape_identifier("`"), "`\\``");
-    }
-
-    #[test]
-    fn test_escape_identifier_safe_chars_passthrough() {
-        // Numbers, underscores, hyphens, spaces — no escaping needed
-        assert_eq!(escape_identifier("table_1-2 name"), "`table_1-2 name`");
-    }
-
-    // ============================================================
-    // escape_string — edge cases
-    // ============================================================
-
-    #[test]
-    fn test_escape_string_empty() {
-        assert_eq!(escape_string(""), "''");
-    }
-
-    #[test]
-    fn test_escape_string_unicode() {
-        assert_eq!(escape_string("日本語"), "'日本語'");
-        assert_eq!(escape_string("emoji 🔥"), "'emoji 🔥'");
-    }
-
-    #[test]
-    fn test_escape_string_sql_injection_attempt() {
-        // Common SQL injection pattern — must be safely escaped.
-        let payload = "'; DROP TABLE users; --";
-        let escaped = escape_string(payload);
-        // The outer single-quote in the payload is escaped with backslash.
-        assert_eq!(escaped, "'\\'; DROP TABLE users; --'");
-    }
-
-    #[test]
-    fn test_escape_string_all_special_chars() {
-        let input = "\\'`\t\n";
-        let expected = "'\\\\\\'\\`\\\t\\\n'";
-        assert_eq!(escape_string(input), expected);
-    }
-
-    #[test]
-    fn test_escape_string_repeated_quotes() {
-        assert_eq!(escape_string("'''"), "'\\'\\'\\''");
-    }
-
-    #[test]
-    fn test_escape_string_capacity_preallocation() {
-        // Whitebox: result length should be at least input + 2 (quotes),
-        // and at most 2 * input + 2 (every char escaped).
-        let input = "test";
-        let out = escape_string(input);
-        assert!(out.len() >= input.len() + 2);
-        assert!(out.len() <= 2 * input.len() + 2);
     }
 
     // ============================================================

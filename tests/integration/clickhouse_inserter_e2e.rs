@@ -717,8 +717,9 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
         .await
         .expect("fetch schema");
     let comments = client
-        .fetch_column_comments(&table)
+        .fetch_table_schema(&table)
         .await
+        .map(|schema| schema.column_comments())
         .expect("fetch column comments");
     assert!(
         comments
@@ -2048,8 +2049,9 @@ async fn test_client_http_query_system_columns() {
 
     // Column-comment fetch.
     let comments = client
-        .fetch_column_comments(&table)
+        .fetch_table_schema(&table)
         .await
+        .map(|schema| schema.column_comments())
         .expect("comments");
     assert_eq!(
         comments.get("b").map(String::as_str),
@@ -2208,8 +2210,9 @@ async fn common_header_survives(test: &str, format: InsertFormat) {
         .await
         .expect("fetch schema");
     let comments = client
-        .fetch_column_comments(&table)
+        .fetch_table_schema(&table)
         .await
+        .map(|schema| schema.column_comments())
         .expect("fetch column comments");
     let qualified = format!("{}.{}", schema.database, schema.table);
     let col_meta = ColumnMetaCache::new(ColumnDirectivesConfig::default());
