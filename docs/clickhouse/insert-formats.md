@@ -111,7 +111,7 @@ flowchart LR
 *Figure 1. L4 Detail -- Insert format and protocol. jsoneachrow over native is the pair the loader rejects.* Up: [ClickHouse insert layer](README.md).
 
 | `insert_format` | `protocol = http` | `protocol = native` |
-|-----------------|--------------------|----------------------|
+| --- | --- | --- |
 | `row_binary` (default) | `FORMAT RowBinaryWithNamesAndTypes` via `insert_formatted_with` | `FORMAT Native` blocks via `TcpClient::insert_native` |
 | `json_each_row` | `FORMAT JSONEachRow` via `insert_formatted_with` | refused when the pipeline starts, not by `config-check` |
 
@@ -157,7 +157,7 @@ RowBinary is positional, so bytes encoded for a column's old type could parse as
 The two settings:
 
 | Setting | Values | Default |
-|---------|--------|---------|
+| --- | --- | --- |
 | `clickhouse.protocol` | `http`, `native` | `http` |
 | `clickhouse.insert_format` | `rowbinary` (aliases `row_binary`, `binary`), `jsoneachrow` (aliases `json_each_row`, `json`) | `rowbinary` |
 

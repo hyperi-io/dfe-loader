@@ -35,7 +35,7 @@ Sources:
 ## Type status legend
 
 | Status | Meaning |
-|--------|---------|
+| --- | --- |
 | GA | Generally Available |
 | Beta | Beta, stable but may change |
 | Experimental | Experimental, needs a setting flag |
@@ -48,7 +48,7 @@ Sources:
 ### Integer types (GA)
 
 | Type | Bytes | Range | Native Protocol |
-|------|-------|-------|-----------------|
+| --- | --- | --- | --- |
 | `Int8` | 1 | -128 to 127 | Little-endian |
 | `Int16` | 2 | -32768 to 32767 | Little-endian |
 | `Int32` | 4 | -2^31 to 2^31-1 | Little-endian |
@@ -65,7 +65,7 @@ Sources:
 ### Floating point types (GA)
 
 | Type | Bytes | Description | Native Protocol |
-|------|-------|-------------|-----------------|
+| --- | --- | --- | --- |
 | `Float32` | 4 | IEEE 754 single precision | IEEE 754 binary |
 | `Float64` | 8 | IEEE 754 double precision | IEEE 754 binary |
 | `BFloat16` | 2 | Brain floating point (ML) | IEEE 754 variant |
@@ -73,7 +73,7 @@ Sources:
 ### Decimal types (GA)
 
 | Type | Precision | Scale | Underlying |
-|------|-----------|-------|------------|
+| --- | --- | --- | --- |
 | `Decimal(P, S)` | 1-76 | 0-P | Auto-selected |
 | `Decimal32(S)` | 1-9 | 0-9 | Int32 |
 | `Decimal64(S)` | 10-18 | 0-18 | Int64 |
@@ -83,20 +83,20 @@ Sources:
 ### Boolean type (GA)
 
 | Type | Underlying | Values |
-|------|------------|--------|
+| --- | --- | --- |
 | `Bool` | UInt8 | 0=false, 1=true |
 
 ### String types (GA)
 
 | Type | Description | Native Protocol |
-|------|-------------|-----------------|
+| --- | --- | --- |
 | `String` | Variable-length, any bytes | (len, value) varint + bytes |
 | `FixedString(N)` | Fixed N bytes, zero-padded | N bytes exactly |
 
 ### Date and time types (GA)
 
 | Type | Range | Resolution | Underlying |
-|------|-------|------------|------------|
+| --- | --- | --- | --- |
 | `Date` | 1970-01-01 to 2149-06-06 | 1 day | UInt16 (days since epoch) |
 | `Date32` | 1900-01-01 to 2299-12-31 | 1 day | Int32 (days since epoch) |
 | `DateTime` | 1970-01-01 to 2106-02-07 | 1 second | UInt32 (seconds since epoch) |
@@ -116,27 +116,27 @@ Sources:
 ### UUID type (GA)
 
 | Type | Bytes | Format |
-|------|-------|--------|
+| --- | --- | --- |
 | `UUID` | 16 | RFC 4122, stored as FixedString(16) |
 
 ### Network types (GA)
 
 | Type | Bytes | Format |
-|------|-------|--------|
+| --- | --- | --- |
 | `IPv4` | 4 | UInt32, little-endian on the wire |
 | `IPv6` | 16 | FixedString(16), network byte order |
 
 ### Enum types (GA)
 
 | Type | Underlying | Max Values |
-|------|------------|------------|
+| --- | --- | --- |
 | `Enum8('a'=1, 'b'=2, ...)` | Int8 | 256 |
 | `Enum16('a'=1, 'b'=2, ...)` | Int16 | 65536 |
 
 ### Container types (GA)
 
 | Type | Description | Native Protocol |
-|------|-------------|-----------------|
+| --- | --- | --- |
 | `Array(T)` | Variable-length array | Offsets (UInt64[]) + Data (T[]) |
 | `Tuple(T1, T2, ...)` | Fixed heterogeneous tuple | Concatenated columns |
 | `Map(K, V)` | Key-value pairs | Offsets + Keys (K[]) + Values (V[]) |
@@ -145,13 +145,13 @@ Sources:
 ### Nullable wrapper (GA)
 
 | Type | Description | Native Protocol |
-|------|-------------|-----------------|
+| --- | --- | --- |
 | `Nullable(T)` | T or NULL | Nulls (UInt8[]) + Values (T[]) |
 
 ### LowCardinality wrapper (GA)
 
 | Type | Description | Native Protocol |
-|------|-------------|-----------------|
+| --- | --- | --- |
 | `LowCardinality(T)` | Dictionary encoding | Index + Keys columns |
 
 Supported inner types: String, FixedString, Date, DateTime, numbers
@@ -159,7 +159,7 @@ Supported inner types: String, FixedString, Date, DateTime, numbers
 ### Geo types (GA)
 
 | Type | Underlying | Description |
-|------|------------|-------------|
+| --- | --- | --- |
 | `Point` | Tuple(Float64, Float64) | (x, y) coordinate: longitude, latitude |
 | `Ring` | Array(Point) | Closed polygon ring |
 | `LineString` | Array(Point) | Open line |
@@ -260,7 +260,7 @@ SELECT data.user, data.score FROM events;
 ## Aggregate function types (GA)
 
 | Type | Description |
-|------|-------------|
+| --- | --- |
 | `AggregateFunction(name, T1, ...)` | Intermediate state of aggregate |
 | `SimpleAggregateFunction(name, T)` | Simplified aggregate state |
 
@@ -278,7 +278,7 @@ SELECT data.user, data.score FROM events;
 ## Deprecated/legacy types
 
 | Type | Status | Replacement |
-|------|--------|-------------|
+| --- | --- | --- |
 | `Object('json')` | Deprecated | Use `JSON` type |
 
 ---
@@ -294,7 +294,7 @@ comes from `dfe-clickhouse`'s `dynamic` module, on top of the crate's public sur
 The loader writes in one of two formats, dispatched by `clickhouse.insert_format`:
 
 | Format | Path | Purpose | Default |
-|--------|------|---------|---------|
+| --- | --- | --- | --- |
 | RowBinary | `dfe_clickhouse::dynamic::DynamicInsert` over `Client` | Schema-reflected typed binary encoding | Yes |
 | JSONEachRow | `Client::insert_formatted_with` (FORMAT JSONEachRow) | Fallback, server-side type coercion | No |
 
@@ -373,7 +373,7 @@ schema contains a JSON column -- no configuration needed. See
 A `Point` is written as two little-endian `Float64`, x then y, where x is the longitude and y the latitude. The value can arrive in any form Elasticsearch takes for a `geo_point`:
 
 | Form | Example | Coordinate order |
-|------|---------|------------------|
+| --- | --- | --- |
 | Object | `{"lat": 41.12, "lon": -71.34}` | by key |
 | GeoJSON | `{"type": "Point", "coordinates": [-71.34, 41.12]}` | lon, lat |
 | String | `"41.12,-71.34"` | lat, lon |

@@ -13,7 +13,7 @@
 dfe-loader ships as a binary, its library target serving that binary, the tests and the benches, so it has far fewer features than scalo. The defaults are empty: everything the running loader needs is always compiled, and the flags exist for the allocator, test scaffolding, the PGO build and the instruction-count bench.
 
 | Feature | Default | Pulls in | Purpose |
-|---------|---------|----------|---------|
+| --- | --- | --- | --- |
 | `jemalloc` | off | `tikv-jemallocator`, `tikv-jemalloc-ctl` | jemalloc allocator (DFE policy: jemalloc at every channel, no mimalloc) |
 | `testcontainers` | off | -- | enable the integration tests that run against ClickHouse and Kafka containers, see `tests/TESTING.md` |
 | `pgo-driver` | off | `rdkafka` | build the PGO workload producer binary, leaving the main loader binary unaffected |

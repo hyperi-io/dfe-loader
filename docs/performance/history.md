@@ -90,7 +90,7 @@ Key observations:
 **Rejection reasons:**
 
 1. A mandatory clone. simd-json needs `&mut [u8]` (in-place string
-   unescaping), and the DFE pipeline holds payloads as `Arc<[u8]>` for the
+   unescaping), and the DFE pipeline holds payloads as reference-counted `Bytes` for the
    `_json` splice, so every parse would need `raw.to_vec()`, a full memcpy per
    message.
 2. A net gain below the bar. Against `sonic_dom` (single full parse,
@@ -112,7 +112,7 @@ hot path is built the way it is.
 
 Each destination `db.table` has a separate row buffer. An INSERT goes to one table, so a batch holds one table's rows. High-volume tables flush more often, and low-volume tables wait for the age trigger. A table's failed batch holds back the commit of only the partitions its rows came from. Each row is a `Map<String, Value>`, so the buffer layer needs no fixed schema, and rows accumulate only until a flush threshold (rows, bytes or age).
 
-`_json` is never inserted into the promoted `Map`. The payload bytes are copied once into a reference-counted `Arc<[u8]>` and spliced as `_json` at serialise time, never re-serialised. That is why the extractor promotes only the schema's columns instead of flattening the whole payload.
+`_json` is never inserted into the promoted `Map`. The payload bytes are copied once into a reference-counted `Bytes` and spliced as `_json` at serialise time, never re-serialised. That is why the extractor promotes only the schema's columns instead of flattening the whole payload.
 
 A payload must open a JSON object or array (`{` or `[` after any leading whitespace). Anything else, MessagePack included, is dead-lettered as not JSON before a parser reads it.
 

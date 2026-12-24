@@ -10,7 +10,7 @@
 
 # The pipeline
 
-A message becomes a ClickHouse row in one pass. The hot path does the cheap work per message and defers the expensive work to flush: parse once, promote only the columns the table declares, keep the full payload as a reference-counted `Arc<[u8]>`, and splice it in as `_json` only at serialise time. The tail batches per table and inserts.
+A message becomes a ClickHouse row in one pass. The hot path does the cheap work per message and defers the expensive work to flush: parse once, promote only the columns the table declares, keep the full payload as a reference-counted `Bytes`, and splice it in as `_json` only at serialise time. The tail batches per table and inserts.
 
 The pass is eight steps in two stages: the first decides which table a record goes to, and the second builds its row and writes it.
 
@@ -110,7 +110,7 @@ runs. Two wire formats are batches, counted apart so a dashboard says which
 producer is batching:
 
 | Format | Producer it came from | Counters |
-|-------|----------------------|----------|
+| --- | --- | --- |
 | a non-empty JSON array of objects | dfe-receiver forwarding a batched POST | `dfe_loader_batched_array_messages_total` / `dfe_loader_batched_array_records_total` |
 | newline-separated JSON objects | dfe-transform-elastic emitting its output | `dfe_loader_batched_ndjson_messages_total` / `dfe_loader_batched_ndjson_records_total` |
 
@@ -123,7 +123,7 @@ On an external topic with [autoparse](routing.md#autoparse) on, each record is t
 ## 1. Parse
 
 A payload must open a JSON object or array (`{` or `[` after any leading
-whitespace) and is parsed with sonic-rs (SIMD). The original bytes are kept once as `Arc<[u8]>`, so the full payload can be written as `_raw` or `_json` later without re-serialising. Anything else is dead-lettered as `payload is not JSON` with its first 8 bytes in hex, and a payload that opens like JSON but does not parse is dead-lettered with the parse error.
+whitespace) and is parsed with sonic-rs (SIMD). The original bytes are kept once as reference-counted `Bytes`, so the full payload can be written as `_raw` or `_json` later without re-serialising. Anything else is dead-lettered as `payload is not JSON` with its first 8 bytes in hex, and a payload that opens like JSON but does not parse is dead-lettered with the parse error.
 
 JSON is the only payload format. MessagePack, which DFE/XDR 2.0 and 2.1 accepted, was removed in DFE 2.2, and a MessagePack record is dead-lettered as not JSON: the JSON path (SIMD parsing with sonic-rs, zstd on the wire) is fast enough that MessagePack gave no CPU saving.
 
@@ -142,7 +142,7 @@ name. Anything not promoted stays in the payload, available as `_json`.
 ## 4. Enrich
 
 Optional enrichment (`geoip`, `reputation`, `risk`) injects flat columns onto
-the promoted row only -- never into `_json`. Each is a toggle, and the lookups are
+the promoted row only -- never into `_json`. Each is a toggle, and GeoIP lookups are
 cached. See [enrichment.md](enrichment.md).
 
 ## 5. Buffer and capture

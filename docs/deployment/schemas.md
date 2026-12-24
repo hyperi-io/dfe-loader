@@ -136,7 +136,7 @@ wins over a COMMENT -- the exact resolution order is in
 [`src/column_meta/mod.rs`](../../src/column_meta/mod.rs).
 
 | Directive | Config field | Action |
-|-----------|--------------|--------|
+| --- | --- | --- |
 | `@skip` | `skip: true` | Omit the column from the insert |
 | `@default:value` | `default:` | Substitute when the column is null or absent |
 | `@source:path` | `renamed:` | Source field path(s) for this column, and a `\|` fallback fills `default:` |

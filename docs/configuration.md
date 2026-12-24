@@ -118,16 +118,41 @@ Nested ENV names are derived from the key: `clickhouse.protocol` -> `DFE_LOADER_
 
 A file that `--config` or `DFE_LOADER_CONFIG` names must exist. A missing one stops startup rather than running on the defaults.
 
-A `.env` is read when `--config` names no file, and then just the one in the working directory, into the environment the two ENV layers read. A `.env` in a parent directory belongs to another project and is never loaded.
+A `.env` is read when neither `--config` nor `DFE_LOADER_CONFIG` names a file, and then just the one in the working directory, into the environment the two ENV layers read. A `.env` in a parent directory belongs to another project and is never loaded.
 
-scalo's cascade, which builds the scaling engine KEDA reads, takes the `--config` file and the nested ENV form as well (`DFE_LOADER_SCALING__ENABLED` or `DFE_LOADER__SCALING__ENABLED`), so `scaling.enabled` and `scaling.memory_gate_threshold` set either way reach it.
+scalo's cascade, which builds the scaling engine KEDA reads, takes the named config file and the nested ENV form as well (`DFE_LOADER_SCALING__ENABLED` or `DFE_LOADER__SCALING__ENABLED`), so `scaling.enabled` and `scaling.memory_gate_threshold` set either way reach it.
 
 ## Settings that change behaviour
+
+### Kafka topics
+
+`kafka.topics` names the topics the consumer group `kafka.group` (default `dfe-loader`) reads. With the list empty, the loader subscribes to the topics ending in one of `routing.topic_suffixes`, or matching `kafka.topic_regex` when that is set, and `{source}_load` suppresses `{source}_land` where both exist. Its DLQ topics are never discovered, the `dlq_load` ones aside ([loading dead letters](#loading-dead-letters)).
+
+### Pre-route filters
+
+`batch_processing.pre_route_filters` run on a record's bytes before the full parse, and only when `batch_processing.routing_field` is set. The first match wins:
+
+```yaml
+batch_processing:
+  routing_field: _source
+  pre_route_filters:
+    - type: drop_field_missing
+      field: _source
+    - type: dlq_field_value
+      field: event_kind
+      value: test
+```
+
+`drop_field_missing` drops the record: it is not dead-lettered and no metric counts the drop. `dlq_field_value` sends it to the DLQ.
+
+### Field mapping
+
+Off by default. With `field_mapping.enabled`, rules rename or copy a record's fields to column names after extraction, for the columns the table has. `builtin` loads a preset (`ecs`, `ocsf`, `cim`, `beats` or `none`, and any other name loads none), and `files` adds CSV, YAML or JSON rule files, a later file winning. A column's `@renamed` or `@source` directive beats both. `default_action` (`rename`) and `overrides.<column>.action` choose between `rename` and `copy`. A rule file that can't be loaded is logged, and the loader runs with no mapping.
 
 ### ClickHouse insert path
 
 | Setting | Values | Effect |
-|---------|--------|--------|
+| --- | --- | --- |
 | `clickhouse.protocol` | `http` (default), `native` | HTTP (8123), HTTPS (8443), or the native protocol (9000, 9440 with TLS) through `dfe_clickhouse::TcpClient` |
 | `clickhouse.insert_format` | `row_binary` (default), `json_each_row` | binary, so the server parses only JSON columns' text, vs self-describing JSON |
 | `clickhouse.hosts` | list | `native` fails over across every host, round-robin. `http` uses the first host alone. With TLS, `native` verifies each host against its name |
@@ -142,7 +167,7 @@ The protocol and format compose. The default `http + row_binary` is the fast
 path, and `json_each_row` is the diagnostic fallback:
 
 | `insert_format` | `protocol = http` | `protocol = native` |
-|-----------------|-------------------|---------------------|
+| --- | --- | --- |
 | `row_binary` (default) | `insert_formatted_with` FORMAT RowBinaryWithNamesAndTypes | `FORMAT Native` blocks over the native protocol |
 | `json_each_row` | `insert_formatted_with` FORMAT JSONEachRow | refused when the pipeline starts, not by `config-check` |
 
@@ -153,7 +178,7 @@ See [clickhouse/insert-formats.md](clickhouse/insert-formats.md).
 HTTPS and native TLS take their settings from scalo's client `tls` section under `clickhouse.tls`: the profile, the trust store and CA files, and a client certificate for mutual TLS. Both verify the server's certificate and host name, and there is no way to turn verification off.
 
 | Setting | Values | Effect |
-|---------|--------|--------|
+| --- | --- | --- |
 | `clickhouse.tls.enabled` | bool | TLS for the connection: HTTPS, or native TLS. When `clickhouse.tls` is absent, a host on 8443/9440 or under `clickhouse.cloud` turns it on |
 | `clickhouse.tls.profile` | `cnsa2` (default), `cnsa2-strict` | The scalo TLS profile: versions, suites, key-exchange groups and signatures |
 | `clickhouse.tls.exception` | `name`, `reason`, `versions`, `ciphers`, `groups`, `signatures` | Widens `cnsa2` for a server that can't meet it. Hosts all under `clickhouse.cloud` get `clickhouse-cloud` when none is set |
@@ -167,7 +192,7 @@ See [clickhouse/tls.md](clickhouse/tls.md).
 ### ClickHouse timeouts
 
 | Setting | Default | Bounds |
-|---------|---------|--------|
+| --- | --- | --- |
 | `clickhouse.connect_timeout_ms` | `5000` | opening a TCP connection |
 | `clickhouse.request_timeout_ms` | `60000` | the first try of every query (schema reads, health), and an insert waiting to hand over its next chunk. A query that times out doubles the bound for the next one, up to 300 s, so a slow but working ClickHouse still answers. A quick answer narrows it again |
 | `clickhouse.insert_timeout_ms` | `60000` | an insert waiting for the server's answer once its rows are sent |
@@ -179,7 +204,7 @@ Idle HTTP connections close on the client side after 2 s.
 ### Capture (what gets stored)
 
 | Setting | Values | Effect |
-|---------|--------|--------|
+| --- | --- | --- |
 | `metadata.capture_mode` | `full` (default), `json_only`, `raw_only`, `extracted_only` | `_json` + `_raw` population -- see [pipeline/capture-modes.md](pipeline/capture-modes.md) |
 | `metadata.table_capture_modes` | map | per-table override of `capture_mode` |
 | DDL `@capture_mode: <mode>` | comment tag | highest-priority override, per table |
@@ -191,7 +216,7 @@ Precedence, highest wins: **DDL tag > per-table > global**.
 ### Routing
 
 | Setting | Effect |
-|---------|--------|
+| --- | --- |
 | `routing.table_fields` | fields with a value that sets the table (dot-notation for nested). A null or empty value counts as absent |
 | `routing.default_db` / `default_table` | where a record lands when neither a field nor its topic names a table, or the table it names does not exist |
 | `routing.org_id_field` / `default_org_id` | where the `_org_id` tenant is read from, and the tenant a record with none lands in (`default`) |
@@ -202,7 +227,7 @@ Precedence, highest wins: **DDL tag > per-table > global**.
 ### Loading dead letters
 
 | Setting | Default | Effect |
-|---------|---------|--------|
+| --- | --- | --- |
 | `dlq_load.topics` | `dfe_receiver_dlq`, `dfe_loader_dlq`, `dfe_archiver_dlq`, `dfe_fetcher_dlq`, `dfe_transform_dlq` | Kafka DLQ topics the loader subscribes to as well as its data topics. An empty list loads none |
 | `dlq_load.table` | `dlq` | the table every record from those topics lands in, whatever it names |
 
@@ -221,7 +246,7 @@ The gRPC transport reads no Kafka topic, so a gRPC loader loads no dead letters 
 ### Enrichment, resilience
 
 | Setting | Effect |
-|---------|--------|
+| --- | --- |
 | `geoip`, `enrichment.reputation` / `risk_scoring` | inject enriched columns on the promoted row -- see [pipeline/enrichment.md](pipeline/enrichment.md) |
 | `buffer.flush_rows` / `flush_bytes` / `flush_age_secs` | per-table flush triggers: 20000 rows, the rows' input bytes reaching 64 MiB, or 5 s since the last flush, whichever comes first |
 

@@ -105,7 +105,7 @@ flowchart LR
 ## Providers
 
 | Provider | Config | What it adds |
-|----------|--------|--------------|
+| --- | --- | --- |
 | GeoIP | `geoip` | geographic lookup (country, city, ASN) from a local database under `geoip.auto_download.data_dir` |
 | Reputation | `enrichment.reputation` | `rep_is_malicious` for an address on a file `blocklist_files` names, one IP or CIDR a line. Text after `;` or `#` is ignored, so a Spamhaus DROP file loads as downloaded. A table with no `rep_*` column gets a warning when its schema is first read, and no verdict is stored. The loader downloads no threat feed and none is planned, so nothing derives the VPN, Tor, proxy and botnet flags. A value the record sent is kept |
 | Risk scoring | `enrichment.risk_scoring` | weighted composite score from geo + reputation, with a selectable country-risk preset |
@@ -115,7 +115,7 @@ Risk scoring runs only when GeoIP or reputation returned a result for the row, s
 Every value the scorer uses is config under `enrichment.risk_scoring`, with the shipped values as defaults. `config.example.yaml` lists them all.
 
 | Key | What it sets | Default |
-|-----|--------------|---------|
+| --- | --- | --- |
 | `preset` | the entry in `presets` with the country lists that apply | `global` |
 | `presets` | `high` and `medium` country lists by name | `global`, `us_enterprise`, `eu_enterprise`, `apac_enterprise`, `high_security` |
 | `weights` | `geo`, `reputation`, `privacy`, `threat` share of the composite | 15, 25, 25, 35 |
@@ -129,7 +129,7 @@ A `presets` entry in config replaces the shipped preset of that name, or adds on
 With `geoip.enabled` on, startup provisions the MMDB files through scalo's `geoip_download`, then opens them with `maxminddb`. An explicit `geoip.city_db_path` or `asn_db_path` is used as given. Otherwise a file in `geoip.auto_download.data_dir` (default `/var/lib/dfe/geoip`, the volume the deployment contract mounts) younger than `max_age_days` is kept, a missing or older one is downloaded, and a failed download falls back to the old file. A download larger than `max_database_bytes` (default 512 MiB), or one that does not read as an MMDB, is refused. A missing database leaves enrichment inactive and never stops the loader.
 
 | `geoip.provider` | City | ASN | Credentials |
-|------------------|------|-----|-------------|
+| --- | --- | --- | --- |
 | `db_ip_lite` (default) | yes | yes | none |
 | `max_mind_geo_lite2` | yes | yes | `auto_download.maxmind_account_id`, `maxmind_license_key` |
 | `ip_info_lite` | yes | no | `auto_download.ipinfo_token` |
@@ -139,8 +139,8 @@ With `geoip.enabled` on, startup provisions the MMDB files through scalo's `geoi
 
 The credentials are redacted in logs and config dumps. Supply them through the secrets layer, never as literals.
 
-Enrichment runs after extraction and before buffering, on the promoted row. The
-lookups are cached, so a hot IP is resolved once and reused. Because the columns
+Enrichment runs after extraction and before buffering, on the promoted row. GeoIP
+lookups are cached, so a hot IP is resolved once and reused. A reputation lookup is a search of the loaded blocklists and is not cached, so `enrichment.reputation.cache_capacity` has no effect. Because the columns
 are flat and additive, a table opts in by declaring the enrichment
 columns in its schema -- an enriched value is written only where the target
 table has a column for it, the same promotion rule the rest of the pipeline
