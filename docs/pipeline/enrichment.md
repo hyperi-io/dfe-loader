@@ -107,7 +107,7 @@ flowchart LR
 | Provider | Config | What it adds |
 |----------|--------|--------------|
 | GeoIP | `geoip` | geographic lookup (country, city, ASN) from a local database under `geoip.auto_download.data_dir` |
-| Reputation | `enrichment.reputation` | `rep_is_malicious` for an address on a file `blocklist_files` names, one IP or CIDR a line. Text after `;` or `#` is ignored, so a Spamhaus DROP file loads as downloaded. A table with no `rep_*` column gets a warning when its schema is first read, and no verdict is stored. No feed is loaded for the VPN, Tor, proxy and botnet flags, so nothing derives them, and a value the record sent is kept |
+| Reputation | `enrichment.reputation` | `rep_is_malicious` for an address on a file `blocklist_files` names, one IP or CIDR a line. Text after `;` or `#` is ignored, so a Spamhaus DROP file loads as downloaded. A table with no `rep_*` column gets a warning when its schema is first read, and no verdict is stored. The loader downloads no threat feed and none is planned, so nothing derives the VPN, Tor, proxy and botnet flags. A value the record sent is kept |
 | Risk scoring | `enrichment.risk_scoring` | weighted composite score from geo + reputation, with a selectable country-risk preset |
 
 Risk scoring runs only when GeoIP or reputation returned a result for the row, so enabling it alone writes nothing.

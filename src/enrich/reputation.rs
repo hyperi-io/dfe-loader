@@ -6,13 +6,10 @@
 //! IP reputation checking with:
 //! - Multiple threat type detection (VPN, proxy, Tor, botnet, etc.)
 //! - Addresses and CIDR networks in one compiled set per threat type and source
-//! - Multi-source blocklist support with auto-download
+//! - Several blocklists at once, from operator files
 //! - Schema-aware output (only compute needed fields)
 //!
-//! ## Hot Path Optimizations
-//!
-//! 1. **One binary search per list**: an address and a network cost the same
-//! 2. **Lazy loading**: Only load enabled blocklists
+//! A lookup is one binary search per list, whether an address or a network matches.
 
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -213,69 +210,6 @@ impl ReputationResult {
         }
 
         out
-    }
-}
-
-/// Blocklist configuration
-#[derive(Debug, Clone)]
-pub struct BlocklistConfig {
-    /// Blocklist name (used in logging)
-    pub name: String,
-    /// Download URL (optional)
-    pub url: Option<String>,
-    /// Local file path (optional)
-    pub file_path: Option<String>,
-    /// Threat type to assign
-    pub threat_type: ThreatType,
-    /// Source identification
-    pub source: ThreatSource,
-    /// Format: "plain", "csv", or "json"
-    pub format: String,
-    /// Whether this blocklist is enabled
-    pub enabled: bool,
-}
-
-impl BlocklistConfig {
-    /// Common blocklists with default configurations
-    pub fn common_blocklists() -> Vec<BlocklistConfig> {
-        vec![
-            BlocklistConfig {
-                name: "tor_exit_nodes".to_string(),
-                url: Some("https://check.torproject.org/torbulkexitlist".to_string()),
-                file_path: None,
-                threat_type: ThreatType::Tor,
-                source: ThreatSource::TorProject,
-                format: "plain".to_string(),
-                enabled: true,
-            },
-            BlocklistConfig {
-                name: "feodo_botnet_c2".to_string(),
-                url: Some("https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt".to_string()),
-                file_path: None,
-                threat_type: ThreatType::Botnet,
-                source: ThreatSource::AbuseCh,
-                format: "plain".to_string(),
-                enabled: true,
-            },
-            BlocklistConfig {
-                name: "firehol_level1".to_string(),
-                url: Some("https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset".to_string()),
-                file_path: None,
-                threat_type: ThreatType::Malware,
-                source: ThreatSource::FireHol,
-                format: "plain".to_string(),
-                enabled: false, // Opt-in due to size
-            },
-            BlocklistConfig {
-                name: "spamhaus_drop".to_string(),
-                url: Some("https://www.spamhaus.org/drop/drop.txt".to_string()),
-                file_path: None,
-                threat_type: ThreatType::Spam,
-                source: ThreatSource::Spamhaus,
-                format: "plain".to_string(),
-                enabled: false, // Opt-in
-            },
-        ]
     }
 }
 
