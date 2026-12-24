@@ -342,7 +342,7 @@ impl PendingSchemaBuffer {
             let before = queue.len();
             queue.retain(|p| {
                 if from(&p.msg) {
-                    purged.record(p.msg.offset, p.msg.payload.len() as u64);
+                    purged.record(p.msg.offset, p.msg.admitted_bytes());
                     return false;
                 }
                 true
@@ -358,7 +358,7 @@ impl PendingSchemaBuffer {
         }
         self.evicted.retain(|(msg, _)| {
             if from(msg) {
-                purged.record(msg.offset, msg.payload.len() as u64);
+                purged.record(msg.offset, msg.admitted_bytes());
                 return false;
             }
             true
@@ -870,7 +870,7 @@ mod tests {
         buf.purge_partition("t", 0, &mut purged);
 
         assert_eq!(purged.records(), 2);
-        assert_eq!(purged.bytes, 2, "one byte of payload each");
+        assert_eq!(purged.bytes, 2 * msg_at("t", 0, 40).admitted_bytes());
         assert_eq!(buf.len(), 2);
         assert_eq!(buf.len_per_table("dfe.a"), 1);
         assert_eq!(buf.len_per_table("dfe.b"), 0);

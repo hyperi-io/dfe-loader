@@ -36,12 +36,18 @@ pub(crate) struct DeadLetter {
     pub(crate) entry: DlqEntry,
     /// `None` for an entry no Kafka receive read.
     pub(crate) token: Option<KafkaToken>,
+    /// Records the entry holds, counted lost with it.
+    pub(crate) records: usize,
 }
 
 impl DeadLetter {
     /// `entry`, with the token its record was received with.
     pub(crate) fn new(entry: DlqEntry, token: Option<KafkaToken>) -> Self {
-        Self { entry, token }
+        Self {
+            entry,
+            token,
+            records: 1,
+        }
     }
 
     /// The Kafka offset the entry came from, with its token. An
@@ -57,7 +63,7 @@ impl DeadLetter {
 
 impl From<DlqEntry> for DeadLetter {
     fn from(entry: DlqEntry) -> Self {
-        Self { entry, token: None }
+        Self::new(entry, None)
     }
 }
 
@@ -268,7 +274,8 @@ impl Unsettled {
 
     /// Rows across every held batch and dead letter.
     pub(crate) fn rows(&self) -> usize {
-        self.batches.iter().map(|b| b.rows.len()).sum::<usize>() + self.dead_letters.len()
+        let dead = self.dead_letters.iter().map(|letter| letter.records);
+        self.batches.iter().map(|b| b.rows.len()).sum::<usize>() + dead.sum::<usize>()
     }
 
     /// Take everything held for another attempt.

@@ -85,6 +85,8 @@ A JSON record nested deeper than 64 levels is dead-lettered as it arrives, befor
 
 A record with `_org_id` or `_source` more than once in its top-level object, counting a spelling that decodes to the key, such as one with a unicode escape for the underscore, is dead-lettered the same way on every pipeline mode, with the reason `payload carries the _org_id header key more than once`, and counted on `dfe_loader_duplicate_header_total`. JSON readers disagree on which of the two values wins, so the loader routes neither. A record with no `\` byte and at most one quoted spelling of each key goes through without a scan.
 
+One message may split into at most `memory limit / 4 / size of a record in memory` records, and never fewer than 200,000. At the chart's default 512 MiB limit that is about 790,000. dfe-receiver takes at most 100,000 events in one request and publishes each as its own message, and the transforms send one record a message, so no batch DFE makes reaches the cap. A message over it is dead-lettered as parts of at most 256 KiB, cut between records, and counted once on `dfe_loader_over_record_cap_total`. Each part is a message the loader accepts, and the reason names the cap, the record count and `part k of N`. Newline-separated parts join back to the original bytes, and the parts of a JSON array are arrays of their own. Its offset commits once the DLQ holds every part, so a retry can repeat parts. One record that alone is over 512 KiB is cut and marked `truncated`, as any dead letter that size is.
+
 ## Memory pressure
 
 The loader runs under a cgroup-aware memory guard: it checks pressure before

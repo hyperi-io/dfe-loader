@@ -37,6 +37,15 @@ pub struct KafkaMessage {
 }
 
 impl KafkaMessage {
+    /// The bytes the memory guard tracks for this record: its payload, the
+    /// record itself and the key it owns.
+    #[inline]
+    #[must_use]
+    pub fn admitted_bytes(&self) -> u64 {
+        let key = self.key.as_ref().map_or(0, Vec::len);
+        (self.payload.len() + size_of::<Self>() + key) as u64
+    }
+
     /// Clone for moving into the pending-schema buffer.
     ///
     /// The parallel processor borrows the original `&KafkaMessage`; a message
