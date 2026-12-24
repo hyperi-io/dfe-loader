@@ -999,7 +999,12 @@ impl Orchestrator {
                                 }
                             }
                             if self.commits_at_receipt {
-                                self.commit(&transport, received_offsets(&fresh)).await;
+                                // Bounded, so an owed offset leaves with the higher
+                                // one and never after it, which would rewind.
+                                self.forget_ended_ahead(&transport);
+                                let to_commit =
+                                    self.bounded_commit(received_offsets(&fresh), &[]);
+                                self.commit(&transport, to_commit).await;
                             }
                             let received = fresh.len() + fan.too_deep.len() + fan.duplicated.len();
                             self.stats.messages_received += received as u64;

@@ -183,6 +183,20 @@ mod tests {
         }
     }
 
+    /// A commit at receipt takes an owed offset along with the higher one, and
+    /// the transport commits the highest a partition is listed with.
+    #[test]
+    fn an_owed_offset_leaves_with_a_higher_one() {
+        let mut ahead = WrittenAhead::default();
+        ahead.owe(&offsets(&[10]));
+        assert_eq!(release(&mut ahead, &[20], &[]), [10]);
+        assert_eq!(
+            release(&mut ahead, &[], &[]),
+            [] as [i64; 0],
+            "nothing left owed"
+        );
+    }
+
     #[test]
     fn a_partition_that_leaves_and_returns_commits_nothing_remembered() {
         // Both ways a lease ends: seen at the commit, and seen by the purge.
