@@ -973,7 +973,8 @@ impl Orchestrator {
                             // (#128, #184). Splitting ahead of the guard keeps
                             // the bytes admitted equal to the bytes later
                             // released.
-                            let fan = fan_out_batched_records(fresh);
+                            let cap = record_cap(self.memory_guard.limit_bytes());
+                            let fan = fan_out_batched_records(fresh, cap);
                             if let Some(ref m) = self.metrics {
                                 if fan.arrays > 0 {
                                     m.record_batched_array_fanout(fan.arrays, fan.array_records);
@@ -993,7 +994,7 @@ impl Orchestrator {
                                 m.record_autoparse(&parsed.hits, parsed.misses);
                             }
                             for msg in &fresh {
-                                self.memory_guard.add_bytes(msg.payload.len() as u64);
+                                self.memory_guard.add_bytes(msg.admitted_bytes());
                                 if self.holds_answers {
                                     self.acks.admit(seq_of(msg.offset));
                                 }
@@ -1006,7 +1007,10 @@ impl Orchestrator {
                                     self.bounded_commit(received_offsets(&fresh), &[]);
                                 self.commit(&transport, to_commit).await;
                             }
-                            let received = fresh.len() + fan.too_deep.len() + fan.duplicated.len();
+                            let received = fresh.len()
+                                + fan.too_deep.len()
+                                + fan.duplicated.len()
+                                + fan.over_cap.len();
                             self.stats.messages_received += received as u64;
                             if let Some(ref m) = self.metrics {
                                 for _ in 0..received {
@@ -1015,6 +1019,7 @@ impl Orchestrator {
                             }
                             self.dead_letter_too_deep(fan.too_deep);
                             self.dead_letter_duplicate_header(fan.duplicated);
+                            self.dead_letter_over_cap(fan.over_cap, cap);
                             let ready = pending_schema_buffer
                                 .take_ready(&schema_cache, &absent_tables);
                             if ready.is_empty() {
@@ -1061,7 +1066,7 @@ impl Orchestrator {
                                         PreRouteOutcome::Filtered => {
                                             filtered_count += 1;
                                             // Release memory for filtered messages
-                                            self.memory_guard.release(msg.payload.len() as u64);
+                                            self.memory_guard.release(msg.admitted_bytes());
                                             if self.holds_answers {
                                                 self.acks.settle(seq_of(msg.offset), DeliveryStatus::Dropped);
                                             }
@@ -1087,7 +1092,7 @@ impl Orchestrator {
                                         &msg.location(),
                                     );
                                     rejected.push(super::coordinator::dead_letter(msg, reason));
-                                    self.memory_guard.release(msg.payload.len() as u64);
+                                    self.memory_guard.release(msg.admitted_bytes());
                                 }
                                 self.queue_dead_letters(rejected);
 
@@ -1890,6 +1895,55 @@ impl Orchestrator {
         self.queue_dead_letters(dead_letters);
     }
 
+    /// Dead-letter every message holding more records than `cap`, as parts the
+    /// DLQ keeps whole and the loader takes back one at a time.
+    ///
+    /// The parts share their message's offset, which commits once the DLQ holds
+    /// all of them.
+    fn dead_letter_over_cap(&mut self, over_cap: Vec<OverCap>, cap: usize) {
+        if over_cap.is_empty() {
+            return;
+        }
+        let mut dead_letters = Vec::new();
+        for over in over_cap {
+            if let Some(ref m) = self.metrics {
+                m.record_over_record_cap();
+            }
+            let crate::kafka::KafkaMessage {
+                payload,
+                topic,
+                partition,
+                offset,
+                key,
+                timestamp_ms,
+                token,
+            } = over.msg;
+            let parts =
+                crate::payload::parse::cut_parts(Vec::from(payload), &over.parts, over.array);
+            let (records, count) = (over.records, parts.len());
+            for (at, (part, span)) in parts.into_iter().zip(&over.parts).enumerate() {
+                let reason = format!(
+                    "message holds {records} records, over the loader's limit of {cap} a \
+                     message, part {} of {count}",
+                    at + 1
+                );
+                let part = crate::kafka::KafkaMessage {
+                    payload: Bytes::from(part),
+                    topic: Arc::clone(&topic),
+                    partition,
+                    offset,
+                    key: key.clone(),
+                    timestamp_ms,
+                    token: token.clone(),
+                };
+                let mut letter = self.intake_dead_letter(part, "record_cap", reason);
+                letter.records = span.records;
+                dead_letters.push(letter);
+            }
+        }
+        self.queue_dead_letters(dead_letters);
+    }
+
     /// The dead letter for a record the intake refused before any stage read it.
     fn intake_dead_letter(
         &mut self,
@@ -2210,7 +2264,7 @@ impl Orchestrator {
     /// and released `Dropped` to a sender waiting on them, since a retry
     /// would fail the same way at every hop.
     fn drop_dead_letters(&mut self, dead_letters: &[DeadLetter], reason: &'static str) {
-        self.record_rows_lost(dead_letters.len());
+        self.record_rows_lost(dead_letters.iter().map(|letter| letter.records).sum());
         crate::metrics::count_dead_letters_dropped(reason, dead_letters.len() as u64);
         if self.holds_answers {
             self.settle_dead_letters_as(dead_letters, DeliveryStatus::Dropped);
@@ -2224,6 +2278,7 @@ impl Orchestrator {
             rows = dropped.len(),
             "The DLQ's broker refused dead letters for their size -- dropped, counted in pipeline_dead_letters_dropped_total and dfe_loader_rows_lost_total"
         );
+        log_dropped_sources(dropped);
         self.drop_dead_letters(dropped, DROPPED_TOO_LARGE);
     }
 
@@ -2293,8 +2348,14 @@ impl Orchestrator {
     fn drop_refused(&mut self, dlq: &Dlq, dead_letters: Vec<DeadLetter>) -> Vec<DeadLetter> {
         let mut kept = Vec::with_capacity(dead_letters.len());
         let mut refused: Vec<(DeadLetter, DeadLetterReason)> = Vec::new();
-        for DeadLetter { entry, token } in dead_letters {
-            let letter = DeadLetter::new(dlq.cap(entry), token);
+        for DeadLetter {
+            entry,
+            token,
+            records,
+        } in dead_letters
+        {
+            let mut letter = DeadLetter::new(dlq.cap(entry), token);
+            letter.records = records;
             match dlq.refusal(&letter) {
                 Some(reason) => refused.push((letter, reason)),
                 None => kept.push(letter),
@@ -2312,6 +2373,7 @@ impl Orchestrator {
             );
         }
         for (entry, reason) in refused {
+            log_dropped_sources(std::slice::from_ref(&entry));
             self.drop_dead_letters(std::slice::from_ref(&entry), reason.as_str());
         }
         kept
@@ -2398,7 +2460,7 @@ impl Orchestrator {
             if let Some(ref m) = self.metrics {
                 m.record_pending_schema_expired();
             }
-            self.memory_guard.release(msg.payload.len() as u64);
+            self.memory_guard.release(msg.admitted_bytes());
             self.acks
                 .settle(seq_of(msg.offset), DeliveryStatus::Errored);
         }
@@ -3540,6 +3602,23 @@ async fn place_dead_letters(
     }
 }
 
+/// Name the message each dropped dead letter was read from, one line each.
+fn log_dropped_sources(dropped: &[DeadLetter]) {
+    let mut sources = std::collections::BTreeMap::<_, usize>::new();
+    for letter in dropped {
+        if let Some(source) = &letter.entry.source {
+            let at = (source.topic.as_deref(), source.partition, source.offset);
+            *sources.entry(at).or_default() += letter.records;
+        }
+    }
+    for ((topic, partition, offset), records) in sources {
+        warn!(
+            topic,
+            partition, offset, records, "Records of this message were dropped, no DLQ takes them"
+        );
+    }
+}
+
 /// Split `dead_letters` into those `is_refused` names and the rest.
 fn split_refused(
     dead_letters: &[DeadLetter],
@@ -3604,6 +3683,16 @@ enum BatchShape {
     Ndjson,
 }
 
+/// A message holding more records than one may.
+pub(crate) struct OverCap {
+    pub(crate) msg: crate::kafka::KafkaMessage,
+    pub(crate) records: usize,
+    /// Where the message cuts into dead letters the DLQ keeps whole.
+    pub(crate) parts: Vec<crate::payload::parse::Part>,
+    /// Whether it is a JSON array, else newline-separated records.
+    pub(crate) array: bool,
+}
+
 /// What [`fan_out_batched_records`] made of a received batch.
 #[derive(Default)]
 pub(crate) struct FanOut {
@@ -3612,6 +3701,8 @@ pub(crate) struct FanOut {
     pub(crate) too_deep: Vec<crate::kafka::KafkaMessage>,
     /// Records carrying a header key more than once, with that key, taken out the same way.
     pub(crate) duplicated: Vec<(crate::kafka::KafkaMessage, &'static str)>,
+    /// Messages holding more records than the cap, whole.
+    pub(crate) over_cap: Vec<OverCap>,
     /// Received messages that carried a batch of records as a JSON array.
     pub(crate) arrays: u64,
     /// Records those arrays expanded into.
@@ -3631,6 +3722,19 @@ fn element_bytes(payload: &Bytes, element: &[u8]) -> Bytes {
     )
 }
 
+/// Twice the most events dfe-receiver takes in one request, so no batch DFE
+/// makes is over the cap however small the pod.
+const MIN_RECORD_CAP: usize = 200_000;
+
+/// The most records one message may split into, for a memory guard of
+/// `limit_bytes`: the records themselves take at most a quarter of it.
+fn record_cap(limit_bytes: u64) -> usize {
+    let per_record = size_of::<crate::kafka::KafkaMessage>() as u64;
+    usize::try_from(limit_bytes / 4 / per_record)
+        .unwrap_or(usize::MAX)
+        .max(MIN_RECORD_CAP)
+}
+
 /// Expand every batched message into one message per record, then take out
 /// every record nested too deeply to parse or carrying a header key twice.
 ///
@@ -3638,8 +3742,11 @@ fn element_bytes(payload: &Bytes, element: &[u8]) -> Bytes {
 /// processor both hand a record to sonic-rs, which recurses once per nesting
 /// level with no limit of its own. Every pipeline mode reads the batch after
 /// this, so none of them sees a record whose tenant or source is ambiguous.
-pub(crate) fn fan_out_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
-    let mut fan = split_batched_records(batch);
+pub(crate) fn fan_out_batched_records(
+    batch: Vec<crate::kafka::KafkaMessage>,
+    max_records: usize,
+) -> FanOut {
+    let mut fan = split_batched_records(batch, max_records);
     fan.too_deep = fan
         .messages
         .extract_if(.., |msg| {
@@ -3666,7 +3773,13 @@ pub(crate) fn fan_out_batched_records(batch: Vec<crate::kafka::KafkaMessage>) ->
 /// inherits its source message's topic, partition and offset, so a batch still
 /// commits as one unit and the memory guard counts the elements it will later
 /// release.
-pub(crate) fn split_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> FanOut {
+pub(crate) fn split_batched_records(
+    batch: Vec<crate::kafka::KafkaMessage>,
+    max_records: usize,
+) -> FanOut {
+    // Half the DLQ's cut, so a part has room for the header values copied
+    // beside it.
+    let part_bytes = scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES / 2;
     if !batch.iter().any(|m| {
         crate::payload::opens_json_array(&m.payload)
             || crate::payload::has_ndjson_boundary(&m.payload)
@@ -3691,6 +3804,20 @@ pub(crate) fn split_batched_records(batch: Vec<crate::kafka::KafkaMessage>) -> F
             fan.messages.push(msg);
             continue;
         };
+        if elements.len() > max_records {
+            let records = elements.len();
+            let array = matches!(shape, BatchShape::Array);
+            let parts =
+                crate::payload::parse::part_spans(&msg.payload, &elements, array, part_bytes);
+            drop(elements);
+            fan.over_cap.push(OverCap {
+                msg,
+                records,
+                parts,
+                array,
+            });
+            continue;
+        }
 
         let (shape_name, messages_seen, records_seen) = match shape {
             BatchShape::Array => ("json_array", &mut fan.arrays, &mut fan.array_records),
@@ -3745,7 +3872,7 @@ fn expire_pending(
     if let Some(m) = metrics {
         m.record_pending_schema_expired();
     }
-    memory_guard.release(msg.payload.len() as u64);
+    memory_guard.release(msg.admitted_bytes());
     let source = scalo::dlq::DlqSource::kafka(&*msg.topic, msg.partition, msg.offset);
     let entry = DlqEntry::new("loader", reason_str, Vec::from(msg.payload)).with_source(source);
     DeadLetter::new(entry, msg.token)
@@ -3753,6 +3880,44 @@ fn expire_pending(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_message_over_the_record_cap_is_kept_whole() {
+        for (payload, records) in [
+            (&br#"[{"a":1},{"a":2},{"a":3},{"a":4}]"#[..], 4),
+            (&b"{}\n{}\n{}\n{}\n{}\n"[..], 5),
+        ] {
+            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records - 1);
+            assert!(fan.messages.is_empty(), "nothing is split out of it");
+            let over = &fan.over_cap[0];
+            assert_eq!((&over.msg.payload[..], over.records), (payload, records));
+            assert_eq!(over.parts.len(), 1, "a short message is one part");
+
+            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records);
+            assert_eq!(fan.messages.len(), records, "at the cap it splits");
+            assert!(fan.over_cap.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_record_cap_follows_the_memory_limit_and_never_drops_under_its_floor() {
+        let per_record = size_of::<crate::kafka::KafkaMessage>() as u64;
+        assert_eq!(record_cap(0), MIN_RECORD_CAP);
+        assert_eq!(record_cap(1_000_000 * 4 * per_record), 1_000_000);
+        // The figure docs/operations.md gives for the chart's 512 MiB limit.
+        assert_eq!(record_cap(512 * 1024 * 1024 * 85 / 100), 792_257);
+    }
+
+    /// The bytes tracked for a record grow with the struct that holds it.
+    #[test]
+    fn a_record_is_tracked_as_its_payload_struct_and_key() {
+        let mut msg = msg_at(1, br#"{"a":1}"#);
+        msg.key = None;
+        let bare = (7 + size_of::<crate::kafka::KafkaMessage>()) as u64;
+        assert_eq!(msg.admitted_bytes(), bare);
+        msg.key = Some(vec![0; 12]);
+        assert_eq!(msg.admitted_bytes(), bare + 12);
+    }
+
     use super::*;
 
     #[test]
@@ -3918,7 +4083,7 @@ mod tests {
             br#"[{"_source": "syslog", "n": 1}, {"_source": "syslog", "n": 2}]"#,
         );
         let received = Arc::clone(&source.token.as_ref().expect("msg_at carries a token").topic);
-        let fan = fan_out_batched_records(vec![source]);
+        let fan = fan_out_batched_records(vec![source], usize::MAX);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -3948,7 +4113,7 @@ mod tests {
     #[test]
     fn an_unbatched_batch_is_returned_untouched() {
         let batch = vec![msg_at(1, br#"{"a": 1}"#), msg_at(2, br#"{"b": 2}"#)];
-        let fan = fan_out_batched_records(batch);
+        let fan = fan_out_batched_records(batch, usize::MAX);
 
         assert_eq!(fan.arrays, 0);
         assert_eq!(fan.array_records, 0);
@@ -3966,7 +4131,7 @@ mod tests {
             msg_at(2, br#"[{"b": 2}, {"c": 3}]"#),
             msg_at(3, br"[1, 2, 3]"),
         ];
-        let fan = fan_out_batched_records(batch);
+        let fan = fan_out_batched_records(batch, usize::MAX);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -3988,7 +4153,7 @@ mod tests {
     fn the_split_bytes_equal_what_the_memory_guard_will_release() {
         // The guard is fed after the split, so the two must agree or the
         // accounting drifts every batch.
-        let fan = fan_out_batched_records(vec![msg_at(9, br#"[{"a": 1}, {"b": 2}]"#)]);
+        let fan = fan_out_batched_records(vec![msg_at(9, br#"[{"a": 1}, {"b": 2}]"#)], usize::MAX);
         let admitted: usize = fan.messages.iter().map(|m| m.payload.len()).sum();
         assert_eq!(admitted, br#"{"a": 1}"#.len() + br#"{"b": 2}"#.len());
     }
@@ -4005,7 +4170,7 @@ mod tests {
 {"n": 4}
 {"n": 5}
 "#;
-        let fan = fan_out_batched_records(vec![msg_at(11, batch)]);
+        let fan = fan_out_batched_records(vec![msg_at(11, batch)], usize::MAX);
 
         assert_eq!(fan.ndjson, 1);
         assert_eq!(fan.ndjson_records, 5);
@@ -4030,7 +4195,7 @@ mod tests {
             msg_at(1, br#"[{"a": 1}, {"b": 2}]"#),
             msg_at(2, b"{\"c\": 3}\n{\"d\": 4}\n{\"e\": 5}"),
         ];
-        let fan = fan_out_batched_records(batch);
+        let fan = fan_out_batched_records(batch, usize::MAX);
 
         assert_eq!((fan.arrays, fan.array_records), (1, 2));
         assert_eq!((fan.ndjson, fan.ndjson_records), (1, 3));
@@ -4098,7 +4263,7 @@ mod tests {
                     msg_at(5, in_ndjson.as_bytes()),
                 ];
 
-                let fan = fan_out_batched_records(batch);
+                let fan = fan_out_batched_records(batch, usize::MAX);
                 pre_route(&fan.messages);
 
                 // The array cannot be split without parsing its deep element, so
@@ -4130,12 +4295,15 @@ mod tests {
             // The array around a batch is framing, not nesting in its records.
             let batch_at = format!("[{at},{at}]");
             let batch_over = format!("[{at},{over}]");
-            let fan = fan_out_batched_records(vec![
-                msg_at(1, at.as_bytes()),
-                msg_at(2, over.as_bytes()),
-                msg_at(3, batch_at.as_bytes()),
-                msg_at(4, batch_over.as_bytes()),
-            ]);
+            let fan = fan_out_batched_records(
+                vec![
+                    msg_at(1, at.as_bytes()),
+                    msg_at(2, over.as_bytes()),
+                    msg_at(3, batch_at.as_bytes()),
+                    msg_at(4, batch_over.as_bytes()),
+                ],
+                usize::MAX,
+            );
 
             assert_eq!(offsets(&fan.messages), vec![1, 3, 3]);
             assert_eq!(offsets(&fan.too_deep), vec![2, 4]);
@@ -4157,7 +4325,7 @@ mod tests {
             msg_at(5, b"{\"n\":5}\n{\"_org_id\":\"a\",\"_org_id\":\"b\"}"),
             msg_at(6, br#"[{"n":6},{"_source":"x","_source":"y"}]"#),
         ];
-        let fan = fan_out_batched_records(batch);
+        let fan = fan_out_batched_records(batch, usize::MAX);
 
         assert_eq!(offsets(&fan.messages), vec![1, 5, 6]);
         let duplicated: Vec<(i64, &str)> = fan
@@ -5197,15 +5365,18 @@ mod tests {
 
         // A 64-deep record, the deepest a sender takes, is 65 deep under _json.
         let envelope = format!(r#"{{"service":"receiver","_json":{}}}"#, nested_object(64));
-        let fan = fan_out_batched_records(vec![crate::kafka::KafkaMessage {
-            payload: Bytes::from(envelope),
-            topic: Arc::from("dfe_loader_dlq"),
-            partition: 0,
-            offset: 5,
-            key: None,
-            timestamp_ms: None,
-            token: None,
-        }]);
+        let fan = fan_out_batched_records(
+            vec![crate::kafka::KafkaMessage {
+                payload: Bytes::from(envelope),
+                topic: Arc::from("dfe_loader_dlq"),
+                partition: 0,
+                offset: 5,
+                key: None,
+                timestamp_ms: None,
+                token: None,
+            }],
+            usize::MAX,
+        );
         assert_eq!(
             offsets(&fan.too_deep),
             vec![5],
@@ -6521,9 +6692,10 @@ mod tests {
             orchestrator.unsettled.hold(batch);
         }
         // Rows counted on receipt: 4 in this flush, 2 buffered, 1 pending, 2 held.
+        let record = size_of::<crate::kafka::KafkaMessage>() as u64;
         orchestrator
             .memory_guard
-            .add_bytes(4 * 3 + 4 * 2 + 2 + 4 * 2);
+            .add_bytes(4 * 3 + 4 * 2 + (2 + record) + 4 * 2);
         // A dead letter the DLQ refused, and two still queued.
         orchestrator.strand_dead_letters(vec![read_dead_letter(0, 8)]);
         orchestrator.queue_dead_letters(vec![read_dead_letter(0, 9), read_dead_letter(1, 10)]);

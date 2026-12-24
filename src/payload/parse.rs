@@ -3,6 +3,8 @@
 
 //! JSON payload parsing, and the split of a message carrying several records.
 
+use std::ops::Range;
+
 use scalo::framing::{DecodeLimits, Decoded, Framing, JsonArray, JsonConcat};
 
 use crate::Result;
@@ -157,9 +159,143 @@ pub fn split_ndjson(payload: &[u8]) -> Option<Vec<&[u8]>> {
     (records.len() > 1 && records.iter().all(|r| r.first() == Some(&b'{'))).then_some(records)
 }
 
+/// Where one dead-lettered part lies in its message, and the records it holds.
+pub(crate) struct Part {
+    pub(crate) span: Range<usize>,
+    pub(crate) records: usize,
+}
+
+/// Where to cut a batch into parts of at most `limit` bytes, between records.
+///
+/// `records` are subslices of `payload`, in order. For newline-separated
+/// records the parts join back to `payload`. For an `array` each part spans its
+/// records and the commas between them, with room left for the brackets. A
+/// record longer than `limit` is a part of its own.
+pub(crate) fn part_spans(
+    payload: &[u8],
+    records: &[&[u8]],
+    array: bool,
+    limit: usize,
+) -> Vec<Part> {
+    let start_of = |i: usize| records[i].as_ptr().addr() - payload.as_ptr().addr();
+    let limit = if array {
+        limit.saturating_sub(2)
+    } else {
+        limit
+    };
+    let mut spans = Vec::new();
+    let mut from = if array && !records.is_empty() {
+        start_of(0)
+    } else {
+        0
+    };
+    let mut to = from;
+    let mut first = 0;
+    for i in 0..records.len() {
+        let end = if array {
+            start_of(i) + records[i].len()
+        } else if i + 1 < records.len() {
+            start_of(i + 1)
+        } else {
+            payload.len()
+        };
+        if to > from && end - from > limit {
+            spans.push(Part {
+                span: from..to,
+                records: i - first,
+            });
+            from = start_of(i);
+            first = i;
+        }
+        to = end;
+    }
+    if to > from {
+        spans.push(Part {
+            span: from..to,
+            records: records.len() - first,
+        });
+    }
+    spans
+}
+
+/// Cut `bytes` at [`part_spans`], taking each part off the end, so the message
+/// and its parts are never both held whole.
+pub(crate) fn cut_parts(mut bytes: Vec<u8>, spans: &[Part], array: bool) -> Vec<Vec<u8>> {
+    let mut parts: Vec<Vec<u8>> = spans
+        .iter()
+        .rev()
+        .map(|Part { span, .. }| {
+            let part = if array {
+                let mut part = Vec::with_capacity(span.len() + 2);
+                part.push(b'[');
+                part.extend_from_slice(&bytes[span.clone()]);
+                part.push(b']');
+                bytes.truncate(span.start);
+                part
+            } else {
+                bytes.split_off(span.start)
+            };
+            bytes.shrink_to_fit();
+            part
+        })
+        .collect();
+    parts.reverse();
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_cut_into_parts_keeps_every_record_in_parts_the_split_accepts() {
+        let ndjson: &[u8] = b"{\"a\":1}\n\n{\"a\":2}\r\n{\"a\":3} {\"a\":4}\n";
+        let array: &[u8] = br#" [{"a":1}, {"a":2},{"a":3},{"a":4}] "#;
+        for limit in [1, 9, 12, 20, 1000] {
+            for (payload, is_array) in [(ndjson, false), (array, true)] {
+                let split = |bytes: &[u8]| -> Vec<Vec<u8>> {
+                    let records = if is_array {
+                        split_json_array(bytes)
+                    } else {
+                        split_ndjson(bytes)
+                    };
+                    records.map_or_else(
+                        || vec![bytes.trim_ascii().to_vec()],
+                        |records| records.into_iter().map(<[u8]>::to_vec).collect(),
+                    )
+                };
+                let records = split(payload);
+                let spans = part_spans(
+                    payload,
+                    &if is_array {
+                        split_json_array(payload).unwrap()
+                    } else {
+                        split_ndjson(payload).unwrap()
+                    },
+                    is_array,
+                    limit,
+                );
+                let counted: usize = spans.iter().map(|part| part.records).sum();
+                assert_eq!(counted, records.len(), "limit {limit}");
+                let parts = cut_parts(payload.to_vec(), &spans, is_array);
+                for (part, span) in parts.iter().zip(&spans) {
+                    assert_eq!(split(part).len(), span.records, "limit {limit}");
+                }
+
+                let read: Vec<Vec<u8>> = parts.iter().flat_map(|part| split(part)).collect();
+                assert_eq!(read, records, "limit {limit}, array {is_array}");
+                if !is_array {
+                    assert_eq!(parts.concat(), payload, "limit {limit}");
+                }
+                for part in &parts {
+                    assert!(
+                        part.len() <= limit || split(part).len() == 1,
+                        "a part of several records is over {limit}: {part:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_parse_json() {

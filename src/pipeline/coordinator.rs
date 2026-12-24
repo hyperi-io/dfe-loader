@@ -132,7 +132,7 @@ impl BatchCoordinator<'_> {
                         processed.data,
                         Some(processed.kafka_offset),
                         processed.raw_payload,
-                        msg.payload.len() as u64,
+                        msg.admitted_bytes(),
                     );
 
                     outcome.processed += 1;
@@ -170,7 +170,7 @@ impl BatchCoordinator<'_> {
                                 msg,
                                 format!("pending_schema_per_table_overflow table={t}"),
                             ));
-                            self.memory_guard.release(msg.payload.len() as u64);
+                            self.memory_guard.release(msg.admitted_bytes());
                         }
                     }
                 }
@@ -180,7 +180,7 @@ impl BatchCoordinator<'_> {
                     record_dlq_routed("processing", &reason, &msg.location());
                     debug!(error = %e, "Message queued for DLQ");
                     outcome.dead_letters.push(dead_letter(msg, reason));
-                    self.memory_guard.release(msg.payload.len() as u64);
+                    self.memory_guard.release(msg.admitted_bytes());
                 }
             }
         }
@@ -565,8 +565,9 @@ mod tests {
 
         let batches = buffer_manager.flush_all();
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].reserved, [4, 11]);
-        assert_eq!(batches[0].reserved_bytes(), 15);
+        let admitted: Vec<u64> = messages.iter().map(KafkaMessage::admitted_bytes).collect();
+        assert_eq!(batches[0].reserved, admitted);
+        assert_eq!(batches[0].reserved_bytes(), admitted.iter().sum::<u64>());
     }
 
     #[test]
@@ -721,7 +722,6 @@ mod tests {
             ..Default::default()
         });
         // The lease ledger, not current_bytes, which also moves with the host's own usage.
-        guard.add_bytes(100);
 
         let mut buffer_manager = BufferManager::new(&BufferConfig::default());
         let mut capture_overrides = CaptureOverrides::new(&MetadataConfig::default());
@@ -743,12 +743,13 @@ mod tests {
         let messages = vec![make_kafka_message(&[0u8; 50], "topic", 0, 1)];
         let results: Vec<crate::Result<ProcessedMessage>> =
             vec![Err(crate::Error::Json("fail".to_string()))];
+        guard.add_bytes(messages[0].admitted_bytes() + 50);
 
         coord.apply_results(results, &messages);
         assert_eq!(
             guard.reserved_bytes(),
             50,
-            "the failed message's 50 bytes must be released"
+            "all the failed message was tracked as must be released"
         );
     }
 
