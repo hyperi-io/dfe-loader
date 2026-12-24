@@ -217,8 +217,6 @@
         "org_routes": [],
         "external_topics": [],
         "source_to_table": {},
-        "table_schema_versions": {},
-        "table_schemas": {},
         "topic_suffixes": [
           "_land",
           "_load"
@@ -1257,14 +1255,14 @@
           "default": 60
         },
         "pending_max_per_table": {
-          "description": "Max messages buffered per table while waiting for schema resolution.\nOn Kafka, the cap starts once the table's first schema fetch answers,\nand past it messages route to DLQ with a security event. Until then\nthey use free space under `pending_max_total`. On gRPC, a table at this cap stops\nintake until its schema resolves.",
+          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: on Kafka by\npausing the assigned partitions, which needs `self_regulation.enabled`.\nWith self-regulation off, Kafka takes the cap once the table's first\nschema fetch answers, and past it messages route to DLQ with a security\nevent.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1000
         },
         "pending_max_total": {
-          "description": "Max messages buffered across all tables.\nOn Kafka, hitting this cap evicts the oldest entry FIFO across tables.\nOn gRPC it stops intake until the buffer drains.",
+          "description": "Max messages buffered across all tables. At this cap intake stops until\nthe buffer drains, except on Kafka with `self_regulation.enabled` off,\nwhere the oldest entry across tables is evicted to the DLQ.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -1819,23 +1817,14 @@
           "default": {}
         },
         "table_schema_versions": {
-          "description": "Schema version of each table, keyed by table name. A reload that changes\na table's version re-reads its columns and column directives.",
-          "type": "object",
+          "description": "Schema version of each table, keyed by table name. A reload that changes\na table's version re-reads its columns and column directives.\n\nThe key being present, even as `{}`, says dfe-engine wrote the config:\na record then routes only to a table a deployed source owns, and each\nlisted table's columns are read before the first receive.",
+          "type": [
+            "object",
+            "null"
+          ],
           "additionalProperties": {
             "type": "string"
-          },
-          "default": {}
-        },
-        "table_schemas": {
-          "description": "Each deployed table's columns as its deploy created them, keyed by table\nname. A listed table in `default_db` takes records from the first one, with\nno wait on a schema read. `ClickHouse`'s own answer, read beside it,\nreplaces them.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/TableColumn"
-            }
-          },
-          "default": {}
+          }
         },
         "topic_suffixes": {
           "description": "Topic suffixes to strip when deriving _source from Kafka topic name\nExample: topic \"`auth_land`\" with suffix \"_land\" → _source = \"auth\"",
@@ -1953,31 +1942,6 @@
         }
       },
       "additionalProperties": false
-    },
-    "TableColumn": {
-      "description": "One column of a deployed table, as `system.columns` lists it.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "type": {
-          "description": "The `ClickHouse` type, for example `LowCardinality(String)`.",
-          "type": "string"
-        },
-        "default_kind": {
-          "description": "`DEFAULT`, `MATERIALIZED` or `ALIAS`, empty for a column with no default.",
-          "type": "string"
-        },
-        "comment": {
-          "description": "The column comment, which carries its directives.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "type"
-      ]
     },
     "DlqConfig": {
       "type": "object",

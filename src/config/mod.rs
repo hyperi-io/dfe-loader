@@ -49,7 +49,7 @@ pub use pipeline::{
     DlqLoadConfig, EnrichmentConfig, ExternalTopic, FieldMappingConfig, FieldMappingOverride,
     FieldSanitizationConfig, GeoIpConfig, GeoIpProvider, InvalidTimestampAction, MetadataConfig,
     OrgRoute, PayloadConfig, ReputationEnrichmentConfig, RiskCountries, RiskLevelBands, RiskScores,
-    RiskScoringConfig, RiskWeights, RoutingConfig, SchemaConfig, TableCaptureConfig, TableColumn,
+    RiskScoringConfig, RiskWeights, RoutingConfig, SchemaConfig, TableCaptureConfig,
     TimestampDqConfig,
 };
 pub use shared::SharedConfig;

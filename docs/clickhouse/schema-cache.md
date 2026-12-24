@@ -137,7 +137,7 @@ tables) and bounds how long a stale schema can persist after a benign
 
 The loader keeps a second cache of the same read, `SchemaCache` in `src/clickhouse/schema.rs`, which decides the fields the header extractor promotes. Its entries live for `schema.cache_ttl_secs` as well, and every 60 s a background task hands each entry within 30 s of expiry to the schema resolver, which re-reads its columns and comments together.
 
-A table `routing.table_schemas` lists starts in `SchemaCache` with the columns dfe-engine sent, in `routing.default_db`, so its first records are promoted without a read ([../pipeline/routing.md](../pipeline/routing.md)). The read still runs and its answer replaces them, and a drift error on insert drops them as it drops any entry. The encoder's cache never takes configured columns: an insert always encodes against `system.columns`.
+With `routing.table_schema_versions` present, the loader fills `SchemaCache` with every listed table in `routing.default_db` before its first receive, and again on a reload for a table whose version moved or whose entry is not fresh ([../pipeline/routing.md](../pipeline/routing.md)). A table ClickHouse does not answer for is read when a record first names it.
 
 ## Mismatch recovery
 

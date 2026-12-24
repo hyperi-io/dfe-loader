@@ -24,7 +24,7 @@ use crate::common::containers::{
     KAFKA_PORT, restart_clickhouse, start_clickhouse_on, stop_container,
 };
 use dfe_loader::clickhouse::InsertFormat;
-use dfe_loader::config::{Config, SharedConfig, TableColumn};
+use dfe_loader::config::{Config, SharedConfig};
 use dfe_loader::metrics::Metrics;
 use dfe_loader::pipeline::Orchestrator;
 use rdkafka::consumer::{BaseConsumer, Consumer};
@@ -579,44 +579,32 @@ async fn no_record_waiting_on_its_schema_is_lost_to_a_shutdown() {
 /// Records of a burst over the pending-schema cap, for a newly deployed table (#362).
 const BURST: u64 = 300;
 
-/// How long a burst for a table whose columns the config lists has to land: no
-/// schema read, so no wait on one.
+/// How long a burst for a listed table has to land: its columns were read at
+/// start, so no wait on a read.
 const NO_WAIT: Duration = Duration::from_secs(30);
 
-/// The config's columns for `default.{table}`, a table created with only `id`.
-fn configured(config: &mut Config, table: &str, id_type: &str, extra: &[&str]) {
-    let mut columns = vec![TableColumn {
-        name: "id".into(),
-        ty: id_type.into(),
-        default_kind: String::new(),
-        comment: String::new(),
-    }];
-    columns.extend(extra.iter().map(|name| TableColumn {
-        name: (*name).into(),
-        ty: "String".into(),
-        default_kind: String::new(),
-        comment: String::new(),
-    }));
-    config
-        .routing
-        .table_schemas
-        .insert(table.to_string(), columns);
-}
+/// How long reads stay refused under a burst for an unread table: several flush
+/// cycles, and inside `pending_max_age_secs`.
+const UNREAD: Duration = Duration::from_secs(10);
 
-/// A newly deployed table whose columns the config lists takes a burst over the
-/// pending-schema cap with every schema read refused: each record lands, none in
-/// the DLQ, with no wait on a read.
+/// Tables an engine-written config lists in the listed-burst test.
+const LISTED: usize = 200;
+
+/// Every table of an engine-written config is read at start, so a burst over the
+/// pending-schema cap for one lands with every later read refused, none in the
+/// DLQ.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_burst_for_a_newly_deployed_table_lands_with_no_schema_read() {
+async fn a_burst_for_a_listed_table_lands_with_no_later_schema_read() {
     let infra = TestInfrastructure::new(test_name!(), true, true).await;
     let clickhouse = clickhouse_address(&infra).await;
     let bootstrap = kafka_bootstrap(&infra).await;
     let direct = query_client(&clickhouse);
     let proxy = ReadRefusingProxy::start(clickhouse.clone()).await;
 
-    let landing = unique_table_name("kafka_deployed_landing");
-    let source = unique_table_name("kafka_deployed_source");
-    for table in [&landing, &source] {
+    let landing = unique_table_name("kafka_listed_landing");
+    let prefix = unique_table_name("kafka_listed");
+    let sources: Vec<String> = (0..LISTED).map(|n| format!("{prefix}_{n}")).collect();
+    for table in sources.iter().chain([&landing]) {
         direct
             .execute(&format!(
                 "CREATE TABLE default.{table} (id UInt64) ENGINE = MergeTree() ORDER BY id"
@@ -624,7 +612,8 @@ async fn a_burst_for_a_newly_deployed_table_lands_with_no_schema_read() {
             .await
             .expect("create table");
     }
-    let topic = format!("deployed-{landing}");
+    let source = &sources[LISTED - 1];
+    let topic = format!("listed-{landing}");
     let group = format!("dfe-{landing}");
     ensure_topic(&bootstrap, &topic).await;
 
@@ -635,7 +624,12 @@ async fn a_burst_for_a_newly_deployed_table_lands_with_no_schema_read() {
     config.clickhouse.insert_format = InsertFormat::JsonEachRow;
     config.schema.pending_max_per_table = 50;
     config.schema.pending_max_total = 100;
-    configured(&mut config, &source, "UInt64", &[]);
+    config.routing.table_schema_versions = Some(
+        sources
+            .iter()
+            .map(|table| (table.clone(), "1.0.0".to_string()))
+            .collect(),
+    );
     let (shutdown, loader) = start_loader(config);
     let producer = make_producer(&bootstrap);
     wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
@@ -650,12 +644,12 @@ async fn a_burst_for_a_newly_deployed_table_lands_with_no_schema_read() {
         )
         .await;
     }
-    let landed = wait_landed(&clickhouse, &source, &burst, NO_WAIT).await;
+    let landed = wait_landed(&clickhouse, source, &burst, NO_WAIT).await;
     let dead_lettered = dead_lettered_ids(dlq_dir.path());
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
-    for table in [&landing, &source] {
+    for table in sources.iter().chain([&landing]) {
         let _ = direct
             .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
             .await;
@@ -673,18 +667,19 @@ async fn a_burst_for_a_newly_deployed_table_lands_with_no_schema_read() {
     );
 }
 
-/// The config lists a stale table: `id` as a String and a column `ghost` the
-/// table does not have. Inserts encode against the columns `ClickHouse` holds,
-/// so every record lands with its `id`, and none reaches the DLQ.
+/// A burst for a table the loader can't read yet, larger than the buffer, waits
+/// on the topic: once the read answers, every record lands and none reaches the
+/// DLQ.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stale_configured_table_still_takes_clickhouse_s_columns() {
+async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands() {
     let infra = TestInfrastructure::new(test_name!(), true, true).await;
     let clickhouse = clickhouse_address(&infra).await;
     let bootstrap = kafka_bootstrap(&infra).await;
     let direct = query_client(&clickhouse);
+    let proxy = ReadRefusingProxy::start(clickhouse.clone()).await;
 
-    let landing = unique_table_name("kafka_stale_landing");
-    let source = unique_table_name("kafka_stale_source");
+    let landing = unique_table_name("kafka_unread_landing");
+    let source = unique_table_name("kafka_unread_source");
     for table in [&landing, &source] {
         direct
             .execute(&format!(
@@ -693,28 +688,52 @@ async fn a_stale_configured_table_still_takes_clickhouse_s_columns() {
             .await
             .expect("create table");
     }
-    let topic = format!("stale-{landing}");
+    let topic = format!("unread-{landing}");
     let group = format!("dfe-{landing}");
     ensure_topic(&bootstrap, &topic).await;
 
     let dlq_dir = tempfile::tempdir().expect("DLQ spool directory");
-    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &landing);
+    let mut config = kafka_loader(&bootstrap, &topic, &group, proxy.address(), &landing);
     with_file_dlq(&mut config, dlq_dir.path());
-    configured(&mut config, &source, "String", &["ghost"]);
-    let (shutdown, loader) = start_loader(config);
+    config.clickhouse.insert_format = InsertFormat::JsonEachRow;
+    config.schema.pending_max_per_table = 50;
+    config.schema.pending_max_total = 100;
+    // Built as the binary builds it: the governor's gate is what stops intake.
+    let guard = Arc::new(MemoryGuard::with_usage_source(
+        MemoryGuardConfig {
+            limit_bytes: 1 << 30,
+            ..Default::default()
+        },
+        UsageSource::Reservations,
+    ));
+    let governor = SelfRegulationConfig::default()
+        .build(Arc::clone(&guard))
+        .expect("self-regulation is on by default");
+    let manager = MetricsManager::new("loader_unread_it");
+    let metrics = Metrics::new(&manager);
+    let state = readiness_state(metrics.clone());
+    let orchestrator = Orchestrator::with_metrics(config, metrics)
+        .with_memory_guard(guard)
+        .with_governor(Some(governor));
+    let (shutdown, loader) = start_ready(orchestrator, &state);
     let producer = make_producer(&bootstrap);
     wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
 
-    let sent: BTreeSet<u64> = (1..=20).collect();
-    for id in &sent {
+    proxy.refuse_reads();
+    let burst: BTreeSet<u64> = (1..=BURST).collect();
+    for id in &burst {
         produce(
             &producer,
             &topic,
-            &format!(r#"{{"_source":"{source}","id":{id},"ghost":"boo"}}"#),
+            &format!(r#"{{"_source":"{source}","id":{id}}}"#),
         )
         .await;
     }
-    let landed = wait_landed(&clickhouse, &source, &sent, BUDGET).await;
+    tokio::time::sleep(UNREAD).await;
+    let dead_while_unread = dead_lettered_ids(dlq_dir.path());
+
+    proxy.allow_reads();
+    let landed = wait_landed(&clickhouse, &source, &burst, BUDGET).await;
     let dead_lettered = dead_lettered_ids(dlq_dir.path());
 
     shutdown.cancel();
@@ -726,13 +745,14 @@ async fn a_stale_configured_table_still_takes_clickhouse_s_columns() {
     }
 
     assert!(
-        dead_lettered.is_empty(),
-        "a stale configured table sent records to the DLQ: {dead_lettered:?}"
+        dead_while_unread.is_empty() && dead_lettered.is_empty(),
+        "records reached the DLQ for a full buffer: {dead_while_unread:?} {dead_lettered:?}"
     );
-    let lost: Vec<u64> = sent.difference(&landed).copied().collect();
+    let lost: Vec<u64> = burst.difference(&landed).copied().collect();
     assert!(
         lost.is_empty(),
-        "records lost to a stale configured table: {lost:?}"
+        "{} of {BURST} records never landed: {lost:?}",
+        lost.len()
     );
 }
 

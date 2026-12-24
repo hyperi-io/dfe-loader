@@ -25,6 +25,7 @@ use rustc_hash::FxHashSet;
 use scalo::ScalingPressure;
 use scalo::SelfRegulationGovernor;
 use scalo::dlq::{Dlq, DlqEntry};
+use scalo::governor::{Pressure, PressureSource};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 use scalo::transport::ack::{EffectiveGuarantee, SinkConfirmation};
 use scalo::transport::kafka::PartitionLease;
@@ -460,7 +461,17 @@ impl Orchestrator {
         // Drained when the background resolver populates the schema. Where
         // nothing re-delivers, a full buffer stops intake instead of shedding
         // its overflow to the DLQ.
-        let on_full = if redelivers {
+        // Kafka stops intake through the governor's gate, which keeps polling:
+        // without one, a pause would be a consumer that stops polling.
+        let schema_hold = match &self.governor {
+            Some(governor) if transport.commits_offsets() => {
+                let full = Arc::new(SchemaBufferFull::default());
+                governor.pressure().attach_source(Arc::clone(&full) as _);
+                Some(full)
+            }
+            _ => None,
+        };
+        let on_full = if redelivers && schema_hold.is_none() {
             OnFull::DeadLetter
         } else {
             OnFull::Backpressure
@@ -479,8 +490,14 @@ impl Orchestrator {
                 .with_live_recheck(LIVE_ABSENT_RECHECK_FIRST, LIVE_ABSENT_RECHECK_CAP);
         absent_tables.set_live(collect_pre_warm_tables(&self.config.routing));
 
-        // Deployed tables' columns from the config, applied before the first receive.
-        let mut configured = configured_resolutions(&self.config.routing, |_, _| true);
+        // Listed tables' columns, applied before the first receive.
+        let mut configured: std::collections::VecDeque<TableResolutionResult> = read_listed(
+            &http_client,
+            listed_to_read(&self.config.routing, |_, _| true),
+            &self.shutdown,
+        )
+        .await
+        .into();
 
         // Per-table capture overrides (_json/_raw disable via config + DDL tags)
         let mut capture_overrides = CaptureOverrides::new(&self.config.metadata);
@@ -580,7 +597,11 @@ impl Orchestrator {
             // Where nothing re-delivers, intake stops while anything is held
             // and while the pending-schema buffer is full. Kafka keeps reading:
             // a held row keeps the commit below it instead.
-            let schema_full = !redelivers && pending_schema_buffer.is_full();
+            if let Some(ref hold) = schema_hold {
+                hold.set(pending_schema_buffer.is_full());
+            }
+            let schema_full =
+                !redelivers && schema_hold.is_none() && pending_schema_buffer.is_full();
             log_schema_pause_edge(
                 &mut schema_pause_logged,
                 schema_full,
@@ -630,9 +651,10 @@ impl Orchestrator {
                         stages = new_stages;
                         let moved =
                             forget_moved_schemas(&self.config.routing, &new_config.routing, &inserter);
-                        configured.extend(configured_resolutions(&new_config.routing, |table, qualified| {
+                        let changed = listed_to_read(&new_config.routing, |table, qualified| {
                             moved.contains(table) || schema_cache.needs_refresh(qualified)
-                        }));
+                        });
+                        configured.extend(read_listed(&http_client, changed, &self.shutdown).await);
                         let to_warm =
                             tables_to_warm(&new_config.routing, &mut absent_tables, &schema_cache);
                         self.recheck_retired_held(&absent_tables, &stages.default_table, &resolve_tx);
@@ -2460,10 +2482,8 @@ fn tables_to_warm(
 /// Drop the cached schema of each table whose schema version `new` moves from
 /// `old`, in every database the routing writes to, and return those tables.
 ///
-/// The insert encoder reads the table again before its next insert. A table
-/// `new` lists columns for is seeded from them in `default_db` by
-/// [`configured_resolutions`], and the reload's pre-warm reads it instead of
-/// waiting out the cache TTL.
+/// The insert encoder reads the table again before its next insert, and the
+/// reload reads its columns instead of waiting out the cache TTL.
 fn forget_moved_schemas(
     old: &crate::config::RoutingConfig,
     new: &crate::config::RoutingConfig,
@@ -2477,8 +2497,8 @@ fn forget_moved_schemas(
         )
         .collect();
     let mut moved = FxHashSet::default();
-    for (table, version) in &new.table_schema_versions {
-        if old.table_schema_versions.get(table) == Some(version) {
+    for (table, version) in new.table_schema_versions.iter().flatten() {
+        if schema_version(old, table) == Some(version) {
             continue;
         }
         info!(
@@ -2494,67 +2514,123 @@ fn forget_moved_schemas(
     moved
 }
 
-/// A resolution in `routing.default_db` of each table `routing.table_schemas`
-/// lists columns for, for the tables `wanted` names by bare and qualified name.
-///
-/// The event loop applies them as it applies a read from `ClickHouse`, ahead of
-/// the next receive, so a deployed table never waits on its first read. The
-/// read still runs, and its answer replaces them. An org database is left to
-/// its read, since the deploy that sent the columns created the table in
-/// `default_db` only.
-fn configured_resolutions(
-    routing: &crate::config::RoutingConfig,
-    wanted: impl Fn(&str, &str) -> bool,
-) -> std::collections::VecDeque<TableResolutionResult> {
-    let db = routing.default_db.as_str();
-    let mut tables: Vec<(&String, &Vec<crate::config::TableColumn>)> =
-        routing.table_schemas.iter().collect();
-    tables.sort_unstable_by_key(|(table, _)| *table);
-    tables
-        .into_iter()
-        .filter(|(table, _)| wanted(table, &format!("{db}.{table}")))
-        .map(|(table, columns)| configured_resolution(db, table, columns))
-        .collect()
+/// The version `routing` gives `table`, where it gives one.
+fn schema_version<'a>(
+    routing: &'a crate::config::RoutingConfig,
+    table: &str,
+) -> Option<&'a String> {
+    routing.table_schema_versions.as_ref()?.get(table)
 }
 
-/// The resolution `db`.`table`'s configured columns stand for, with the column
-/// directives their comments carry, as a read from `ClickHouse` would give.
-fn configured_resolution(
-    db: &str,
-    table: &str,
-    columns: &[crate::config::TableColumn],
-) -> TableResolutionResult {
-    use crate::clickhouse::{ColumnInfo, ParsedType, TableSchema};
+/// The listed tables, qualified with `routing.default_db`, that `wanted` picks
+/// by bare and qualified name: none for a config written by hand.
+///
+/// An org database is left to the read its first record asks for, since the
+/// deploy that listed a table created it in `default_db` only.
+fn listed_to_read(
+    routing: &crate::config::RoutingConfig,
+    wanted: impl Fn(&str, &str) -> bool,
+) -> Vec<String> {
+    if routing.table_schema_versions.is_none() {
+        return Vec::new();
+    }
+    let db = routing.default_db.as_str();
+    let mut tables: Vec<String> = routing
+        .listed_tables()
+        .filter_map(|table| {
+            let qualified = format!("{db}.{table}");
+            wanted(table, &qualified).then_some(qualified)
+        })
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
 
-    let schema = TableSchema {
-        database: db.to_string(),
-        table: table.to_string(),
-        columns: columns
-            .iter()
-            .zip(1_u64..)
-            .map(|(column, position)| ColumnInfo {
-                name: column.name.clone(),
-                type_name: column.ty.clone(),
-                parsed_type: ParsedType::parse(&column.ty),
-                position,
-                default_kind: column.default_kind.clone(),
-                default_expression: String::new(),
-                comment: column.comment.clone(),
-                is_in_primary_key: false,
-                is_in_sorting_key: false,
-            })
-            .collect(),
-        comment: String::new(),
+/// How long the start, or a reload, waits on the listed tables' columns before
+/// receiving without them.
+const LISTED_READ_WAIT: Duration = Duration::from_secs(5);
+
+/// The resolution of each of `tables` `ClickHouse` holds, read in two queries.
+///
+/// The event loop applies them ahead of the next receive. A table with no
+/// answer here is read when a record first names it, so a `ClickHouse` that
+/// cannot answer changes nothing else.
+async fn read_listed(
+    client: &ClickHouseQueryClient,
+    tables: Vec<String>,
+    shutdown: &CancellationToken,
+) -> Vec<TableResolutionResult> {
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let read = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Vec::new(),
+        read = tokio::time::timeout(LISTED_READ_WAIT, client.fetch_table_schemas(&tables)) => read,
     };
-    let directives = columns
+    match read {
+        Ok(Ok(schemas)) => {
+            info!(
+                listed = tables.len(),
+                read = schemas.len(),
+                "Read the listed tables' columns"
+            );
+            schemas.into_iter().map(listed_resolution).collect()
+        }
+        Ok(Err(e)) => {
+            warn!(error = %e, "Could not read the listed tables' columns, reading each as records arrive");
+            Vec::new()
+        }
+        Err(_) => {
+            warn!(
+                waited = ?LISTED_READ_WAIT,
+                "No answer for the listed tables' columns in time, reading each as records arrive"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// `schema` as the resolution a single table's read gives, column directives
+/// included.
+fn listed_resolution(schema: crate::clickhouse::TableSchema) -> TableResolutionResult {
+    let comments = schema
+        .columns
         .iter()
-        .map(|column| (column.name.clone(), parse_directives(&column.comment)))
+        .filter(|column| !column.comment.is_empty())
+        .map(|column| (column.name.clone(), column.comment.clone()))
         .collect();
     TableResolutionResult {
-        table: format!("{db}.{table}"),
-        comment: None,
+        table: format!("{}.{}", schema.database, schema.table),
+        comment: Some(schema.comment.clone()),
+        column_directives: directives_from(Ok::<_, ClickHouseError>(comments)),
         schema: SchemaResolution::Resolved(schema),
-        column_directives: Some(directives),
+    }
+}
+
+/// Full pending-schema buffer, as pressure on the inbound gate.
+#[derive(Default)]
+struct SchemaBufferFull(std::sync::atomic::AtomicBool);
+
+impl SchemaBufferFull {
+    fn set(&self, full: bool) {
+        self.0.store(full, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl PressureSource for SchemaBufferFull {
+    fn name(&self) -> &'static str {
+        "schema_buffer_full"
+    }
+
+    fn sample(&self) -> Pressure {
+        let full = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        Pressure::new(if full { 1.0 } else { 0.0 })
+    }
+
+    fn is_hard(&self) -> bool {
+        true
     }
 }
 
@@ -2921,8 +2997,8 @@ const LIVE_ABSENT_RECHECK_FIRST: Duration = Duration::from_secs(1);
 const LIVE_ABSENT_RECHECK_CAP: Duration = Duration::from_secs(30);
 
 /// Upper bound on tables tracked as absent. The routed table name comes from a
-/// payload field, held to the deployed tables only once dfe-engine has sent
-/// `routing.table_schemas`, so this is what stops untrusted input growing both
+/// payload field, held to the deployed tables only in a config with
+/// `routing.table_schema_versions`, so this is what stops untrusted input growing both
 /// the set and the per-table metric label set.
 const ABSENT_TABLE_CAPACITY: usize = 1024;
 
@@ -5756,10 +5832,12 @@ mod tests {
             org_id: "acme".to_string(),
             database: None,
         }];
-        routing.table_schema_versions = versions
-            .iter()
-            .map(|(table, version)| ((*table).to_string(), (*version).to_string()))
-            .collect();
+        routing.table_schema_versions = Some(
+            versions
+                .iter()
+                .map(|(table, version)| ((*table).to_string(), (*version).to_string()))
+                .collect(),
+        );
         routing
     }
 
@@ -5770,7 +5848,7 @@ mod tests {
         let no_versions: crate::config::RoutingConfig =
             serde_json::from_str(r#"{"source_to_table": {"rcproof": "rcproof"}}"#)
                 .expect("an overlay with no versions loads");
-        assert!(no_versions.table_schema_versions.is_empty());
+        assert!(no_versions.table_schema_versions.is_none());
 
         // (versions before, versions after, tables re-read)
         let cases: [(&[(&str, &str)], &[(&str, &str)], &[&str]); 4] = [
@@ -5820,109 +5898,45 @@ mod tests {
         }
     }
 
-    fn routing_with_columns() -> crate::config::RoutingConfig {
-        serde_json::from_value(serde_json::json!({
-            "default_db": "dfe",
-            "org_routes": [{"org_id": "acme"}],
-            "table_schema_versions": {"fw": "1.0.0"},
-            "table_schemas": {"fw": [
-                {"name": "host", "type": "LowCardinality(String)", "comment": "@source: host.name - Host"},
-                {"name": "shout", "type": "String", "default_kind": "MATERIALIZED"},
-                {"name": "n", "type": "Nullable(UInt64)"},
-            ]},
-        }))
-        .expect("routing with table_schemas loads")
-    }
-
-    /// A deployed table's configured columns stand in for a read in the default
-    /// database alone, with the directives their comments carry.
+    /// The start and a reload read every listed table of an engine-written
+    /// config, in the default database alone, and a hand-written one reads none.
     #[test]
-    fn configured_columns_resolve_a_deployed_table_in_the_default_database() {
-        let resolutions = configured_resolutions(&routing_with_columns(), |_, _| true);
-        let tables: Vec<&str> = resolutions.iter().map(|r| r.table.as_str()).collect();
-        assert_eq!(tables, ["dfe.fw"], "an org database waits on its own read");
-        for resolution in &resolutions {
-            let SchemaResolution::Resolved(schema) = &resolution.schema else {
-                panic!(
-                    "{}: configured columns are a resolved schema",
-                    resolution.table
-                );
-            };
-            let columns: Vec<(&str, &str, u64, &str)> = schema
-                .columns
-                .iter()
-                .map(|c| {
-                    (
-                        c.name.as_str(),
-                        c.type_name.as_str(),
-                        c.position,
-                        c.default_kind.as_str(),
-                    )
-                })
-                .collect();
-            assert_eq!(
-                columns,
-                [
-                    ("host", "LowCardinality(String)", 1, ""),
-                    ("shout", "String", 2, "MATERIALIZED"),
-                    ("n", "Nullable(UInt64)", 3, ""),
-                ]
-            );
-            assert!(schema.columns[2].is_nullable());
-            let directives = resolution
-                .column_directives
-                .as_ref()
-                .expect("directives from the comments");
-            assert_eq!(directives["host"].renamed, ["host.name"]);
-            assert_eq!(directives["n"].renamed, Vec::<String>::new());
-        }
-    }
-
-    /// A reload seeds a table whose version moved, or one with no fresh schema,
-    /// and leaves a table `ClickHouse` already answered for alone.
-    #[test]
-    fn a_reload_seeds_only_moved_or_uncached_tables() {
-        let routing = routing_with_columns();
-        // (case, moved, cached, tables seeded)
-        let cases: [(&str, bool, bool, &[&str]); 3] = [
-            ("cached and unchanged", false, true, &[]),
-            ("cached and moved", true, true, &["dfe.fw"]),
-            ("not cached", false, false, &["dfe.fw"]),
+    fn only_an_engine_written_config_lists_tables_to_read() {
+        // (config, tables read)
+        let cases: [(serde_json::Value, &[&str]); 3] = [
+            (
+                serde_json::json!({"source_to_table": {"a": "a"}, "default_table": "main"}),
+                &[],
+            ),
+            (
+                serde_json::json!({"table_schema_versions": {}, "default_table": "main"}),
+                &["dfe.main"],
+            ),
+            (
+                serde_json::json!({
+                    "default_db": "dfe",
+                    "org_routes": [{"org_id": "acme"}],
+                    "default_table": "main",
+                    "source_to_table": {"cisco-ios": "network", "asa": "network"},
+                    "table_schema_versions": {"fw": "1.0.0", "network": "1.0.0"},
+                    // An older engine's column lists are ignored.
+                    "table_schemas": {"old": [{"name": "host", "type": "String"}]},
+                }),
+                &["dfe.fw", "dfe.main", "dfe.network"],
+            ),
         ];
-        for (case, moved, cached, want) in cases {
-            let cache = SchemaCache::new(300);
-            if cached {
-                cache.insert("dfe.fw".into(), cached_schema("dfe.fw"));
-            }
-            let seeded = configured_resolutions(&routing, |_, qualified| {
-                moved || cache.needs_refresh(qualified)
-            });
-            let tables: Vec<&str> = seeded.iter().map(|r| r.table.as_str()).collect();
-            assert_eq!(tables, want, "{case}");
+        for (config, want) in cases {
+            let routing: crate::config::RoutingConfig =
+                serde_json::from_value(config.clone()).expect("routing loads");
+            assert_eq!(listed_to_read(&routing, |_, _| true), want, "{config}");
+            // `{}` stays apart from an absent key when the config is written out.
+            let written = serde_json::to_value(&routing).expect("routing serialises");
+            assert_eq!(
+                written.get("table_schema_versions").is_some(),
+                config.get("table_schema_versions").is_some(),
+                "{config}"
+            );
         }
-    }
-
-    /// Configured columns are applied ahead of any read, and a read waits its turn.
-    #[tokio::test]
-    async fn configured_resolutions_come_before_reads() {
-        let (tx, mut rx) = mpsc::channel(4);
-        tx.send(TableResolutionResult {
-            table: "dfe.read".into(),
-            comment: None,
-            schema: SchemaResolution::Unavailable,
-            column_directives: None,
-        })
-        .await
-        .expect("send a read");
-        let mut configured = configured_resolutions(&routing_with_columns(), |_, _| true);
-        let mut order = Vec::new();
-        for _ in 0..2 {
-            let next = next_resolution(&mut configured, &mut rx)
-                .await
-                .expect("a resolution");
-            order.push(next.table);
-        }
-        assert_eq!(order, ["dfe.fw", "dfe.read"]);
     }
 
     #[test]
