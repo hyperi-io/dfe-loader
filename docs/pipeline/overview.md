@@ -110,7 +110,7 @@ runs. Two wire formats are batches, counted apart so a dashboard says which
 producer is batching:
 
 | Format | Producer it came from | Counters |
-|-------|----------------------|----------|
+| --- | --- | --- |
 | a non-empty JSON array of objects | dfe-receiver forwarding a batched POST | `dfe_loader_batched_array_messages_total` / `dfe_loader_batched_array_records_total` |
 | newline-separated JSON objects | dfe-transform-elastic emitting its output | `dfe_loader_batched_ndjson_messages_total` / `dfe_loader_batched_ndjson_records_total` |
 

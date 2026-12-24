@@ -194,7 +194,7 @@ The database is the org's database when `org_routes` lists the tenant, else `def
 ## Settings
 
 | Setting | Effect |
-|---------|--------|
+| --- | --- |
 | `routing.table_fields` | fields with a value that selects the table, the first one holding a value winning. Dot-notation reaches nested fields (`event.category`). Default `["_source"]` |
 | `routing.default_db` | database for every org `org_routes` does not list -- default `dfe` |
 | `routing.default_table` | table used when neither a `table_fields` value nor the topic names one, or the table it names does not exist -- default `main`, so an unrouted message lands in `dfe.main` |

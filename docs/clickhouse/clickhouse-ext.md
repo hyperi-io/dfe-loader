@@ -15,7 +15,7 @@ The official `clickhouse` crate keeps insertion typed (`T: Row`). dfe-loader ins
 ## What the crate does
 
 | Piece | Does |
-|-------|------|
+| --- | --- |
 | `ParsedType` | Parses a `system.columns` type string (Nullable, LowCardinality, Array, Map, DateTime64, Decimal, Enum, the geo types, SimpleAggregateFunction) |
 | `DynamicRow` | Encodes one `Map<String,Value>` against its `ColumnDef`s to RowBinary |
 | `DynamicSchema`, `DynamicSchemaCache` | A table's columns, cached with a TTL and capped at 10,000 tables |

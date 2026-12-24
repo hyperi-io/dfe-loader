@@ -104,7 +104,7 @@ flowchart TB
 *Figure 1. L4 Detail -- TLS trust. The store is the system trust store, or the `ca_paths` files with `trust: bundle`.* Up: [ClickHouse insert layer](README.md).
 
 | Setting | Effect |
-|---------|--------|
+| --- | --- |
 | `clickhouse.tls.enabled` | TLS for the connection: HTTPS, or native TLS |
 | `clickhouse.tls` absent | TLS turns on for a host on 8443 or 9440, or under `clickhouse.cloud` |
 | `clickhouse.tls.profile` | `cnsa2` (default) or `cnsa2-strict` |

@@ -19,7 +19,7 @@ The loader is a standard HyperI CLI app (the `cli` scaffolding in
 scalo). The default subcommand is `run`.
 
 | Subcommand | Purpose |
-|------------|---------|
+| --- | --- |
 | `run` (default) | start the loader: wire transports, pipeline, ClickHouse, and serve the admin endpoints |
 | `config-check` | resolve the full config cascade and validate it, then exit -- no connections opened |
 | `version` | print version and build metadata |

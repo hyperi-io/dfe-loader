@@ -15,7 +15,7 @@ Loads records from Kafka or a gRPC push into ClickHouse. Point it at a topic, gi
 [architecture.md](architecture.md) covers the loader's parts, [clickhouse/](clickhouse/) the insert layer and [pipeline/](pipeline/) the hot path.
 
 | You give it | It handles | You don't write |
-|-------------|------------|-----------------|
+| --- | --- | --- |
 | A Kafka topic or a gRPC push | JSON parse (sonic-rs, SIMD), the payload kept once as reference-counted `Bytes`, anything not JSON dead-lettered | A consumer, a parser, an input gate |
 | The routing fields (`table_fields`, `org_routes`) | Pre-flatten routing to `db.table`, dot-notation nested access, the default table on a miss | A router, a dispatch table |
 | A ClickHouse table | Schema reflected from `system.columns`, fields promoted to typed columns, the rest kept in `_json` | A schema mapping, an ORM, a migration |
@@ -33,7 +33,7 @@ With `kafka.acknowledgements.enabled` (the default) Kafka offsets commit once pe
 The docs, by area:
 
 | Area | Doc | Covers |
-|------|-----|--------|
+| --- | --- | --- |
 | Architecture | [architecture.md](architecture.md) | The parts, the dependencies and why it is built this way |
 | Configuration | [configuration.md](configuration.md) | The cascade and the settings that change behaviour |
 | Operations | [operations.md](operations.md) | Running, config-check, metrics/top, hot-reload, DLQ |

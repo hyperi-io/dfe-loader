@@ -16,7 +16,7 @@ payload as `_json` (native JSON type, path-queryable), the raw bytes as `_raw`
 governs the two payload-retention columns.
 
 | Mode | `_json` | `_raw` | Use |
-|------|---------|--------|-----|
+| --- | --- | --- | --- |
 | `full` (default) | full payload (JSON) | a raw field the record sent, else NULL | path queries plus text search |
 | `json_only` | full payload (JSON) | NULL | path queries, never a `_raw` copy |
 | `raw_only` | NULL, unless a directive fills it | full source payload (String) | save ClickHouse CPU, no JSON-type overhead |

@@ -161,7 +161,7 @@ Map the column to a source field path during data prep.
 ```
 
 | Syntax | Description |
-|--------|-------------|
+| --- | --- |
 | `@source: field` | Read from source field, NULL if missing |
 | `@source: field \| now()` | Read from source, use `now()` if missing or null |
 | `@source: field \| "value"` | Read from source with a literal fallback |
@@ -195,7 +195,7 @@ reading the `@generated:` text -- so keep the two in agreement by hand.
 ```
 
 | Example | Description |
-|---------|-------------|
+| --- | --- |
 | `@generated: now64(3)` | Database generates timestamp on insert |
 | `@generated: generateUUIDv7()` | Database generates time-ordered UUID |
 | `@generated: rowNumberInBlock()` | Database generates row number |
@@ -255,7 +255,7 @@ record's fields as a variable (`src/transform/computed.rs`). The expression runs
 restricted CEL profile:
 
 | Category | What it allows |
-|----------|----------------|
+| --- | --- |
 | Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` |
 | Logical | `&&`, `\|\|`, `!` |
 | Membership | `in` (list elements, map keys) |
@@ -308,7 +308,7 @@ the same `renamed` list, with no transformation of the value.
 ```
 
 | Syntax | Description |
-|--------|-------------|
+| --- | --- |
 | `@renamed: field` | Read from source field, NULL if missing |
 | `@renamed: first(a/b/c)` | First non-null from ordered list (/ separator) |
 
@@ -389,7 +389,7 @@ CREATE TABLE dfe.main (
 On the default `json_primary` path the header extractor (`src/transform/extractor.rs`) resolves them, and on `legacy_flatten` the transformer and the field mapping do:
 
 | Expression | Implementation |
-|------------|----------------|
+| --- | --- |
 | `@source: field`, `@renamed: field` | One entry in the column's `renamed` source-path list |
 | `@source: field \| now()` | Fallback to `Utc::now()` when every path is missing or null |
 | `@source: first(a/b)`, `@renamed: first(a/b)` | Try each path in order, first non-null wins |

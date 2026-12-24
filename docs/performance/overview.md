@@ -146,7 +146,7 @@ strings target/release/dfe-loader | grep -ciE 'jemalloc|je_mallctl'
 ## Runtime tuning
 
 | Setting | Default | Tuning guidance |
-|---------|---------|-----------------|
+| --- | --- | --- |
 | `buffer.flush_rows` | 20,000 | Increase for throughput, decrease for latency |
 | `buffer.flush_bytes` | 64 MiB | A ceiling for oversized rows: at 1-2 KB rows the 20,000-row trigger fires first |
 | `buffer.flush_age_secs` | 5 | Lower for real-time, higher for batch |
