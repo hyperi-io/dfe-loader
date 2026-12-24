@@ -40,11 +40,13 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::grpc_outage::{
-    SIGXFSZ, STOPPED, clickhouse_address, counter_value, dead_lettered_ids, file_size_soft_limit,
-    free_port, query_client, readiness_state, set_file_size_soft_limit, start_ready,
-    too_deep_record, wait_dead_lettered, wait_landed, wait_metric, watch_readiness, with_file_dlq,
+    SIGXFSZ, STOPPED, clickhouse_address, counter_value, dead_lettered_ids, dead_letters,
+    file_size_soft_limit, free_port, query_client, readiness_state, set_file_size_soft_limit,
+    start_ready, too_deep_record, wait_dead_lettered, wait_landed, wait_metric, watch_readiness,
+    with_file_dlq,
 };
 use super::kafka_transport_e2e::{ensure_topic, make_producer, wait_for_broker};
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::TestInfrastructure;
 use crate::common::unique_table_name;
 use crate::test_name;
@@ -1392,4 +1394,101 @@ async fn a_clickhouse_restart_holds_the_commit_and_pauses_intake_without_a_resta
         after >= Some(last + 1),
         "the watermark never moved past the held records once they landed: {after:?}"
     );
+}
+
+/// Records in the over-cap messages: one past the cap's floor.
+const OVER_CAP: usize = 200_001;
+
+/// A message holding more records than the cap is dead-lettered in parts the
+/// DLQ keeps whole, committed past once it holds them all, and the parts loaded
+/// again give every record.
+#[test_case::test_case(false ; "newline separated")]
+#[test_case::test_case(true ; "json array")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_over_the_record_cap_is_dead_lettered_in_parts_that_load(array: bool) {
+    let infra = TestInfrastructure::new(&format!("record_cap_{array}"), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+
+    let landing = unique_table_name("kafka_cap_landing");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{landing} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+    let topic = format!("cap-{landing}");
+    let group = format!("dfe-{landing}");
+    ensure_topic(&bootstrap, &topic).await;
+
+    let dlq_dir = tempfile::tempdir().expect("DLQ spool directory");
+    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &landing);
+    with_file_dlq(&mut config, dlq_dir.path());
+    // Small enough that the cap sits at its floor, whatever the host holds.
+    config.memory.limit_bytes = 64 * 1024 * 1024;
+    config.buffer.flush_rows = 100_000;
+    let manager = MetricsManager::new("loader_cap_it");
+    let metrics = Metrics::new(&manager);
+    let state = readiness_state(metrics.clone());
+    let (shutdown, loader) = start_ready(Orchestrator::with_metrics(config, metrics), &state);
+    let producer = make_producer(&bootstrap);
+    wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
+
+    let records = (1..=OVER_CAP).map(|id| format!(r#"{{"id":{id}}}"#));
+    let message = if array {
+        format!("[{}]", records.collect::<Vec<_>>().join(","))
+    } else {
+        records.map(|record| record + "\n").collect()
+    };
+    // The broker limits the compressed batch, so the message fits its default.
+    let large: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &bootstrap)
+        .set("message.max.bytes", "8000000")
+        .set("compression.type", "gzip")
+        .create()
+        .expect("producer creation");
+    let offset = produce(&large, &topic, &message).await;
+    let after = wait_committed(&bootstrap, &group, &topic, offset + 1).await;
+    let dead = dead_letters(dlq_dir.path());
+    let counted = counter_value(&manager, "over_record_cap_total", "");
+    let cut = counter_value(&manager, "dlq_payload_truncated_total", "");
+
+    for part in &dead {
+        let part = std::str::from_utf8(&part.payload).expect("a part is text");
+        produce(&producer, &topic, part).await;
+    }
+    let want = OVER_CAP + 1;
+    let table = format!("default.{landing}");
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut rows = 0;
+    while rows < want && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        rows = direct.query_count(&table, None).await.expect("count rows");
+    }
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{landing}"))
+        .await;
+
+    assert!(dead.len() > 1, "the message was not cut into parts");
+    assert!(
+        dead.iter().all(|part| !part.truncated),
+        "a part was cut short"
+    );
+    assert_eq!(cut, 0.0, "the DLQ truncated a payload");
+    let named = format!("part 1 of {}", dead.len());
+    assert!(
+        dead.iter().any(|part| part.reason.contains(&named))
+            && dead.iter().all(|part| {
+                part.reason.contains("200001 records") && part.reason.contains("200000")
+            }),
+        "the reasons do not name the counts: {}",
+        dead[0].reason
+    );
+    assert_eq!(counted, 1.0, "one message, however many parts");
+    assert_eq!(after, Some(offset + 1));
+    assert_eq!(rows, want, "the reloaded parts did not give every record");
 }

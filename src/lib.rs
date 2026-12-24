@@ -61,7 +61,7 @@ pub mod bench_internals {
     impl From<FanOut> for Intake {
         fn from(fan: FanOut) -> Self {
             Self {
-                rejected: fan.too_deep.len() + fan.duplicated.len(),
+                rejected: fan.too_deep.len() + fan.duplicated.len() + fan.over_cap.len(),
                 expanded: fan.array_records + fan.ndjson_records,
                 messages: fan.messages,
             }
@@ -71,13 +71,13 @@ pub mod bench_internals {
     /// The intake's split, depth guard and header-key check on a received batch.
     #[inline]
     pub fn fan_out(batch: Vec<KafkaMessage>) -> Intake {
-        orchestrator::fan_out_batched_records(batch).into()
+        orchestrator::fan_out_batched_records(batch, usize::MAX).into()
     }
 
     /// The intake's split alone, before the depth guard and the header-key check.
     #[inline]
     pub fn split(batch: Vec<KafkaMessage>) -> Intake {
-        orchestrator::split_batched_records(batch).into()
+        orchestrator::split_batched_records(batch, usize::MAX).into()
     }
 
     /// The per-message stages as the event loop builds them: the router, the

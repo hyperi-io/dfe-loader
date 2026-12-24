@@ -55,6 +55,7 @@ pub mod names {
     pub const AUTOPARSE_HITS_TOTAL: &str = name!("autoparse_hits_total");
     pub const AUTOPARSE_MISSES_TOTAL: &str = name!("autoparse_misses_total");
     pub const DUPLICATE_HEADER_TOTAL: &str = name!("duplicate_header_total");
+    pub const OVER_RECORD_CAP_TOTAL: &str = name!("over_record_cap_total");
     pub const PERMANENT_REJECT_TOTAL: &str = name!("permanent_reject_total");
     pub const UNKNOWN_TABLE_FALLBACK_TOTAL: &str = name!("unknown_table_fallback_total");
     /// Computed columns left unset, by `table`, `column` and `stage` (`compile`, `eval`).
@@ -174,6 +175,9 @@ pub struct Metrics {
 
     /// Records dead-lettered at intake for a repeated `_org_id` or `_source` key.
     pub duplicate_header: Counter,
+
+    /// Messages dead-lettered at intake for holding more records than the cap.
+    pub over_record_cap: Counter,
 
     /// Rows `ClickHouse` took: the landed-rows counter dashboards read.
     pub rows_inserted: Counter,
@@ -396,6 +400,11 @@ impl Metrics {
                 "External-topic records with autoparse on that no format took, left as they came",
             ),
 
+            over_record_cap: manager.counter(
+                names::OVER_RECORD_CAP_TOTAL,
+                "Messages dead-lettered for holding more records than one message may",
+            ),
+
             duplicate_header: manager.counter(
                 names::DUPLICATE_HEADER_TOTAL,
                 "Records dead-lettered for carrying the _org_id or _source key more than once",
@@ -406,6 +415,11 @@ impl Metrics {
     /// Count a record dead-lettered for carrying a header key more than once.
     pub fn record_duplicate_header(&self) {
         self.duplicate_header.increment(1);
+    }
+
+    /// Record a message dead-lettered for holding too many records.
+    pub fn record_over_record_cap(&self) {
+        self.over_record_cap.increment(1);
     }
 
     /// Record batched arrays split into one record per element.
