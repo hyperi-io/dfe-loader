@@ -48,10 +48,9 @@ use dfe_clickhouse::dynamic::{
     SchemaRefresh, fetch_dynamic_schema, fetch_dynamic_schema_tcp, needs_shaping, shape_for_type,
     shaping_changes,
 };
+use dfe_clickhouse::sql;
 
-use crate::clickhouse::client_http::{
-    ChClient, ReadBound, escape_identifier, insert_sink, parse_db_table,
-};
+use crate::clickhouse::client_http::{ChClient, ReadBound, insert_sink, parse_db_table};
 use crate::clickhouse::config::{InsertFormat, Timeouts};
 use crate::clickhouse::error::{
     ERROR_TEXT_CAP, ErrorCategory, classify_dynamic_error, classify_json_insert_error, cut_text,
@@ -591,7 +590,7 @@ impl Inserter {
         let answered = matches!(
             e,
             DynamicError::Transport { .. } | DynamicError::SchemaMismatch { .. }
-        ) && server_code(&text).is_some();
+        ) && e.server_code().is_some();
         // Another attempt inside this cycle only keeps the event loop
         // blocked, so a timeout or a dropped connection goes back to be held.
         if e.is_timed_out() || (matches!(e, DynamicError::Transport { .. }) && !answered) {
@@ -602,7 +601,7 @@ impl Inserter {
             return DynamicVerdict::Return(crate::Error::ClickHouse(message));
         }
         if is_server_refusal(e) || answered {
-            return match server_code(&text) {
+            return match e.server_code() {
                 Some(code) if retries(code, &text) => {
                     DynamicVerdict::Return(crate::Error::ClickHouse(message))
                 }
@@ -859,8 +858,8 @@ impl Inserter {
         // the deployed tables only in a config with `routing.table_schema_versions`.
         let sql = format!(
             "INSERT INTO {}.{} FORMAT JSONEachRow",
-            escape_identifier(db),
-            escape_identifier(tbl)
+            sql::identifier(db),
+            sql::identifier(tbl)
         );
         let body = Bytes::from(body); // Cheap clone for retries (ref-counted)
 

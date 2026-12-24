@@ -146,70 +146,25 @@ pub fn is_server_refusal(err: &DynamicError) -> bool {
     matches!(err, DynamicError::EncodingError { column, .. } if column.is_empty())
 }
 
-/// `ClickHouse` error codes an insert is retried on: the rows are not at fault,
-/// and the same rows land once the condition clears. Any OTHER code the server
-/// returns is a refusal of the rows -- dead-lettered row by row after salvage,
-/// unless the table changed under them.
-///
-/// Names from the server's `src/Common/ErrorCodes.cpp`, read out of the 26.3
-/// binary with `errorCodeToName`. A code missing here dead-letters rows a retry
-/// would have landed, so each group names why it clears.
+/// Server codes that leave the rows retryable, beyond the driver's own
+/// [`is_retriable_code`](dfe_clickhouse::Error::is_retriable_code): the same
+/// rows land once the condition clears. Any code on neither list is a refusal
+/// of the rows, dead-lettered row by row after salvage unless the table changed
+/// under them.
 const RETRY_CODES: &[i32] = &[
-    // The server is busy, or short of a resource that frees up.
-    159, // TIMEOUT_EXCEEDED
-    160, // TOO_SLOW
-    173, // CANNOT_ALLOCATE_MEMORY
-    201, // QUOTA_EXCEEDED -- the quota interval resets
-    202, // TOO_MANY_SIMULTANEOUS_QUERIES
-    203, // NO_FREE_CONNECTION
-    236, // ABORTED -- a KILL or a server shutting down
-    241, // MEMORY_LIMIT_EXCEEDED
-    243, // NOT_ENOUGH_SPACE
-    252, // TOO_MANY_PARTS -- merges catch up; see `retries` for its other use
-    290, // LIMIT_EXCEEDED
-    364, // RECEIVED_ERROR_TOO_MANY_REQUESTS
-    384, // PART_IS_TEMPORARILY_LOCKED
+    // Stopped on purpose, and the insert is still wanted.
     394, // QUERY_WAS_CANCELLED
-    425, // SYSTEM_ERROR -- an OS resource such as open files
-    439, // CANNOT_SCHEDULE_TASK
-    473, // DEADLOCK_AVOIDED
-    574, // DISTRIBUTED_TOO_MANY_PENDING_BYTES
-    700, // USER_SESSION_LIMIT_EXCEEDED
     735, // QUERY_WAS_CANCELLED_BY_CLIENT
-    738, // PART_IS_LOCKED
-    745, // SERVER_OVERLOADED
-    749, // TCP_CONNECTION_LIMIT_REACHED
-    762, // HTTP_CONNECTION_LIMIT_REACHED
-    // The network between the server and its peers, or the loader.
-    95,   // CANNOT_READ_FROM_SOCKET
-    96,   // CANNOT_WRITE_TO_SOCKET
-    198,  // DNS_ERROR
-    209,  // SOCKET_TIMEOUT
-    210,  // NETWORK_ERROR
-    279,  // ALL_CONNECTION_TRIES_FAILED
-    1000, // POCO_EXCEPTION -- any Poco library error the server did not wrap
-    // Replication and Keeper: a replica goes read-only until Keeper is back.
-    225, // NO_ZOOKEEPER
-    242, // TABLE_IS_READ_ONLY
-    244, // UNEXPECTED_ZOOKEEPER_ERROR
-    254, // NO_ACTIVE_REPLICAS
-    285, // TOO_FEW_LIVE_REPLICAS
-    286, // UNSATISFIED_QUORUM_FOR_PREVIOUS_WRITE
-    289, // REPLICA_IS_NOT_IN_QUORUM
-    319, // UNKNOWN_STATUS_OF_INSERT
-    369, // ALL_REPLICAS_ARE_STALE
-    415, // ALL_REPLICAS_LOST
-    416, // REPLICA_STATUS_CHANGED
-    529, // NOT_A_LEADER
-    571, // DATABASE_REPLICATION_FAILED
-    659, // UNKNOWN_STATUS_OF_TRANSACTION
-    733, // TABLE_IS_BEING_RESTARTED
-    904, // TOO_MANY_UNAVAILABLE_SHARDS
-    999, // KEEPER_EXCEPTION
-    // The disk or object store under the table.
+    // A disk, the OS, a replica set or a replicated DDL that someone has to fix.
     204, // CANNOT_FSYNC
-    499, // S3_ERROR
-    500, // AZURE_BLOB_STORAGE_ERROR
+    243, // NOT_ENOUGH_SPACE
+    415, // ALL_REPLICAS_LOST
+    425, // SYSTEM_ERROR
+    571, // DATABASE_REPLICATION_FAILED
+    // These also cover permanent failures, such as a rejected credential.
+    499,  // S3_ERROR
+    500,  // AZURE_BLOB_STORAGE_ERROR
+    1000, // POCO_EXCEPTION
     // An operator fix: true of every row, and the same rows land once fixed.
     60,  // UNKNOWN_TABLE
     81,  // UNKNOWN_DATABASE
@@ -224,10 +179,10 @@ const RETRY_CODES: &[i32] = &[
     673, // RESOURCE_ACCESS_DENIED
 ];
 
-/// Whether the server code `code` is on the private `RETRY_CODES` list.
+/// Whether a failure with the server code `code` leaves the rows retryable.
 #[must_use]
 pub fn is_retry_code(code: i32) -> bool {
-    RETRY_CODES.contains(&code)
+    dfe_clickhouse::Error::is_retriable_code(code) || RETRY_CODES.contains(&code)
 }
 
 /// `TOO_MANY_PARTS`, which the server also raises for one INSERT spanning more

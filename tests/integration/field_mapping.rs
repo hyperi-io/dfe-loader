@@ -648,8 +648,9 @@ mod clickhouse_tests {
 
         // Fetch column comments
         let comments = client
-            .fetch_column_comments(&full_name)
+            .fetch_table_schema(&full_name)
             .await
+            .map(|schema| schema.column_comments())
             .expect("fetch_column_comments failed");
 
         assert!(

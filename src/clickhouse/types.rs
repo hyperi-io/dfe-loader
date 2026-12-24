@@ -15,6 +15,7 @@
 //! beside the DFE-specific `ColumnInfo` and `TableSchema` types.
 
 pub use dfe_clickhouse::dynamic::ParsedType;
+use rustc_hash::FxHashMap;
 
 /// Column information from `ClickHouse` system.columns.
 #[derive(Debug, Clone)]
@@ -61,6 +62,16 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    /// Each column's COMMENT, for the columns that have one.
+    #[must_use]
+    pub fn column_comments(&self) -> FxHashMap<String, String> {
+        self.columns
+            .iter()
+            .filter(|column| !column.comment.is_empty())
+            .map(|column| (column.name.clone(), column.comment.clone()))
+            .collect()
+    }
+
     /// Get column by name.
     #[must_use]
     pub fn column(&self, name: &str) -> Option<&ColumnInfo> {
