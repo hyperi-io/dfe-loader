@@ -733,6 +733,9 @@ impl Orchestrator {
                     let still_held = unplaced_offsets(&buffer_manager, &pending_schema_buffer);
                     self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
                     self.recheck_retired_held(&absent_tables, &stages.default_table, &resolve_tx);
+                    // A flush blocked on a failing commit leaves the next tick
+                    // already due, and the receive beside it would never finish.
+                    flush_interval.reset();
                 }
 
                 // Held work goes back to ClickHouse or the DLQ on the backoff schedule.

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::common::containers::{
-    KAFKA_PORT, restart_clickhouse, start_clickhouse_on, stop_container,
+    KAFKA_PORT, restart_clickhouse, start_clickhouse_on, start_kafka_on, stop_container,
 };
 use dfe_loader::clickhouse::InsertFormat;
 use dfe_loader::config::{Config, SharedConfig};
@@ -884,9 +884,13 @@ async fn set_offsets_record_limit(bootstrap: &str, bytes: &str) {
 /// commits again the watermark reaches the rows written, with no new record.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_commit_is_sent_again_with_no_new_record() {
-    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let infra = TestInfrastructure::new(test_name!(), true, false).await;
     let clickhouse = clickhouse_address(&infra).await;
-    let bootstrap = kafka_bootstrap(&infra).await;
+    // A broker of its own: refusing commits there would refuse every test's.
+    let port = free_port();
+    let _kafka = start_kafka_on(test_name!(), port).await;
+    let bootstrap = format!("127.0.0.1:{port}");
+    wait_for_broker(&bootstrap).await;
     let direct = query_client(&clickhouse);
 
     let landing = unique_table_name("kafka_owed_landing");
