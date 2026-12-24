@@ -182,7 +182,8 @@ impl ServiceApp for App {
                     );
                 } else {
                     warn!(
-                        "Hot-reload enabled but no config file path provided (--config), skipping"
+                        "Hot-reload enabled but neither --config nor DFE_LOADER_CONFIG names a \
+                         file, skipping"
                     );
                 }
             }
@@ -264,6 +265,16 @@ fn wants_heap_source(source: &scalo::memory::UsageSource) -> bool {
     }
 }
 
+/// Binds the listener on `DFE_LOADER_METRICS_ADDRESS`, a flat name scalo's cascade never reads,
+/// unless `--metrics-addr` or `METRICS_ADDR` set an address.
+fn apply_flat_metrics_addr(common: &mut CommonArgs) {
+    let given = common.metrics_addr.as_deref().unwrap_or_default();
+    if given.trim().is_empty() {
+        common.metrics_addr =
+            scalo::config::flat_env::flat_env_string("DFE_LOADER", "METRICS_ADDRESS");
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // A heap source would replace the guard's cgroup (else VmRSS) reading, the
@@ -273,7 +284,8 @@ async fn main() {
         let _ = scalo::memory::set_heap_source(heap_allocated_bytes);
     }
 
-    let app = App::parse();
+    let mut app = App::parse();
+    apply_flat_metrics_addr(&mut app.common);
 
     if let Err(e) = run_app(app).await {
         eprintln!("fatal: {e}");

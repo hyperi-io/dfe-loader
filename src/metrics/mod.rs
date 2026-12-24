@@ -466,6 +466,11 @@ impl Metrics {
             .increment(1);
     }
 
+    /// Record `records` a pre-route filter dropped on purpose.
+    pub fn record_filtered(&self, records: u64) {
+        self.dfe.records_filtered(records);
+    }
+
     /// Record a message sent to DLQ.
     pub fn record_dlq(&self) {
         self.messages_dlq.increment(1);

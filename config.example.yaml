@@ -2,13 +2,12 @@
 # Copy to config.yaml and modify as needed
 #
 # Configuration cascade (highest to lowest priority):
-#   1. CLI args (--config, --host, etc.)
-#   2. Environment variables (DFE_LOADER_KAFKA_BROKERS, etc.)
-#   3. .env file in the working directory (never a parent's)
-#   4. settings.{env}.yaml
-#   5. settings.yaml
-#   6. defaults.yaml
-#   7. Hard-coded defaults
+#   1. CLI flags (--metrics-addr, --log-level, etc.)
+#   2. Flat environment variables (DFE_LOADER_KAFKA_BROKERS, etc.)
+#   3. Nested environment variables (DFE_LOADER_KAFKA__BROKERS, etc.)
+#   4. The file --config or DFE_LOADER_CONFIG names, else ./config.yaml or ./config.yml
+#   5. Hard-coded defaults
+# With no file named, ./.env (never a parent's) is read into the environment first.
 
 kafka:
   brokers:

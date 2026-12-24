@@ -1089,6 +1089,9 @@ impl Orchestrator {
                                 if filtered_count > 0 {
                                     debug!(filtered = filtered_count, "Pre-route filtered messages (SIMD)");
                                     self.stats.messages_processed += filtered_count;
+                                    if let Some(ref m) = self.metrics {
+                                        m.record_filtered(filtered_count);
+                                    }
                                 }
 
                                 // Pre-route failures only the DLQ can take.
