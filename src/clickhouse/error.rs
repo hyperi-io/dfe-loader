@@ -629,6 +629,7 @@ mod tests {
         );
         assert_eq!(
             classify_dynamic_error(&DynamicError::SchemaMismatch {
+                code: None,
                 table: "dfe.filebeat".to_string(),
                 message: "column count changed".to_string(),
             }),
@@ -639,6 +640,7 @@ mod tests {
     #[test]
     fn only_an_encoding_failure_is_a_payload_verdict() {
         let err = DynamicError::EncodingError {
+            code: None,
             column: "source_ip".to_string(),
             message: "expected an IPv4 string, got an object".to_string(),
         };
@@ -650,6 +652,7 @@ mod tests {
         // Transient patterns are tested before the variant is, so a wrapped
         // transport fault never reads as "this payload can never encode".
         let err = DynamicError::EncodingError {
+            code: None,
             column: "_json".to_string(),
             message: "connection reset by peer".to_string(),
         };
@@ -660,6 +663,7 @@ mod tests {
     fn a_column_named_like_a_network_fault_does_not_hold_its_bad_rows() {
         for column in ["timeout_ms", "connection_id", "socket_state"] {
             let err = DynamicError::EncodingError {
+                code: None,
                 column: column.to_string(),
                 message: "enum value is not one of the column's members".to_string(),
             };
@@ -696,10 +700,12 @@ mod tests {
             Some(469)
         );
         assert!(is_server_refusal(&DynamicError::EncodingError {
+            code: None,
             column: String::new(),
             message: "bad response: Code: 469. DB::Exception".into(),
         }));
         assert!(!is_server_refusal(&DynamicError::EncodingError {
+            code: None,
             column: "v".into(),
             message: "UInt8 value out of range".into(),
         }));
