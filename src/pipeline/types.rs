@@ -28,6 +28,8 @@ pub struct ProcessedMessage {
     /// The table routing chose, when the destination was rewritten because
     /// `ClickHouse` had confirmed it absent. `None` on the ordinary path.
     pub fell_back_from: Option<String>,
+    /// The topic named the table, because the record named none.
+    pub routed_by_topic: bool,
 }
 
 /// Tables `ClickHouse` confirmed absent, held only while that answer is fresh.

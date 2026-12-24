@@ -45,4 +45,4 @@ pub use types::{ColumnInfo, ParsedType, TableSchema};
 
 // Export resilience modules
 pub use inserter::{BatchDisposition, FailedRow, InsertResult, Inserter, InserterConfig};
-pub use schema::{SchemaCache, SchemaCacheConfig, SharedSchemaCache};
+pub use schema::{SchemaCache, SchemaCacheConfig, SchemaSnapshot, SharedSchemaCache};

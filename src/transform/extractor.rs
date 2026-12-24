@@ -48,7 +48,7 @@ use tracing::{debug, warn};
 use crate::datetime::{self, utc_text};
 
 use crate::clickhouse::TableSchema;
-use crate::column_meta::{ColumnMetaCache, TOPIC_NAME_MARKER};
+use crate::column_meta::{ColumnDirectives, ColumnMetaCache, TOPIC_NAME_MARKER};
 use crate::config::{MetadataConfig, RoutingConfig, TimestampDqConfig};
 use crate::metrics::names;
 use crate::transform::timestamp::{TimestampResult, TimestampValidator};
@@ -140,6 +140,22 @@ pub(super) fn undirected_sources(name: &str) -> Sources<'_> {
     }
 }
 
+/// The extraction plans at one instant.
+pub struct PlanSnapshot {
+    ddl_version: u64,
+    plans: Arc<FxHashMap<String, Arc<TablePlan>>>,
+}
+
+impl PlanSnapshot {
+    /// `table`'s plan, where it still describes `schema` and the directives.
+    fn current(&self, table: &str, schema: &TableSchema) -> Option<&TablePlan> {
+        self.plans
+            .get(table)
+            .map(AsRef::as_ref)
+            .filter(|plan| plan.is_current(schema, self.ddl_version))
+    }
+}
+
 /// Per-table extraction state derived from the schema and its directives.
 ///
 /// Built on the first row of a table and reused by every row after it, so
@@ -149,6 +165,8 @@ struct TablePlan {
     columns: Box<[String]>,
     /// DDL generation the plan was built from.
     ddl_version: u64,
+    /// Each column's directives, in the schema's column order.
+    directives: Box<[ColumnDirectives]>,
     /// Source paths more than one column of this table reads.
     contended: FxHashSet<Box<str>>,
     /// Whether the table has a `_json` column to keep the whole payload in.
@@ -201,7 +219,7 @@ pub struct HeaderExtractor {
     raw_output: String,
     raw_sources: Option<Vec<String>>,
     /// Per-table plans, built on first use and rebuilt when the table changes.
-    plans: RwLock<FxHashMap<String, Arc<TablePlan>>>,
+    plans: RwLock<Arc<FxHashMap<String, Arc<TablePlan>>>>,
 }
 
 impl HeaderExtractor {
@@ -242,7 +260,7 @@ impl HeaderExtractor {
             drop_tags: metadata.drop_tags,
             raw_output: metadata.raw_output.clone(),
             raw_sources,
-            plans: RwLock::new(FxHashMap::default()),
+            plans: RwLock::default(),
         }
     }
 
@@ -383,10 +401,22 @@ impl HeaderExtractor {
             }
         }
         let plan = Arc::new(self.build_plan(table, schema, col_meta, ddl_version));
-        self.plans
-            .write()
-            .insert(table.to_string(), Arc::clone(&plan));
+        Arc::make_mut(&mut self.plans.write()).insert(table.to_string(), Arc::clone(&plan));
         plan
+    }
+
+    /// The plans built so far, for one batch to read without a lock a record.
+    #[must_use]
+    pub fn plans(&self, col_meta: &ColumnMetaCache) -> PlanSnapshot {
+        PlanSnapshot {
+            ddl_version: col_meta.ddl_version(),
+            plans: Arc::clone(&self.plans.read()),
+        }
+    }
+
+    /// Build `table`'s plan ahead of its first record.
+    pub fn prepare(&self, table: &str, schema: &TableSchema, col_meta: &ColumnMetaCache) {
+        self.plan_for(table, schema, col_meta);
     }
 
     /// Find the source paths more than one column of this table reads.
@@ -403,8 +433,15 @@ impl HeaderExtractor {
     ) -> TablePlan {
         let mut claims: FxHashMap<Box<str>, u32> = FxHashMap::default();
         let mut sources_json = false;
-        for col in schema.columns.iter().filter(|col| !is_generated(col)) {
-            let directives = col_meta.get(table, &col.name);
+        let directives: Box<[ColumnDirectives]> = schema
+            .columns
+            .iter()
+            .map(|col| col_meta.get(table, &col.name))
+            .collect();
+        for (col, directives) in schema.columns.iter().zip(&directives) {
+            if is_generated(col) {
+                continue;
+            }
             let sources = self.sources_for(&col.name, &directives.renamed, directives.skip);
             if col.name == "_json" {
                 sources_json = !matches!(sources, Sources::None);
@@ -434,6 +471,7 @@ impl HeaderExtractor {
         TablePlan {
             columns: schema.columns.iter().map(|col| col.name.clone()).collect(),
             ddl_version,
+            directives,
             contended,
             stores_payload: !sources_json && schema.columns.iter().any(|col| col.name == "_json"),
             sources_json,
@@ -469,6 +507,7 @@ impl HeaderExtractor {
                 table,
                 schema,
                 col_meta,
+                &self.plans(col_meta),
                 topic_source,
                 std::iter::empty(),
             ),
@@ -491,13 +530,21 @@ impl HeaderExtractor {
         table: &str,
         schema: &TableSchema,
         col_meta: &ColumnMetaCache,
+        plans: &PlanSnapshot,
         topic_source: Option<&str>,
         stage_inputs: impl IntoIterator<Item = &'s str>,
     ) -> HeaderExtraction {
         // Ingest time is stamped to the millisecond.
         let now = datetime::ingest_now();
         let mut map = Map::with_capacity(schema.columns.len());
-        let plan = self.plan_for(table, schema, col_meta);
+        // A table the snapshot lacks, or that changed since, takes the lock.
+        let rebuilt;
+        let plan: &TablePlan = if let Some(plan) = plans.current(table, schema) {
+            plan
+        } else {
+            rebuilt = self.plan_for(table, schema, col_meta);
+            &rebuilt
+        };
         let contended = &plan.contended;
 
         // Every column lookup is a hash operation on this map. Each take_path
@@ -509,7 +556,7 @@ impl HeaderExtractor {
             return HeaderExtraction::empty("payload is not a JSON object");
         };
 
-        for col in &schema.columns {
+        for (col, directives) in schema.columns.iter().zip(&plan.directives) {
             let name = &col.name;
 
             // ClickHouse generates these, so source data never fills them.
@@ -520,7 +567,6 @@ impl HeaderExtractor {
             // _json: the payload is spliced in later, unless a directive names its field.
             if name == "_json" {
                 if plan.sources_json {
-                    let directives = col_meta.get(table, name);
                     let found = self
                         .sources_for(name, &directives.renamed, directives.skip)
                         .try_each(|path| take_path(&mut parsed, path, name, &mut map, contended));
@@ -545,7 +591,6 @@ impl HeaderExtractor {
             // _timestamp_received: the edge's receive stamp, else the ingest time.
             if name == "_timestamp_received" {
                 if self.metadata_enabled {
-                    let directives = col_meta.get(table, name);
                     let found = self
                         .sources_for(name, &directives.renamed, false)
                         .try_each(|path| take_path(&mut parsed, path, name, &mut map, contended));
@@ -566,7 +611,6 @@ impl HeaderExtractor {
             // The column is NOT Nullable and has no DEFAULT, so omitting it would
             // produce 1970-01-01 00:00:00.000 (epoch zero).
             if name == "_timestamp" {
-                let directives = col_meta.get(table, name);
                 let found = self
                     .sources_for(name, &directives.renamed, directives.skip)
                     .try_each(|path| take_path(&mut parsed, path, name, &mut map, contended));
@@ -581,7 +625,6 @@ impl HeaderExtractor {
                 continue;
             }
 
-            let directives = col_meta.get(table, name);
             if directives.skip || self.drops(name) {
                 continue;
             }

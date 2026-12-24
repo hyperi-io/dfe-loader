@@ -32,6 +32,7 @@ use tracing::{debug, info, trace};
 use crate::clickhouse::TableSchema;
 
 /// Cached schema with timestamp and metadata
+#[derive(Clone)]
 struct CachedSchema {
     schema: Arc<TableSchema>,
     cached_at: Instant,
@@ -66,12 +67,30 @@ impl Default for SchemaCacheConfig {
     }
 }
 
+/// The schema cache at one instant, which expiry is judged against.
+pub struct SchemaSnapshot {
+    schemas: Arc<FxHashMap<String, CachedSchema>>,
+    at: Instant,
+    ttl: Duration,
+}
+
+impl SchemaSnapshot {
+    /// The schema of `table`, unless it had expired.
+    #[must_use]
+    pub fn get(&self, table: &str) -> Option<&Arc<TableSchema>> {
+        self.schemas
+            .get(table)
+            .filter(|cached| self.at.saturating_duration_since(cached.cached_at) < self.ttl)
+            .map(|cached| &cached.schema)
+    }
+}
+
 /// Thread-safe schema cache with TTL-based expiry
 ///
 /// Caches table schemas to avoid repeated queries to system.columns.
 /// Schemas are automatically refreshed after TTL expiry.
 pub struct SchemaCache {
-    schemas: RwLock<FxHashMap<String, CachedSchema>>,
+    schemas: RwLock<Arc<FxHashMap<String, CachedSchema>>>,
     config: SchemaCacheConfig,
     ttl: Duration,
     /// Shutdown flag for background task
@@ -94,7 +113,7 @@ impl SchemaCache {
     /// Create a schema cache with full configuration
     pub fn with_config(config: SchemaCacheConfig) -> Self {
         Self {
-            schemas: RwLock::new(FxHashMap::default()),
+            schemas: RwLock::default(),
             ttl: Duration::from_secs(config.ttl_secs),
             config,
             shutdown: AtomicBool::new(false),
@@ -116,6 +135,16 @@ impl SchemaCache {
         })
     }
 
+    /// The cache as it stands, for one batch to read without a lock a record.
+    #[must_use]
+    pub fn snapshot(&self) -> SchemaSnapshot {
+        SchemaSnapshot {
+            schemas: Arc::clone(&self.schemas.read()),
+            at: Instant::now(),
+            ttl: self.ttl,
+        }
+    }
+
     /// Check if schema needs refresh (expired or about to expire)
     pub fn needs_refresh(&self, table: &str) -> bool {
         let schemas = self.schemas.read();
@@ -132,7 +161,8 @@ impl SchemaCache {
     /// Insert or update a schema in the cache
     pub fn insert(&self, table: String, schema: TableSchema) {
         let columns = schema.columns.len();
-        let mut schemas = self.schemas.write();
+        let mut guard = self.schemas.write();
+        let schemas = Arc::make_mut(&mut guard);
         let refresh_count = schemas.get(&table).map_or(0, |c| c.refresh_count + 1);
 
         if tracing::enabled!(tracing::Level::TRACE) {
@@ -170,8 +200,9 @@ impl SchemaCache {
     ///
     /// Call this after insert errors to force a refresh on next access.
     pub fn invalidate(&self, table: &str) {
-        let mut schemas = self.schemas.write();
-        if schemas.remove(table).is_some() {
+        let mut guard = self.schemas.write();
+        if guard.contains_key(table) {
+            Arc::make_mut(&mut guard).remove(table);
             debug!(table = %table, "Schema cache invalidated");
         }
     }
@@ -631,5 +662,20 @@ mod tests {
 
         let (tx, _rx) = mpsc::channel(8);
         assert_eq!(cache.request_refresh(&tx), 0);
+    }
+
+    /// A batch reads the cache as it stood when the batch started.
+    #[test]
+    fn a_snapshot_keeps_what_the_cache_held_when_it_was_taken() {
+        let cache = SchemaCache::new(3600);
+        cache.insert("dfe.a".to_string(), make_test_schema("a"));
+        let before = cache.snapshot();
+        cache.insert("dfe.b".to_string(), make_test_schema("b"));
+        cache.invalidate("dfe.a");
+
+        assert!(before.get("dfe.a").is_some() && before.get("dfe.b").is_none());
+        let after = cache.snapshot();
+        assert!(after.get("dfe.a").is_none() && after.get("dfe.b").is_some());
+        assert!(SchemaCache::new(0).snapshot().get("dfe.a").is_none());
     }
 }
