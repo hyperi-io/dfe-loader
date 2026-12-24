@@ -414,11 +414,6 @@ impl HeaderExtractor {
         }
     }
 
-    /// Build `table`'s plan ahead of its first record.
-    pub fn prepare(&self, table: &str, schema: &TableSchema, col_meta: &ColumnMetaCache) {
-        self.plan_for(table, schema, col_meta);
-    }
-
     /// Find the source paths more than one column of this table reads.
     ///
     /// A `first(a/b/c)` column claims every path in its list because which one
