@@ -513,3 +513,98 @@ async fn scaling_under_load_commits_every_written_record() {
         "the broker rejected no commit, so this run checked nothing"
     );
 }
+
+/// Rows one partition sends to the busy table, past the one for the quiet table.
+const BUSY_PER_PARTITION: u64 = 10;
+
+/// A busy table's rows written while a quiet table still buffers a lower offset
+/// of the same partitions are committed once the quiet table writes, so the
+/// member that takes the partitions over reads none of them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_written_above_a_buffered_offset_are_not_read_again_after_a_rebalance() {
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+
+    let busy = unique_table_name("kafka_busy");
+    let quiet = unique_table_name("kafka_quiet");
+    for table in [&busy, &quiet] {
+        direct
+            .execute(&format!(
+                "CREATE TABLE default.{table} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+            ))
+            .await
+            .expect("create table");
+    }
+    let topic = format!("floor-{busy}");
+    let group = format!("dfe-{busy}");
+    create_topic(&bootstrap, &topic).await;
+    let producer = make_producer(&bootstrap);
+    for partition in 0..PARTITIONS {
+        for n in 0..=BUSY_PER_PARTITION {
+            let id = u64::try_from(partition).expect("fits") * (BUSY_PER_PARTITION + 1) + n;
+            let payload = if n == 0 {
+                format!(r#"{{"id":{id},"_source":"{quiet}"}}"#)
+            } else {
+                format!(r#"{{"id":{id}}}"#)
+            };
+            producer
+                .send(
+                    FutureRecord::<(), str>::to(&topic)
+                        .partition(partition)
+                        .payload(&payload),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap_or_else(|(e, _)| panic!("deliver record {id}: {e}"));
+        }
+    }
+    let partitions = u64::try_from(PARTITIONS).expect("fits");
+    let busy_rows = BUSY_PER_PARTITION * partitions;
+    let records = busy_rows + partitions;
+
+    // The busy table flushes on its row count, the quiet one only on its age.
+    let start = || {
+        let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &busy);
+        config.buffer.flush_rows = usize::try_from(busy_rows).expect("fits");
+        config.buffer.flush_age_secs = 8;
+        let mut loader = Orchestrator::new(config);
+        let stop = loader.shutdown_token();
+        let task = tokio::spawn(async move { loader.run().await.expect("loader run") });
+        (stop, task)
+    };
+    let first = start();
+    assert_eq!(settled_rows(&clickhouse, &busy).await, busy_rows);
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    while row_counts(&clickhouse, &quiet).await.0 < partitions {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the quiet table was never written"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(SETTLE).await;
+    let committed = committed_total(&bootstrap, &group, &topic);
+
+    let second = start();
+    tokio::time::sleep(SETTLE * 2).await;
+    first.0.cancel();
+    first.1.await.expect("first loader");
+    tokio::time::sleep(SETTLE * 3).await;
+    second.0.cancel();
+    second.1.await.expect("second loader");
+    let (rows, ids) = row_counts(&clickhouse, &busy).await;
+    for table in [&busy, &quiet] {
+        let _ = direct
+            .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+            .await;
+    }
+
+    assert_eq!(ids, busy_rows, "a record was lost");
+    assert_eq!(
+        rows, busy_rows,
+        "rows landed twice after the partitions moved"
+    );
+    assert_eq!(committed, records, "written records left uncommitted");
+}
