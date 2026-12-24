@@ -1154,6 +1154,46 @@ async fn test_inserter_retry_on_transient_error() {
     );
 }
 
+/// The bulk read gives each existing table what its single read gives, and
+/// leaves an absent table out.
+#[test_case::test_case(Transport::Http ; "http")]
+#[test_case::test_case(Transport::Native ; "native")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_schema_read_matches_the_single_reads(transport: Transport) {
+    let (_infra, client, _ch) = spin_up_over(&format!("bulk_schema_{transport}"), transport).await;
+    let first = unique_table_name("tc_bulk_a");
+    let second = unique_table_name("tc_bulk_b");
+    for ddl in [
+        format!(
+            "CREATE TABLE {first} (a UInt64, b String COMMENT 'the b column', \
+             c String MATERIALIZED upper(b)) ENGINE = MergeTree() ORDER BY a \
+             COMMENT 'first table'"
+        ),
+        format!("CREATE TABLE {second} (z Nullable(Float64)) ENGINE = Memory"),
+    ] {
+        client.execute(&ddl).await.expect("create table");
+    }
+
+    let schemas = client
+        .fetch_table_schemas(&[
+            second.clone(),
+            unique_table_name("tc_bulk_absent"),
+            format!("default.{first}"),
+        ])
+        .await
+        .expect("bulk read");
+
+    assert_eq!(schemas.len(), 2, "the absent table has no entry");
+    for table in [&first, &second] {
+        let bulk = schemas
+            .iter()
+            .find(|schema| &schema.table == table)
+            .expect("an entry for each existing table");
+        let single = client.fetch_table_schema(table).await.expect("single read");
+        assert_eq!(format!("{bulk:?}"), format!("{single:?}"), "{table}");
+    }
+}
+
 /// A table that does not exist is an operator fix: its schema reads as absent,
 /// and a `RowBinary` batch for it is held whole, never dead-lettered.
 #[test_case::test_case(Transport::Http ; "http")]

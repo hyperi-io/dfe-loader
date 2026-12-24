@@ -2795,6 +2795,25 @@ logging:
         );
     }
 
+    /// The sign that dfe-engine wrote a config is the key being there, so the
+    /// load cascade keeps `{}` apart from no key.
+    #[test]
+    fn an_empty_table_schema_versions_survives_the_load() {
+        for (yaml, present) in [
+            ("routing:\n  table_schema_versions: {}\n", true),
+            ("routing:\n  default_table: main\n", false),
+        ] {
+            let tmp = tempfile::NamedTempFile::with_suffix(".yaml").expect("tempfile");
+            std::fs::write(tmp.path(), yaml).expect("write config");
+            let config = Config::load(tmp.path().to_str()).expect("config loads");
+            assert_eq!(
+                config.routing.table_schema_versions.is_some(),
+                present,
+                "{yaml}"
+            );
+        }
+    }
+
     /// A stored config still carrying the `keda:` block the chart never read: it
     /// loads, and the block is ignored.
     #[test]

@@ -466,6 +466,69 @@ struct SystemColumn {
     is_in_sorting_key: u8,
 }
 
+/// A `system.columns` row of a query over several tables.
+#[derive(Debug, Deserialize, clickhouse::Row)]
+struct ListedColumn {
+    database: String,
+    table: String,
+    name: String,
+    r#type: String,
+    position: u64,
+    default_kind: String,
+    default_expression: String,
+    comment: String,
+    is_in_primary_key: u8,
+    is_in_sorting_key: u8,
+}
+
+/// A `system.tables` row of a query over several tables.
+#[derive(Debug, Deserialize, clickhouse::Row)]
+struct ListedComment {
+    database: String,
+    name: String,
+    comment: String,
+}
+
+/// The rows a native-protocol listed-columns query returned.
+fn listed_columns(blocks: &[DecodedBlock]) -> dfe_clickhouse::Result<Vec<ListedColumn>> {
+    let databases: Vec<String> = column(blocks, "database")?;
+    let tables: Vec<String> = column(blocks, "table")?;
+    Ok(databases
+        .into_iter()
+        .zip(tables)
+        .zip(system_columns(blocks)?)
+        .map(|((database, table), row)| ListedColumn {
+            database,
+            table,
+            name: row.name,
+            r#type: row.r#type,
+            position: row.position,
+            default_kind: row.default_kind,
+            default_expression: row.default_expression,
+            comment: row.comment,
+            is_in_primary_key: row.is_in_primary_key,
+            is_in_sorting_key: row.is_in_sorting_key,
+        })
+        .collect())
+}
+
+/// The rows a native-protocol listed-comments query returned.
+fn listed_comments(blocks: &[DecodedBlock]) -> dfe_clickhouse::Result<Vec<ListedComment>> {
+    let databases: Vec<String> = column(blocks, "database")?;
+    let names: Vec<String> = column(blocks, "name")?;
+    let comments: Vec<String> = column(blocks, "comment")?;
+    Ok(databases
+        .into_iter()
+        .zip(names)
+        .zip(comments)
+        .map(|((database, name), comment)| ListedComment {
+            database,
+            name,
+            comment,
+        })
+        .collect())
+}
+
 /// Every value of column `name` across `blocks`, in server order.
 fn column<T: dfe_clickhouse::native::FromColumn>(
     blocks: &[DecodedBlock],
@@ -655,6 +718,91 @@ impl ClickHouseQueryClient {
             columns,
             comment,
         })
+    }
+
+    /// The columns and COMMENT of every one of `tables` that exists, in one
+    /// query on `system.columns` and one on `system.tables`.
+    pub async fn fetch_table_schemas(&self, tables: &[String]) -> Result<Vec<TableSchema>> {
+        let wanted: Vec<String> = tables
+            .iter()
+            .map(|table| {
+                let (db, tbl) = parse_db_table(table, &self.database);
+                format!("({}, {})", escape_string(db), escape_string(tbl))
+            })
+            .collect();
+        let wanted = wanted.join(", ");
+        let columns = format!(
+            "SELECT database, table, name, type, position, default_kind, default_expression, \
+             comment, is_in_primary_key, is_in_sorting_key \
+             FROM system.columns \
+             WHERE (database, table) IN ({wanted}) \
+             ORDER BY database, table, position"
+        );
+        let comments = format!(
+            "SELECT database, name, comment FROM system.tables \
+             WHERE (database, name) IN ({wanted})"
+        );
+        let failed = |e: String| ClickHouseError::Schema(format!("Failed to fetch schemas: {e}"));
+
+        let (columns, comments): (Vec<ListedColumn>, Vec<ListedComment>) = match &self.ch_client {
+            ChClient::Http(client) => (
+                self.read_bound
+                    .run(client.query(&columns).fetch_all())
+                    .await
+                    .map_err(|e| failed(super::error::error_text(&e)))?,
+                self.read_bound
+                    .run(client.query(&comments).fetch_all())
+                    .await
+                    .map_err(|e| failed(super::error::error_text(&e)))?,
+            ),
+            ChClient::Native(client) => (
+                self.native_blocks(client, &columns)
+                    .await
+                    .and_then(|blocks| listed_columns(&blocks).map_err(|e| e.to_string()))
+                    .map_err(failed)?,
+                self.native_blocks(client, &comments)
+                    .await
+                    .and_then(|blocks| listed_comments(&blocks).map_err(|e| e.to_string()))
+                    .map_err(failed)?,
+            ),
+        };
+
+        let comments: FxHashMap<(String, String), String> = comments
+            .into_iter()
+            .map(|row| ((row.database, row.name), row.comment))
+            .collect();
+        let mut schemas: Vec<TableSchema> = Vec::new();
+        for row in columns {
+            let column = ColumnInfo {
+                parsed_type: ParsedType::parse(&row.r#type),
+                name: row.name,
+                type_name: row.r#type,
+                position: row.position,
+                default_kind: row.default_kind,
+                default_expression: row.default_expression,
+                comment: row.comment,
+                is_in_primary_key: row.is_in_primary_key != 0,
+                is_in_sorting_key: row.is_in_sorting_key != 0,
+            };
+            match schemas.last_mut() {
+                Some(last) if last.database == row.database && last.table == row.table => {
+                    last.columns.push(column);
+                }
+                _ => {
+                    let comment = comments
+                        .get(&(row.database.clone(), row.table.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    schemas.push(TableSchema {
+                        database: row.database,
+                        table: row.table,
+                        columns: vec![column],
+                        comment,
+                    });
+                }
+            }
+        }
+        Ok(schemas)
     }
 
     /// Fetch a table's COMMENT string from system.tables.

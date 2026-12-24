@@ -6,9 +6,9 @@
 //! Routing happens PRE-flattening using dot notation for nested field access.
 //! The table is the one a pinned topic names, else the first `table_fields`
 //! entry carrying a value (default: `_source`), else the source the topic
-//! names, else `default_table`. Once dfe-engine has sent `table_schemas`, a
-//! table no deployed source owns is `default_table` too, and before then so is
-//! a name that is not a plain ClickHouse identifier. The database is
+//! names, else `default_table`. In a config with
+//! `table_schema_versions`, a table no deployed source owns is `default_table`
+//! too, and so is any name that is not a plain ClickHouse identifier. The database is
 //! `default_db` unless `org_routes` lists the record's tenant.
 //! A null or empty routing value counts as absent. Every route reads the
 //! record the processor has already parsed.
@@ -115,9 +115,9 @@ pub struct Router {
     source_paths: Vec<String>,
     /// Table by topic, for topics whose records route by topic alone.
     pinned: FxHashMap<String, String>,
-    /// The tables a record may name once dfe-engine has sent `table_schemas`:
-    /// each `source_to_table`, `table_schemas` and `table_schema_versions`
-    /// table and the default. `None` before then, when any name routes.
+    /// The tables a record may name under a config with
+    /// `table_schema_versions`, from [`RoutingConfig::listed_tables`]. `None`
+    /// without it, when any name routes.
     listed: Option<FxHashSet<String>>,
 }
 
@@ -169,18 +169,12 @@ impl Router {
             .map(|r| (r.org_id.clone(), r.effective_database().to_string()))
             .collect();
 
-        // Only dfe-engine writes table_schemas, so with an empty map a loader
-        // configured by hand routes any name.
-        let listed: Option<FxHashSet<String>> = (!config.table_schemas.is_empty()).then(|| {
-            config
-                .source_to_table
-                .values()
-                .chain(config.table_schemas.keys())
-                .chain(config.table_schema_versions.keys())
-                .chain(std::iter::once(&config.default_table))
-                .cloned()
-                .collect()
-        });
+        // Only dfe-engine writes table_schema_versions, so without the key a
+        // loader configured by hand routes any name.
+        let listed: Option<FxHashSet<String>> = config
+            .table_schema_versions
+            .is_some()
+            .then(|| config.listed_tables().map(str::to_string).collect());
 
         let mut source_paths: Vec<String> = vec![SOURCE_FIELD.to_string()];
         for path in metadata.source_fields.iter().chain(&config.table_fields) {
@@ -1188,12 +1182,6 @@ mod tests {
     fn a_record_names_only_a_table_a_deployed_source_owns() {
         use serde_json::json;
 
-        let column = crate::config::TableColumn {
-            name: "host".to_string(),
-            ty: "String".to_string(),
-            default_kind: String::new(),
-            comment: String::new(),
-        };
         let mut config = RoutingConfig {
             org_routes: vec![org("acme", None)],
             ..RoutingConfig::default()
@@ -1203,10 +1191,11 @@ mod tests {
                 .source_to_table
                 .insert(source.to_string(), table.to_string());
         }
-        config.table_schemas.insert("fw".to_string(), vec![column]);
-        config
-            .table_schema_versions
-            .insert("winlog".to_string(), "1.0.0".to_string());
+        config.table_schema_versions = Some(
+            [("fw", "1.0.0"), ("winlog", "1.0.0")]
+                .map(|(table, version)| (table.to_string(), version.to_string()))
+                .into(),
+        );
         let pinned = ["dfe_loader_dlq".to_string()];
         let router = Router::new(&config).with_pinned_topics(&pinned, "dlq");
         // (record, topic, expected route)
@@ -1281,16 +1270,19 @@ mod tests {
             );
         }
 
-        // A loader configured by hand, with no table_schemas, routes any name.
-        config.table_schemas.clear();
-        assert_eq!(
-            Router::new(&config)
-                .route_value_on_topic(&json!({"_source": "repository"}), "auth_land"),
-            (
-                RouteResult::Table("dfe.repository".to_string()),
-                TableChoice::Named
-            )
-        );
+        // An engine-written config with nothing deployed still routes to listed
+        // tables alone, and a hand-written one routes any name.
+        for (versions, table, choice) in [
+            (Some(Default::default()), "dfe.main", TableChoice::Unlisted),
+            (None, "dfe.repository", TableChoice::Named),
+        ] {
+            config.table_schema_versions = versions;
+            assert_eq!(
+                Router::new(&config)
+                    .route_value_on_topic(&json!({"_source": "repository"}), "auth_land"),
+                (RouteResult::Table(table.to_string()), choice)
+            );
+        }
     }
 
     #[test]
