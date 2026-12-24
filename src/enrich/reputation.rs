@@ -336,10 +336,9 @@ impl ReputationEnricher {
         let mut entries = Vec::new();
 
         for line in content.lines() {
-            let line = line.trim();
-
-            // Skip empty lines and comments
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            // A comment may follow the entry, as Spamhaus DROP writes it.
+            let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+            if line.is_empty() {
                 continue;
             }
 
@@ -1086,5 +1085,30 @@ hello world
         // IPv6 should NOT match a /0 IPv4 prefix
         let result = enricher.lookup("2001:db8::1").unwrap();
         assert!(!result.is_residential);
+    }
+
+    /// The line format of Spamhaus DROP, `network ; reference`.
+    #[test]
+    fn a_line_with_a_trailing_comment_loads_its_entry() {
+        let mut enricher = ReputationEnricher::new();
+        let content = "; Spamhaus DROP List\n\
+                       192.0.2.0/24 ; SBL1\n\
+                       198.51.100.7 # one host\n\
+                       2001:db8::/32 ; SBL2\n";
+        let loaded = enricher.load_plain_list(content, ThreatType::Blocklist, ThreatSource::Custom);
+
+        assert_eq!(loaded, 3);
+        for ip in ["192.0.2.9", "198.51.100.7", "2001:db8::1"] {
+            assert!(
+                enricher.lookup(ip).expect("an address").is_malicious,
+                "{ip}"
+            );
+        }
+        assert!(
+            !enricher
+                .lookup("203.0.113.1")
+                .expect("an address")
+                .is_malicious
+        );
     }
 }
