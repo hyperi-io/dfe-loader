@@ -210,8 +210,6 @@ properties:
       org_routes: []
       external_topics: []
       source_to_table: {}
-      table_schema_versions: {}
-      table_schemas: {}
       topic_suffixes:
       - _land
       - _load
@@ -1125,19 +1123,20 @@ $defs:
       pending_max_per_table:
         description: |-
           Max messages buffered per table while waiting for schema resolution.
-          On Kafka, the cap starts once the table's first schema fetch answers,
-          and past it messages route to DLQ with a security event. Until then
-          they use free space under `pending_max_total`. On gRPC, a table at this cap stops
-          intake until its schema resolves.
+          A table at this cap stops intake until its schema resolves: on Kafka by
+          pausing the assigned partitions, which needs `self_regulation.enabled`.
+          With self-regulation off, Kafka takes the cap once the table's first
+          schema fetch answers, and past it messages route to DLQ with a security
+          event.
         type: integer
         format: uint
         minimum: 0
         default: 1000
       pending_max_total:
         description: |-
-          Max messages buffered across all tables.
-          On Kafka, hitting this cap evicts the oldest entry FIFO across tables.
-          On gRPC it stops intake until the buffer drains.
+          Max messages buffered across all tables. At this cap intake stops until
+          the buffer drains, except on Kafka with `self_regulation.enabled` off,
+          where the oldest entry across tables is evicted to the DLQ.
         type: integer
         format: uint
         minimum: 0
@@ -1645,22 +1644,15 @@ $defs:
         description: |-
           Schema version of each table, keyed by table name. A reload that changes
           a table's version re-reads its columns and column directives.
-        type: object
+
+          The key being present, even as `{}`, says dfe-engine wrote the config:
+          a record then routes only to a table a deployed source owns, and each
+          listed table's columns are read before the first receive.
+        type:
+        - object
+        - "null"
         additionalProperties:
           type: string
-        default: {}
-      table_schemas:
-        description: |-
-          Each deployed table's columns as its deploy created them, keyed by table
-          name. A listed table in `default_db` takes records from the first one, with
-          no wait on a schema read. `ClickHouse`'s own answer, read beside it,
-          replaces them.
-        type: object
-        additionalProperties:
-          type: array
-          items:
-            $ref: "#/$defs/TableColumn"
-        default: {}
       topic_suffixes:
         description: |-
           Topic suffixes to strip when deriving _source from Kafka topic name
@@ -1770,24 +1762,6 @@ $defs:
           type: string
         default: null
     additionalProperties: false
-  TableColumn:
-    description: One column of a deployed table, as `system.columns` lists it.
-    type: object
-    properties:
-      name:
-        type: string
-      type:
-        description: The `ClickHouse` type, for example `LowCardinality(String)`.
-        type: string
-      default_kind:
-        description: "`DEFAULT`, `MATERIALIZED` or `ALIAS`, empty for a column with no default."
-        type: string
-      comment:
-        description: The column comment, which carries its directives.
-        type: string
-    required:
-    - name
-    - type
   DlqConfig:
     type: object
     properties:

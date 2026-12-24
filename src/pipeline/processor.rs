@@ -1137,15 +1137,8 @@ mod tests {
     fn a_record_naming_a_table_no_source_owns_lands_in_the_default_table() {
         let mut config = Config::default();
         config.routing.table_fields = vec!["_source".to_string()];
-        config.routing.table_schemas.insert(
-            "fw".to_string(),
-            vec![crate::config::TableColumn {
-                name: "host".to_string(),
-                ty: "String".to_string(),
-                default_kind: String::new(),
-                comment: String::new(),
-            }],
-        );
+        config.routing.table_schema_versions =
+            Some([("fw".to_string(), "1.0.0".to_string())].into());
         let harness = TestHarness::with_config(config);
         let proc = harness.processor();
         // (source, table landed in, fallback counted under)

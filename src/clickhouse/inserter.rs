@@ -856,7 +856,7 @@ impl Inserter {
         }
 
         // Escaped because the table can come from a record's `_source`, held to
-        // the deployed tables only once dfe-engine has sent `routing.table_schemas`.
+        // the deployed tables only in a config with `routing.table_schema_versions`.
         let sql = format!(
             "INSERT INTO {}.{} FORMAT JSONEachRow",
             escape_identifier(db),

@@ -141,13 +141,12 @@ pub struct RoutingConfig {
 
     /// Schema version of each table, keyed by table name. A reload that changes
     /// a table's version re-reads its columns and column directives.
-    pub table_schema_versions: HashMap<String, String>,
-
-    /// Each deployed table's columns as its deploy created them, keyed by table
-    /// name. A listed table in `default_db` takes records from the first one, with
-    /// no wait on a schema read. `ClickHouse`'s own answer, read beside it,
-    /// replaces them.
-    pub table_schemas: HashMap<String, Vec<TableColumn>>,
+    ///
+    /// The key being present, even as `{}`, says dfe-engine wrote the config:
+    /// a record then routes only to a table a deployed source owns, and each
+    /// listed table's columns are read before the first receive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_schema_versions: Option<HashMap<String, String>>,
 
     /// Topic suffixes to strip when deriving _source from Kafka topic name
     /// Example: topic "`auth_land`" with suffix "_land" → _source = "auth"
@@ -157,23 +156,20 @@ pub struct RoutingConfig {
     pub dlq: DlqConfig,
 }
 
-/// One column of a deployed table, as `system.columns` lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct TableColumn {
-    pub name: String,
-    /// The `ClickHouse` type, for example `LowCardinality(String)`.
-    #[serde(rename = "type")]
-    pub ty: String,
-    /// `DEFAULT`, `MATERIALIZED` or `ALIAS`, empty for a column with no default.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub default_kind: String,
-    /// The column comment, which carries its directives.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub comment: String,
-}
-
 /// The tenant a record with no org of its own lands in, the same in every DFE component.
 pub const DEFAULT_ORG_ID: &str = "default";
+
+impl RoutingConfig {
+    /// The tables the config names: each `source_to_table` target, each table
+    /// with a schema version and the default table.
+    pub fn listed_tables(&self) -> impl Iterator<Item = &str> {
+        self.source_to_table
+            .values()
+            .chain(self.table_schema_versions.iter().flat_map(HashMap::keys))
+            .chain(std::iter::once(&self.default_table))
+            .map(String::as_str)
+    }
+}
 
 impl Default for RoutingConfig {
     fn default() -> Self {
@@ -188,8 +184,7 @@ impl Default for RoutingConfig {
             org_routes: vec![],
             external_topics: vec![],
             source_to_table: HashMap::new(),
-            table_schema_versions: HashMap::new(),
-            table_schemas: HashMap::new(),
+            table_schema_versions: None,
             topic_suffixes: vec!["_land".to_string(), "_load".to_string()],
             dlq: DlqConfig::default(),
         }
@@ -1290,14 +1285,15 @@ pub struct SchemaConfig {
     /// fetches each table once.
     pub pre_warm_retry_secs: u64,
     /// Max messages buffered per table while waiting for schema resolution.
-    /// On Kafka, the cap starts once the table's first schema fetch answers,
-    /// and past it messages route to DLQ with a security event. Until then
-    /// they use free space under `pending_max_total`. On gRPC, a table at this cap stops
-    /// intake until its schema resolves.
+    /// A table at this cap stops intake until its schema resolves: on Kafka by
+    /// pausing the assigned partitions, which needs `self_regulation.enabled`.
+    /// With self-regulation off, Kafka takes the cap once the table's first
+    /// schema fetch answers, and past it messages route to DLQ with a security
+    /// event.
     pub pending_max_per_table: usize,
-    /// Max messages buffered across all tables.
-    /// On Kafka, hitting this cap evicts the oldest entry FIFO across tables.
-    /// On gRPC it stops intake until the buffer drains.
+    /// Max messages buffered across all tables. At this cap intake stops until
+    /// the buffer drains, except on Kafka with `self_regulation.enabled` off,
+    /// where the oldest entry across tables is evicted to the DLQ.
     pub pending_max_total: usize,
     /// Max age of a pending message before it is routed to DLQ. On gRPC with
     /// no working DLQ, messages keep waiting for their schema instead.
