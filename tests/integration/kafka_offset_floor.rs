@@ -21,13 +21,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::common::containers::{
-    KAFKA_PORT, restart_clickhouse, start_clickhouse_on, stop_container,
+    KAFKA_PORT, restart_clickhouse, start_clickhouse_on, start_kafka_on, stop_container,
 };
 use dfe_loader::clickhouse::InsertFormat;
 use dfe_loader::config::{Config, SharedConfig};
 use dfe_loader::metrics::Metrics;
 use dfe_loader::pipeline::Orchestrator;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::admin::{
+    AdminClient, AdminOptions, AlterConfig, NewTopic, ResourceSpecifier, TopicReplication,
+};
+use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
@@ -852,6 +855,98 @@ async fn a_batch_whose_insert_failed_holds_the_commit_below_it_until_it_lands() 
     assert!(
         after >= Some(last + 1),
         "the watermark never moved past the held batch once it landed: {after:?}"
+    );
+}
+
+/// How long the broker refuses offset commits: past every try of one commit.
+const COMMITS_REFUSED: Duration = Duration::from_secs(15);
+
+/// The offsets topic's largest record: its default, and one no commit fits.
+const COMMITS_TAKEN: &str = "1048588";
+const COMMITS_TOO_BIG: &str = "1";
+
+/// Make the broker refuse or take offset commits. A commit is a record on the
+/// offsets topic, so a topic that takes none refuses every commit while records
+/// are still read.
+async fn set_offsets_record_limit(bootstrap: &str, bytes: &str) {
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", bootstrap)
+        .create()
+        .expect("admin client");
+    let config = AlterConfig::new(ResourceSpecifier::Topic("__consumer_offsets"))
+        .set("cleanup.policy", "compact")
+        .set("max.message.bytes", bytes);
+    for result in admin
+        .alter_configs(&[config], &AdminOptions::new())
+        .await
+        .expect("alter the offsets topic")
+    {
+        result.expect("offsets topic config");
+    }
+}
+
+/// A commit the broker refuses on every try stays owed: once the broker takes
+/// commits again the watermark reaches the rows written, with no new record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_commit_is_sent_again_with_no_new_record() {
+    let infra = TestInfrastructure::new(test_name!(), true, false).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    // A broker of its own: refusing commits there would refuse every test's.
+    let port = free_port();
+    let _kafka = start_kafka_on(test_name!(), port).await;
+    let bootstrap = format!("127.0.0.1:{port}");
+    wait_for_broker(&bootstrap).await;
+    let direct = query_client(&clickhouse);
+
+    let landing = unique_table_name("kafka_owed_landing");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{landing} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+    let topic = format!("owed-{landing}");
+    let group = format!("dfe-{landing}");
+    ensure_topic(&bootstrap, &topic).await;
+
+    let config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &landing);
+    let (shutdown, loader) = start_loader(config);
+    let producer = make_producer(&bootstrap);
+    wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
+    let before = wait_committed(&bootstrap, &group, &topic, 1).await;
+
+    set_offsets_record_limit(&bootstrap, COMMITS_TOO_BIG).await;
+    let sent: BTreeSet<u64> = (1..=20).collect();
+    let mut last = 0;
+    for id in &sent {
+        last = produce(&producer, &topic, &format!(r#"{{"id":{id}}}"#)).await;
+    }
+    let landed = wait_landed(&clickhouse, &landing, &sent, BUDGET).await;
+    tokio::time::sleep(COMMITS_REFUSED).await;
+    let while_refused = committed_offset(&bootstrap, &group, &topic).await;
+
+    set_offsets_record_limit(&bootstrap, COMMITS_TAKEN).await;
+    let after = wait_committed(&bootstrap, &group, &topic, last + 1).await;
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{landing}"))
+        .await;
+
+    assert!(
+        sent.is_subset(&landed),
+        "the records never landed: {landed:?}"
+    );
+    assert_eq!(before, Some(1), "the first record was not committed");
+    assert_eq!(
+        while_refused, before,
+        "the broker took a commit, so this run checked nothing"
+    );
+    assert_eq!(
+        after,
+        Some(last + 1),
+        "the rows are written and their commit was dropped"
     );
 }
 
