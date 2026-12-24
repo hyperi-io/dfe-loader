@@ -3054,9 +3054,14 @@ async fn warm_tables_once(
     results: &mpsc::Sender<TableResolutionResult>,
     default_table: &str,
 ) -> Vec<(String, bool)> {
-    use futures::future::join_all;
+    use futures::StreamExt as _;
 
-    let resolved = join_all(tables.into_iter().map(|table| resolve_table(client, table))).await;
+    // Each resolution is a query against ClickHouse, so a long table list is not sent at once.
+    let resolved: Vec<_> = futures::stream::iter(tables)
+        .map(|table| resolve_table(client, table))
+        .buffered(MAX_CONCURRENT_RESOLUTIONS)
+        .collect()
+        .await;
     let mut out = Vec::with_capacity(resolved.len());
     for (result, fault) in resolved {
         let table = result.table.clone();
