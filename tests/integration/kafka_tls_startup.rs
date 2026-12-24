@@ -30,7 +30,7 @@ use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use scalo::transport::kafka::test_support::{SCRAM_USER, TlsBroker, scram_password};
 
-use super::grpc_outage::{clickhouse_address, free_port, query_client, wait_landed};
+use super::grpc_outage::{clickhouse_address, query_client, wait_landed};
 use crate::common::containers::SUITE;
 use crate::common::containers::TestInfrastructure;
 use crate::common::{has_docker, require_docker_in_ci, unique_table_name};
@@ -275,20 +275,23 @@ fn config_file(shared: &Shared, row: &Row, table: &str, topic: &str) -> String {
 struct LoaderProcess(std::process::Child);
 
 impl LoaderProcess {
+    /// Wait for the binary to exit.
+    async fn exited(&mut self) -> std::process::ExitStatus {
+        loop {
+            if let Ok(Some(status)) = self.0.try_wait() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Send SIGTERM, the signal Kubernetes stops a pod with, and wait up to
     /// `within` for the exit.
     async fn terminate(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &self.0.id().to_string()])
             .status();
-        let deadline = tokio::time::Instant::now() + within;
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(status)) = self.0.try_wait() {
-                return Some(status);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        None
+        tokio::time::timeout(within, self.exited()).await.ok()
     }
 }
 
@@ -322,8 +325,9 @@ async fn run_row(shared: Arc<Shared>, row: &'static Row) -> Result<String, Strin
     command
         .arg("--config")
         .arg(&config_path)
+        // Nothing here scrapes the loader, so the kernel picks the port as it binds.
         .arg("--metrics-addr")
-        .arg(format!("127.0.0.1:{}", free_port()))
+        .arg("127.0.0.1:0")
         // An empty directory, so no `.env` reaches the binary.
         .current_dir(dir.path())
         // scalo refuses a Kafka TLS client without the OpenSSL floor file, which the image sets.
@@ -358,7 +362,16 @@ async fn run_row(shared: Arc<Shared>, row: &'static Row) -> Result<String, Strin
     } else {
         LAND_WITHIN
     };
-    let landed = wait_landed(&shared.clickhouse, &table, &want, budget).await;
+    // A loader that exits by itself fails every row, a refused one included.
+    let landed = tokio::select! {
+        landed = wait_landed(&shared.clickhouse, &table, &want, budget) => landed,
+        status = loader.exited() => {
+            let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            return Err(format!(
+                "the loader exited by itself ({status}). Loader log:\n{log_text}"
+            ));
+        }
+    };
     let exit = loader.terminate(Duration::from_secs(30)).await;
     let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
 

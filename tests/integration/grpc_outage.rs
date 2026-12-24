@@ -104,11 +104,11 @@ const PENDING_PUSHED: u64 = 2_500;
 /// listener's queue holds.
 const PENDING_SENDERS: usize = 5;
 
-/// Ports a test binds on the host: below the kernel's ephemeral range, where an
-/// outgoing connection could take a port between the pick and the bind, and
-/// above `ClickHouse`'s native ports 9000 and 9440, which the loader refuses on
-/// the http transport, so a proxy handed one stops the loader at startup.
-const TEST_PORTS: std::ops::Range<u16> = 10_000..11_240;
+/// Ports a test binds on the host: below an ephemeral range starting as low as
+/// 10240, so no outgoing connection takes one between the pick and the bind, and
+/// clear of `ClickHouse`'s native ports 9000 and 9440, which the loader refuses
+/// on the http transport.
+const TEST_PORTS: std::ops::Range<u16> = 5_000..6_240;
 
 /// One marker socket per port this process has handed out, held until it exits.
 static HANDED_OUT: Mutex<Vec<std::net::TcpListener>> = Mutex::new(Vec::new());
@@ -145,9 +145,24 @@ fn a_port_is_handed_out_once() {
     assert_ne!(free_port(), free_port());
 }
 
-/// The loader accepts every port the tests can hand a proxy as an http host.
+/// The loader accepts every test port as an http host, and the kernel hands none
+/// of them to an outgoing connection.
 #[test]
-fn every_test_port_is_a_valid_http_host() {
+fn every_test_port_is_safe_to_bind_and_to_configure() {
+    #[cfg(target_os = "linux")]
+    {
+        let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .expect("the ephemeral port range");
+        let first: u16 = range
+            .split_whitespace()
+            .next()
+            .and_then(|port| port.parse().ok())
+            .expect("the first ephemeral port");
+        assert!(
+            TEST_PORTS.end <= first,
+            "TEST_PORTS {TEST_PORTS:?} overlaps the ephemeral range, which starts at {first}"
+        );
+    }
     for port in TEST_PORTS {
         let config = ClickHouseConfig {
             hosts: vec![format!("127.0.0.1:{port}")],
