@@ -37,6 +37,8 @@ pub mod bench_internals {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use scalo::worker::AdaptiveWorkerPool;
+
     use crate::clickhouse::{SchemaCache, SharedSchemaCache, TableSchema};
     use crate::column_meta::{ColumnDirectivesConfig, ColumnMetaCache};
     use crate::config::Config;
@@ -124,6 +126,20 @@ pub mod bench_internals {
         /// One message through parse, route, extract and capture, as the event
         /// loop's parallel phase runs it.
         pub fn process(&self, msg: &KafkaMessage) -> crate::Result<ProcessedMessage> {
+            self.processor().process(msg)
+        }
+
+        /// A batch through the same stages on `pool`, as the event loop runs it.
+        pub fn process_batch(
+            &self,
+            pool: &AdaptiveWorkerPool,
+            batch: &[KafkaMessage],
+        ) -> Vec<crate::Result<ProcessedMessage>> {
+            let processor = self.processor();
+            pool.process_batch(batch, |msg| processor.process(msg))
+        }
+
+        fn processor(&self) -> MessageProcessor<'_> {
             MessageProcessor {
                 config: &self.config,
                 router: &self.stages.router,
@@ -140,7 +156,6 @@ pub mod bench_internals {
                 absent_tables: &self.absent_tables,
                 default_table: &self.stages.default_table,
             }
-            .process(msg)
         }
     }
 }

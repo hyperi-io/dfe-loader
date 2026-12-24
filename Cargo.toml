@@ -164,6 +164,11 @@ name = "grippo_rows"
 harness = false
 
 [[bench]]
+name = "contention"
+harness = false
+required-features = ["jemalloc", "bench-internals"]
+
+[[bench]]
 name = "instr"
 path = "benches/instr/main.rs"
 harness = false
