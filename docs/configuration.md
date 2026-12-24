@@ -143,7 +143,7 @@ batch_processing:
       value: test
 ```
 
-`drop_field_missing` drops the record: it is not dead-lettered and no metric counts it. `dlq_field_value` sends it to the DLQ.
+`drop_field_missing` drops the record: it is not dead-lettered and no metric counts the drop. `dlq_field_value` sends it to the DLQ.
 
 ### Field mapping
 
