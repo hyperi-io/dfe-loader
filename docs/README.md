@@ -16,7 +16,7 @@ Loads records from Kafka or a gRPC push into ClickHouse. Point it at a topic, gi
 
 | You give it | It handles | You don't write |
 |-------------|------------|-----------------|
-| A Kafka topic or a gRPC push | JSON parse (sonic-rs, SIMD), the payload kept once as `Arc<[u8]>`, anything not JSON dead-lettered | A consumer, a parser, an input gate |
+| A Kafka topic or a gRPC push | JSON parse (sonic-rs, SIMD), the payload kept once as reference-counted `Bytes`, anything not JSON dead-lettered | A consumer, a parser, an input gate |
 | The routing fields (`table_fields`, `org_routes`) | Pre-flatten routing to `db.table`, dot-notation nested access, the default table on a miss | A router, a dispatch table |
 | A ClickHouse table | Schema reflected from `system.columns`, fields promoted to typed columns, the rest kept in `_json` | A schema mapping, an ORM, a migration |
 | `insert_format` (default RowBinary) | Dynamic `Map<String,Value>` -> RowBinary over HTTP, or Native blocks over the native protocol, with a JSONEachRow fallback over HTTP | A serialiser, a type encoder, a wire format |
@@ -28,7 +28,7 @@ Loads records from Kafka or a gRPC push into ClickHouse. Point it at a topic, gi
 
 [architecture.md](architecture.md) has the loader's parts, its dependencies and the diagram of how a record flows through it.
 
-With `kafka.acknowledgements.enabled` (the default) Kafka offsets commit once per flush cycle, never past a row not yet placed. A pre-route filter, a dead letter no DLQ can hold and a revoked partition's rows are the exceptions, each counted, and [operations.md](operations.md) covers them.
+With `kafka.acknowledgements.enabled` (the default) Kafka offsets commit once per flush cycle, never past a row not yet placed. A pre-route filter drops a record on purpose, a dead letter no DLQ can hold is dropped and counted, and a revoked partition's rows are discarded and counted. See [pre-route filters](configuration.md#pre-route-filters) and [operations.md](operations.md).
 
 The docs, by area:
 
@@ -37,6 +37,7 @@ The docs, by area:
 | Architecture | [architecture.md](architecture.md) | The parts, the dependencies and why it is built this way |
 | Configuration | [configuration.md](configuration.md) | The cascade and the settings that change behaviour |
 | Operations | [operations.md](operations.md) | Running, config-check, metrics/top, hot-reload, DLQ |
+| Resources | [resources.md](resources.md) | CPU and memory requests, limits and measured peak |
 | Build features | [feature-flags.md](feature-flags.md) | Cargo features and the ClickHouse client crates |
 | Insert layer | [clickhouse/](clickhouse/) | RowBinary vs JSONEachRow, the dynamic insert, schema cache, type handling, TLS, DDL directives |
 | Hot path | [pipeline/](pipeline/) | Routing, extraction, enrichment, capture modes, buffering |

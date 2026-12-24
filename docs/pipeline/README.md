@@ -118,7 +118,7 @@ flowchart LR
 ## How it works
 
 1. A message carrying several records, a JSON array or newline-separated objects, splits into one message per record. Each keeps its topic, partition and offset, so a batch still commits as one unit.
-2. The pass parses each record once with sonic-rs and keeps the bytes as one reference-counted `Arc<[u8]>`. Anything not JSON is dead-lettered.
+2. The pass parses each record once with sonic-rs and keeps the bytes as one reference-counted `Bytes`. Anything not JSON is dead-lettered.
 3. Routing picks `db.table` from `routing.table_fields` before any flattening, and falls back to `routing.default_table`.
 4. The fields the table declares are promoted to typed columns. The rest stay in the payload, written as `_json` at serialise time.
 5. Enrichment adds flat GeoIP, reputation and risk columns to the row, never to `_json`.

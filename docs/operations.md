@@ -27,6 +27,9 @@ scalo). The default subcommand is `run`.
 | `metrics-manifest` | print the metric catalogue as JSON without starting the loader |
 | `config-schema` | write `config-schema.{json,yaml}` and `capability-catalog.{json,yaml}` (`--dir`, default `docs`) |
 | `generate-artefacts` | write the metrics manifest, the deployment contract and the container spec (`--output-dir`, default `docs`) |
+| `emit-dockerfile`, `emit-compose`, `emit-contract` | print the Dockerfile, Compose fragment or contract |
+| `bench-memory` | measure memory under the standard load |
+| `tls` | list the TLS profiles and the names an exception takes |
 
 Loader settings take `DFE_LOADER_*` environment variables: flat
 (`DFE_LOADER_CLICKHOUSE_HOSTS`) or nested on a double underscore
