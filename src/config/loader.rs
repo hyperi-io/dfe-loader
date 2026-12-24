@@ -2795,6 +2795,33 @@ logging:
         );
     }
 
+    /// A reputation lookup is not cached, so neither the schema nor the chart defaults offer a
+    /// capacity, and a config still naming one loads like any other unknown key.
+    #[test]
+    fn reputation_offers_no_cache_capacity() {
+        let contract = Config::deployment_contract();
+        let defaults = contract
+            .default_config
+            .expect("contract carries the defaults");
+        assert!(
+            defaults["enrichment"]["reputation"]
+                .get("cache_capacity")
+                .is_none(),
+            "the chart defaults still offer it: {}",
+            defaults["enrichment"]["reputation"]
+        );
+        let schema = contract.config_schema.expect("contract carries the schema");
+        let properties = &schema["$defs"]["ReputationEnrichmentConfig"]["properties"];
+        assert!(properties.is_object(), "the schema lost the section");
+        assert!(properties.get("cache_capacity").is_none(), "{properties}");
+
+        let yaml = "enrichment:\n  reputation:\n    cache_capacity: 5\n    enabled: true\n";
+        let config: Config =
+            scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config)
+                .expect("an unknown key is ignored");
+        assert!(config.enrichment.reputation.enabled);
+    }
+
     /// The sign that dfe-engine wrote a config is the key being there, so the
     /// load cascade keeps `{}` apart from no key.
     #[test]

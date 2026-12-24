@@ -19,14 +19,82 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dfe_loader::config::CaptureMode;
+use dfe_loader::metrics::Metrics;
 use dfe_loader::pipeline::Orchestrator;
+use scalo::metrics::MetricsManager;
+use scalo::worker::BatchEngine;
+use scalo::worker::engine::{BatchProcessingConfig, PreRouteFilterConfig};
 
 use super::grpc_outage::{
-    clickhouse_address, free_port, grpc_loader, push_ids, query_client, start, wait_landed,
+    clickhouse_address, counter_value, free_port, grpc_loader, push_ids, query_client, start,
+    wait_landed,
 };
 use crate::common::containers::TestInfrastructure;
 use crate::common::unique_table_name;
 use crate::test_name;
+
+/// A record a pre-route filter drops is counted, and the kept ones land.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_route_drop_is_counted() {
+    let infra = TestInfrastructure::new(test_name!(), true, false).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let direct = query_client(&clickhouse);
+    let table = unique_table_name("pre_route_drop");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{table} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+
+    let engine = BatchEngine::new(BatchProcessingConfig {
+        routing_field: Some("keep".to_string()),
+        pre_route_filters: vec![PreRouteFilterConfig::DropFieldMissing {
+            field: "keep".to_string(),
+        }],
+        ..BatchProcessingConfig::default()
+    });
+    let manager = MetricsManager::new("loader_it");
+    let listen_port = free_port();
+    let orchestrator = Orchestrator::with_metrics(
+        grpc_loader(listen_port, clickhouse.clone(), &table),
+        Metrics::new(&manager),
+    )
+    .with_batch_engine(Arc::new(engine));
+    let (shutdown, loader, client) = start(orchestrator, listen_port).await;
+
+    // Even ids lack the field the filter requires, odd ids carry it.
+    let until = tokio::time::Instant::now() + BUDGET;
+    let (accepted, _) = push_ids(&client, 0..RECORDS, until, |id| {
+        if id % 2 == 0 {
+            format!(r#"{{"id":{id}}}"#)
+        } else {
+            format!(r#"{{"id":{id},"keep":1}}"#)
+        }
+    })
+    .await;
+    let kept: BTreeSet<u64> = accepted.iter().copied().filter(|id| id % 2 == 1).collect();
+    let landed = wait_landed(&clickhouse, &table, &kept, BUDGET).await;
+    let dropped = counter_value(&manager, "records_filtered_total", "");
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+
+    assert_eq!(
+        accepted.len() as u64,
+        RECORDS,
+        "the listener refused records"
+    );
+    assert_eq!(landed, kept, "only the records with the field may land");
+    assert!(
+        (dropped - (RECORDS / 2) as f64).abs() < f64::EPSILON,
+        "records_filtered_total read {dropped} after {} records were dropped",
+        RECORDS / 2
+    );
+}
 
 /// Records pushed under each capture mode.
 const RECORDS: u64 = 20;

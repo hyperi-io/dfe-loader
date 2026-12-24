@@ -369,29 +369,14 @@ impl Default for EnrichmentConfig {
 }
 
 /// Reputation enrichment configuration
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ReputationEnrichmentConfig {
     /// Enable reputation lookups
     pub enabled: bool,
 
-    /// LRU cache capacity for lookup results
-    // Read by nothing: a lookup is one binary search, so no result is cached.
-    // The key stays for the single-app key round.
-    pub cache_capacity: usize,
-
     /// Load blocklists from local files (plain text, one IP or CIDR per line)
     pub blocklist_files: Vec<String>,
-}
-
-impl Default for ReputationEnrichmentConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            cache_capacity: 100_000,
-            blocklist_files: Vec::new(),
-        }
-    }
 }
 
 /// Risk scoring configuration. Every country list, weight, score and level band

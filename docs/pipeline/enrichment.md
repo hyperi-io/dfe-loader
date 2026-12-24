@@ -140,7 +140,7 @@ With `geoip.enabled` on, startup provisions the MMDB files through scalo's `geoi
 The credentials are redacted in logs and config dumps. Supply them through the secrets layer, never as literals.
 
 Enrichment runs after extraction and before buffering, on the promoted row. GeoIP
-lookups are cached, so a hot IP is resolved once and reused. A reputation lookup is a search of the loaded blocklists and is not cached, so `enrichment.reputation.cache_capacity` has no effect. Because the columns
+lookups are cached, so a hot IP is resolved once and reused. A reputation lookup is a search of the loaded blocklists and is not cached. Because the columns
 are flat and additive, a table opts in by declaring the enrichment
 columns in its schema -- an enriched value is written only where the target
 table has a column for it, the same promotion rule the rest of the pipeline

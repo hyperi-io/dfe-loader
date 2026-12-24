@@ -318,7 +318,6 @@
         ],
         "reputation": {
           "enabled": false,
-          "cache_capacity": 100000,
           "blocklist_files": []
         },
         "risk_scoring": {
@@ -2289,7 +2288,6 @@
           "$ref": "#/$defs/ReputationEnrichmentConfig",
           "default": {
             "enabled": false,
-            "cache_capacity": 100000,
             "blocklist_files": []
           }
         },
@@ -2421,13 +2419,6 @@
           "description": "Enable reputation lookups",
           "type": "boolean",
           "default": false
-        },
-        "cache_capacity": {
-          "description": "LRU cache capacity for lookup results",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "default": 100000
         },
         "blocklist_files": {
           "description": "Load blocklists from local files (plain text, one IP or CIDR per line)",

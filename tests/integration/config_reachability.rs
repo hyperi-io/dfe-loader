@@ -574,6 +574,71 @@ fn the_config_env_var_names_the_config_file() {
     );
 }
 
+/// `DFE_LOADER_METRICS_ADDRESS` moves the listener, with a file named or not, and
+/// `--metrics-addr` and `METRICS_ADDR` still win over it. `config-check` prints the
+/// address `run` binds.
+#[test]
+fn the_flat_metrics_address_reaches_the_listener() {
+    const FLAT: &str = "DFE_LOADER_METRICS_ADDRESS";
+    let _env = env_lock();
+    let work = tempfile::TempDir::new().expect("tempdir");
+    let file_dir = tempfile::TempDir::new().expect("tempdir");
+    let path = write_config(&file_dir, "metrics:\n  address: 127.0.0.1:9391\n");
+    let named = ["--config", path.as_str()];
+    let flag = [
+        "--config",
+        path.as_str(),
+        "--metrics-addr",
+        "127.0.0.1:9393",
+    ];
+
+    // (args, DFE_LOADER_CONFIG, extra env, bound address)
+    let flat = (FLAT, "127.0.0.1:9392");
+    let cases: [(&[&str], Option<&str>, &[(&str, &str)], &str); 8] = [
+        (&named, None, &[], "127.0.0.1:9391"),
+        (&named, None, &[flat], "127.0.0.1:9392"),
+        (&[], Some(path.as_str()), &[], "127.0.0.1:9391"),
+        (&[], Some(path.as_str()), &[flat], "127.0.0.1:9392"),
+        (&[], None, &[], "0.0.0.0:9090"),
+        (&[], None, &[flat], "127.0.0.1:9392"),
+        (&flag, None, &[flat], "127.0.0.1:9393"),
+        (
+            &named,
+            None,
+            &[flat, ("METRICS_ADDR", "127.0.0.1:9394")],
+            "127.0.0.1:9394",
+        ),
+    ];
+    for (args, config_env, env, expected) in cases {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-loader"));
+        command
+            .args(args)
+            .arg("config-check")
+            .current_dir(work.path())
+            .env_remove("DFE_LOADER_CONFIG")
+            .env_remove("METRICS_ADDR")
+            .env_remove(FLAT)
+            .envs(env.iter().copied());
+        if let Some(value) = config_env {
+            command.env("DFE_LOADER_CONFIG", value);
+        }
+        let out = command.output().expect("the binary runs");
+        let report = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "config-check failed:\n{report}");
+        // The reported line: the parsed struct the report also dumps holds the
+        // address whether or not the listener takes it.
+        let bound = report
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("metrics_addr"))
+            .unwrap_or_else(|| panic!("config-check reported no metrics_addr:\n{report}"));
+        assert_eq!(
+            bound.trim(),
+            expected,
+            "args {args:?}, config env {config_env:?}, env {env:?}"
+        );
+    }
+}
+
 /// The binary reads the `.env` in its working directory and no other.
 ///
 /// A `.env` in a parent directory belongs to whatever project sits above, so a
