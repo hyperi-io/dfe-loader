@@ -110,6 +110,12 @@ pub struct ColumnDirectivesConfig {
 // Cache
 // ============================================================================
 
+/// A generation no cache in this process has had.
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Thread-safe per-column directive cache merging config and DDL layers.
 ///
 /// Config layer is immutable after construction.
@@ -127,11 +133,12 @@ impl ColumnMetaCache {
         Self {
             config,
             ddl: RwLock::new(FxHashMap::default()),
-            ddl_version: AtomicU64::new(0),
+            ddl_version: AtomicU64::new(next_generation()),
         }
     }
 
-    /// Generation of the DDL layer, bumped by every `apply_ddl`.
+    /// Generation of the DDL layer, changed by every `apply_ddl` and never
+    /// shared with another cache.
     ///
     /// A caller caching work derived from directives compares this to know
     /// whether its derived state still matches the directives in force.
@@ -181,13 +188,13 @@ impl ColumnMetaCache {
         ddl.insert(table.to_string(), col_directives);
         // Bumped under the write lock so a reader that sees the new directives
         // never reads the old version and keeps stale derived state.
-        self.ddl_version.fetch_add(1, Ordering::Release);
+        self.ddl_version.store(next_generation(), Ordering::Release);
     }
 
     /// Drop a table's DDL layer, for a table that does not exist.
     pub fn forget(&self, table: &str) {
         if self.ddl.write().remove(table).is_some() {
-            self.ddl_version.fetch_add(1, Ordering::Release);
+            self.ddl_version.store(next_generation(), Ordering::Release);
         }
     }
 

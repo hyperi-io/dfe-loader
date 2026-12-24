@@ -110,9 +110,18 @@ impl BatchCoordinator<'_> {
         // once per message.
         let mut fallbacks: rustc_hash::FxHashMap<String, u64> = rustc_hash::FxHashMap::default();
 
+        // Records a source's topic routed, because they named no table: a
+        // producer defect that routing by topic would otherwise hide.
+        let mut by_topic: rustc_hash::FxHashMap<(&str, String), u64> =
+            rustc_hash::FxHashMap::default();
+
         for (msg, result) in messages.zip(results) {
             match result {
                 Ok(mut processed) => {
+                    if processed.routed_by_topic {
+                        let table = processed.table.clone();
+                        *by_topic.entry((&*msg.topic, table)).or_insert(0) += 1;
+                    }
                     if let Some(original) = processed.fell_back_from.take() {
                         *fallbacks.entry(original).or_insert(0) += 1;
                     }
@@ -185,6 +194,10 @@ impl BatchCoordinator<'_> {
             }
         }
 
+        for ((topic, table), records) in by_topic {
+            super::processor::log_routing_field_absent(topic, &table, records);
+        }
+
         if let Some(m) = self.metrics {
             for (table, n) in fallbacks {
                 m.record_unknown_table_fallback_n(&table, n);
@@ -242,6 +255,7 @@ mod tests {
     fn make_processed(table: &str) -> ProcessedMessage {
         ProcessedMessage {
             table: table.to_string(),
+            routed_by_topic: false,
             data: serde_json::Map::new(),
             raw_payload: None,
             kafka_offset: KafkaOffset {

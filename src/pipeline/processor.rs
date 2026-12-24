@@ -18,7 +18,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tracing::{debug, error, trace, warn};
 
-use crate::clickhouse::SharedSchemaCache;
+use crate::clickhouse::SchemaSnapshot;
 use crate::clickhouse::TableSchema;
 use crate::clickhouse::error::cut_text;
 use crate::column_meta::ColumnMetaCache;
@@ -26,7 +26,7 @@ use crate::config::{CaptureMode, Config};
 use crate::metrics::names;
 use crate::payload::{LeadingBytes, opens_json_document};
 use crate::routing::{RouteResult, Router, TableChoice, TenantReplaced};
-use crate::transform::extractor::NO_COLUMN_MATCHED;
+use crate::transform::extractor::{NO_COLUMN_MATCHED, PlanSnapshot};
 use crate::transform::{
     ComputedColumnCache, FieldMappingCache, HeaderExtractor, TableComputedColumns,
     TableFieldMapping, Transformer,
@@ -48,7 +48,9 @@ pub struct MessageProcessor<'a> {
     pub extractor: &'a HeaderExtractor,
     pub json_primary_mode: bool,
     pub enrichment: &'a EnrichmentPipeline,
-    pub schema_cache: &'a SharedSchemaCache,
+    /// The schema cache and extraction plans, taken once a batch.
+    pub schemas: SchemaSnapshot,
+    pub plans: PlanSnapshot,
     pub col_meta_cache: &'a ColumnMetaCache,
     pub field_mapping_cache: Option<&'a FieldMappingCache>,
     pub computed_column_cache: &'a ComputedColumnCache,
@@ -136,8 +138,8 @@ struct RoutingFieldWarn {
 ///
 /// The topic stays out of the metric labels for the same reason the table does
 /// above: on the gRPC transport it arrives in request metadata.
-fn log_routing_field_absent(topic: &str, table: &str) {
-    metrics::counter!(names::ROUTING_FIELD_ABSENT_TOTAL).increment(1);
+pub(crate) fn log_routing_field_absent(topic: &str, table: &str, count: u64) {
+    metrics::counter!(names::ROUTING_FIELD_ABSENT_TOTAL).increment(count);
 
     // Keyed by topic so a second broken source is not hidden by the first; the
     // subscribed topic set bounds the map.
@@ -147,7 +149,7 @@ fn log_routing_field_absent(topic: &str, table: &str) {
 
     let slot = Arc::clone(WARN.lock().entry(topic.to_string()).or_default());
     slot.records
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     if scalo::logger::log_debounced(&slot.last_logged_ms, 60_000) {
         let records = slot.records.swap(0, std::sync::atomic::Ordering::Relaxed);
         warn!(
@@ -291,12 +293,6 @@ impl MessageProcessor<'_> {
             }
         };
 
-        // A source's own topic carrying records that name no table is still a
-        // producer defect, and routing by topic is otherwise silent.
-        if choice == TableChoice::Topic {
-            log_routing_field_absent(&msg.topic, &routed);
-        }
-
         // An unknown source lands in the default table rather than the DLQ, and a
         // dead letter waits for its own. The emptiness check keeps the common
         // case free of a hash lookup.
@@ -324,7 +320,7 @@ impl MessageProcessor<'_> {
         // below would drop them, NULLing the renamed columns. legacy_flatten
         // still uses the transformer path.
         let extractor_schema = if self.json_primary_mode {
-            match self.schema_cache.get(&table) {
+            match self.schemas.get(&table) {
                 Some(schema) => Some(schema),
                 None => return Err(crate::Error::SchemaPending { table }),
             }
@@ -360,8 +356,9 @@ impl MessageProcessor<'_> {
             let promoted = self.extractor.extract_value(
                 value,
                 &table,
-                &schema,
+                schema,
                 self.col_meta_cache,
+                &self.plans,
                 Some(topic_source.as_str()),
                 mapping_inputs
                     .chain(computed_inputs)
@@ -377,7 +374,7 @@ impl MessageProcessor<'_> {
             if let Some(reason) = promoted.empty_reason
                 && !schema.columns.is_empty()
                 && !(reason == NO_COLUMN_MATCHED
-                    && capture_fills_row(&schema, capture_mode, raw_output))
+                    && capture_fills_row(schema, capture_mode, raw_output))
             {
                 log_header_pass_skipped(&table, reason);
                 return Err(crate::Error::Transform(format!(
@@ -530,6 +527,7 @@ impl MessageProcessor<'_> {
             raw_payload,
             kafka_offset,
             fell_back_from,
+            routed_by_topic: choice == TableChoice::Topic,
         })
     }
 }
@@ -624,7 +622,8 @@ mod tests {
                 extractor: &self.extractor,
                 json_primary_mode: false, // legacy path for unit tests (no schema)
                 enrichment: &self.enrichment,
-                schema_cache: &self.schema_cache,
+                schemas: self.schema_cache.snapshot(),
+                plans: self.extractor.plans(&self.col_meta_cache),
                 col_meta_cache: &self.col_meta_cache,
                 field_mapping_cache: None,
                 computed_column_cache: &self.computed_column_cache,
@@ -642,7 +641,8 @@ mod tests {
                 extractor: &self.extractor,
                 json_primary_mode: true,
                 enrichment: &self.enrichment,
-                schema_cache: &self.schema_cache,
+                schemas: self.schema_cache.snapshot(),
+                plans: self.extractor.plans(&self.col_meta_cache),
                 col_meta_cache: &self.col_meta_cache,
                 field_mapping_cache: None,
                 computed_column_cache: &self.computed_column_cache,
@@ -1196,12 +1196,14 @@ mod tests {
         // Routing by topic covers for the producer, so the count is what says
         // the producer stopped naming the table.
         let hits = counted("dfe_loader_routing_field_absent_total", || {
-            let processed = proc
-                .process(&harness.make_msg_on("elastic_load", &payload))
-                .expect("should succeed");
+            let msg = harness.make_msg_on("elastic_load", &payload);
+            let processed = proc.process(&msg).expect("should succeed");
             assert_eq!(processed.table, "dfe.elastic");
+            let msgs = [msg.clone_for_pending(), msg.clone_for_pending(), msg];
+            let results = msgs.iter().map(|m| proc.process(m)).collect();
+            harness.coordinate(results, &msgs);
         });
-        assert_eq!(hits, 1, "one record, one count");
+        assert_eq!(hits, 3, "three records in the batch, three counted");
     }
 
     #[test]
@@ -1213,10 +1215,10 @@ mod tests {
         let unnamed = serde_json::to_vec(&json!({"message": "no source here"})).expect("serialize");
 
         let hits = counted("dfe_loader_routing_field_absent_total", || {
-            let processed = proc
-                .process(&harness.make_msg_on("main_land", &unnamed))
-                .expect("should succeed");
+            let msg = harness.make_msg_on("main_land", &unnamed);
+            let processed = proc.process(&msg).expect("should succeed");
             assert_eq!(processed.table, "dfe.main");
+            harness.coordinate(vec![Ok(processed)], &[msg]);
         });
         assert_eq!(hits, 0, "ordinary landing traffic is not a producer defect");
     }
@@ -1230,10 +1232,10 @@ mod tests {
         let unnamed = serde_json::to_vec(&json!({"message": "no source here"})).expect("serialize");
 
         let hits = counted("dfe_loader_routing_field_absent_total", || {
-            let processed = proc
-                .process(&harness.make_msg_on("dfe.events", &unnamed))
-                .expect("should succeed");
+            let msg = harness.make_msg_on("dfe.events", &unnamed);
+            let processed = proc.process(&msg).expect("should succeed");
             assert_eq!(processed.table, "dfe.main");
+            harness.coordinate(vec![Ok(processed)], &[msg]);
         });
         assert_eq!(hits, 0);
     }
@@ -1245,10 +1247,10 @@ mod tests {
         let named = serde_json::to_vec(&json!({"_source": "elastic"})).expect("serialize");
 
         let hits = counted("dfe_loader_routing_field_absent_total", || {
-            let processed = proc
-                .process(&harness.make_msg_on("elastic_load", &named))
-                .expect("should succeed");
+            let msg = harness.make_msg_on("elastic_load", &named);
+            let processed = proc.process(&msg).expect("should succeed");
             assert_eq!(processed.table, "dfe.elastic");
+            harness.coordinate(vec![Ok(processed)], &[msg]);
         });
         assert_eq!(hits, 0, "the record named its own table");
     }

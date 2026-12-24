@@ -37,6 +37,8 @@ pub mod bench_internals {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use scalo::worker::AdaptiveWorkerPool;
+
     use crate::clickhouse::{SchemaCache, SharedSchemaCache, TableSchema};
     use crate::column_meta::{ColumnDirectivesConfig, ColumnMetaCache};
     use crate::config::Config;
@@ -124,6 +126,20 @@ pub mod bench_internals {
         /// One message through parse, route, extract and capture, as the event
         /// loop's parallel phase runs it.
         pub fn process(&self, msg: &KafkaMessage) -> crate::Result<ProcessedMessage> {
+            self.processor().process(msg)
+        }
+
+        /// A batch through the same stages on `pool`, as the event loop runs it.
+        pub fn process_batch(
+            &self,
+            pool: &AdaptiveWorkerPool,
+            batch: &[KafkaMessage],
+        ) -> Vec<crate::Result<ProcessedMessage>> {
+            let processor = self.processor();
+            pool.process_batch(batch, |msg| processor.process(msg))
+        }
+
+        fn processor(&self) -> MessageProcessor<'_> {
             MessageProcessor {
                 config: &self.config,
                 router: &self.stages.router,
@@ -131,7 +147,8 @@ pub mod bench_internals {
                 extractor: &self.stages.extractor,
                 json_primary_mode: self.json_primary_mode,
                 enrichment: &self.enrichment,
-                schema_cache: &self.schema_cache,
+                schemas: self.schema_cache.snapshot(),
+                plans: self.stages.extractor.plans(&self.col_meta_cache),
                 col_meta_cache: &self.col_meta_cache,
                 field_mapping_cache: None,
                 computed_column_cache: &self.computed_column_cache,
@@ -139,7 +156,6 @@ pub mod bench_internals {
                 absent_tables: &self.absent_tables,
                 default_table: &self.stages.default_table,
             }
-            .process(msg)
         }
     }
 }
