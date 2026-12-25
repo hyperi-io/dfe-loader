@@ -40,7 +40,7 @@ The coercions a source value gets on the way: a zoned timestamp lands at the ins
 Both client crates come from crates.io, with no `[patch]` and no git source. `Cargo.toml` holds the version ranges:
 
 ```toml
-clickhouse = { version = "...", features = ["lz4", "time", "rustls-tls", "rustls-tls-native-roots", "inserter"] }
+clickhouse = { version = "...", features = ["lz4", "rustls-tls", "rustls-tls-native-roots"] }
 dfe-clickhouse = { version = "...", default-features = false, features = ["ext", "tls", "dynamic"] }
 ```
 

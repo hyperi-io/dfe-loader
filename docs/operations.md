@@ -27,14 +27,15 @@ scalo). The default subcommand is `run`.
 | `metrics-manifest` | print the metric catalogue as JSON without starting the loader |
 | `config-schema` | write `config-schema.{json,yaml}` and `capability-catalog.{json,yaml}` (`--dir`, default `docs`) |
 | `generate-artefacts` | write the metrics manifest, the deployment contract and the container spec (`--output-dir`, default `docs`) |
-| `emit-dockerfile`, `emit-compose`, `emit-contract` | print the Dockerfile, Compose fragment or contract |
-| `bench-memory` | measure memory under the standard load |
-| `tls` | list the TLS profiles and the names an exception takes |
+| `emit-dockerfile`, `emit-compose`, `emit-contract` | print the Dockerfile, Compose fragment or contract. The fragment keeps the metrics port off the host |
+| `tls names` | list the TLS profiles and the names an exception takes |
 
 Loader settings take `DFE_LOADER_*` environment variables: flat
 (`DFE_LOADER_CLICKHOUSE_HOSTS`) or nested on a double underscore
 (`DFE_LOADER_CLICKHOUSE__PROTOCOL`). scalo's CLI flags alone have generic
-env names (`LOG_LEVEL`, `METRICS_ADDR`). See
+env names (`LOG_LEVEL`, `METRICS_ADDR`). `METRICS_ADDR` and
+`DFE_LOADER_METRICS_ADDRESS` work from the process environment only, because
+`./.env` is read after the metrics address is chosen. See
 [configuration.md](configuration.md).
 
 ## Check before you boot
@@ -78,7 +79,7 @@ Readiness ignores an outage, since flipping it would pull every loader out of it
 
 A roll starts the incoming pod as the old one still buffers rows, and the rebalance hands some of the old pod's partitions to the incoming one, which reads them again from the committed offset. Before every write the loader checks the lease each partition's rows were read under. A partition with an ended lease has its rows discarded -- from the buffers, the pending-schema buffer, the holds and the dead letters -- so the next owner alone writes them. Each discarded record counts in `transport_revoke_discarded_total{stage="buffer"}`.
 
-With `kafka.acknowledgements.enabled: false` offsets commit at receipt, so the buffered rows are their only copy and nothing is discarded.
+With `kafka.acknowledgements.enabled: false` offsets commit at receipt, so the buffered rows are their only copy and nothing is discarded. The loader stops polling while a batch waits for another attempt.
 
 ## DLQ
 
@@ -88,7 +89,9 @@ A JSON record nested deeper than 64 levels is dead-lettered as it arrives, befor
 
 A record with `_org_id` or `_source` more than once in its top-level object, counting a spelling that decodes to the key, such as one with a unicode escape for the underscore, is dead-lettered the same way on every pipeline mode, with the reason `payload carries the _org_id header key more than once`, and counted on `dfe_loader_duplicate_header_total`. JSON readers disagree on which of the two values wins, so the loader routes neither. A record with no `\` byte and at most one quoted spelling of each key goes through without a scan.
 
-One message may split into at most `memory limit / 4 / size of a record in memory` records, and never fewer than 200,000. At the chart's default 512 MiB limit that is about 790,000. dfe-receiver takes at most 100,000 events in one request and publishes each as its own message, and the transforms send one record a message, so no batch DFE makes reaches the cap. A message over it is dead-lettered as parts of at most 256 KiB, cut between records, and counted once on `dfe_loader_over_record_cap_total`. Each part is a message the loader accepts, and the reason names the cap, the record count and `part k of N`. Newline-separated parts join back to the original bytes, and the parts of a JSON array are arrays of their own. Its offset commits once the DLQ holds every part, so a retry can repeat parts. One record that alone is over 512 KiB is cut and marked `truncated`, as any dead letter that size is.
+One message may split into at most `memory guard limit / 4 / size of a record in memory` records, and never fewer than 200,000. The guard's limit is `memory.limit_bytes`, or 85% of the pod's limit when that is 0. At the chart's default 512 MiB pod limit that is about 790,000. dfe-receiver takes at most 100,000 events in one request and publishes each as its own message, and the transforms send one record a message, so no batch DFE makes reaches the cap.
+
+A message over it is dead-lettered as parts of up to 256 KiB, cut between records, and counted once on `dfe_loader_over_record_cap_total`. Each part is a message the loader accepts, and the reason names the cap, the record count and `part k of N`. Newline-separated parts join back to the original bytes, and the parts of a JSON array are arrays of their own. Its offset commits once the DLQ holds every part, so a retry can repeat parts, or at receipt with `kafka.acknowledgements.enabled: false`. A record over 256 KiB is a part of its own, and one over 512 KiB is cut and marked `truncated`, as any dead letter that size is.
 
 ## Memory pressure
 

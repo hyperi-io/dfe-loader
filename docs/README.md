@@ -37,7 +37,7 @@ The docs, by area:
 | Architecture | [architecture.md](architecture.md) | The parts, the dependencies and why it is built this way |
 | Configuration | [configuration.md](configuration.md) | The cascade and the settings that change behaviour |
 | Operations | [operations.md](operations.md) | Running, config-check, metrics/top, hot-reload, DLQ |
-| Resources | [resources.md](resources.md) | CPU and memory requests, limits and measured peak |
+| Resources | [resources.md](resources.md) | CPU and memory requests and limits |
 | Build features | [feature-flags.md](feature-flags.md) | Cargo features and the ClickHouse client crates |
 | Insert layer | [clickhouse/](clickhouse/) | RowBinary vs JSONEachRow, the dynamic insert, schema cache, type handling, TLS, DDL directives |
 | Hot path | [pipeline/](pipeline/) | Routing, extraction, enrichment, capture modes, buffering |

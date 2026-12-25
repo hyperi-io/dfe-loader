@@ -117,7 +117,7 @@ flowchart LR
 
 ## How it works
 
-1. A message carrying several records, a JSON array or newline-separated objects, splits into one message per record. Each keeps its topic, partition and offset, so a batch still commits as one unit.
+1. A message carrying several records, a JSON array or newline-separated objects, splits into one message per record. Each keeps its topic, partition and offset, so a batch still commits as one unit. A message over the [record cap](../operations.md#dlq) is dead-lettered in parts instead.
 2. The pass parses each record once with sonic-rs and keeps the bytes as one reference-counted `Bytes`. Anything not JSON is dead-lettered.
 3. Routing picks `db.table` from `routing.table_fields` before any flattening, and falls back to `routing.default_table`.
 4. The fields the table declares are promoted to typed columns. The rest stay in the payload, written as `_json` at serialise time.
@@ -128,7 +128,7 @@ flowchart LR
 
 ## Interfaces
 
-In: message bytes from the transport, with their topic, partition and offset. Out: per-table batches of typed rows for the ClickHouse insert layer, and dead letters for the DLQ. A record goes to the DLQ when it isn't JSON, is nested deeper than 64 levels, has `_org_id` or `_source` twice, or waits longer than `schema.pending_max_age_secs` for its table.
+In: message bytes from the transport, with their topic, partition and offset. Out: per-table batches of typed rows for the ClickHouse insert layer, and dead letters for the DLQ. A record goes to the DLQ when it isn't JSON, is nested deeper than 64 levels, has `_org_id` or `_source` twice, comes in a message over the record cap, or waits longer than `schema.pending_max_age_secs` for its table.
 
 ## Scaling and failure
 

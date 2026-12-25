@@ -147,7 +147,7 @@ batch_processing:
 
 ### Field mapping
 
-Off by default. With `field_mapping.enabled`, rules rename or copy a record's fields to column names after extraction, for the columns the table has. `builtin` loads a preset (`ecs`, `ocsf`, `cim`, `beats` or `none`, and any other name loads none), and `files` adds CSV, YAML or JSON rule files, a later file winning. A column's `@renamed` or `@source` directive beats both. `default_action` (`rename`) and `overrides.<column>.action` choose between `rename` and `copy`. A rule file that can't be loaded is logged, and the loader runs with no mapping.
+Off by default. With `field_mapping.enabled`, rules rename or copy a record's fields to column names after extraction, for the columns the table has. `builtin` loads a preset (`ecs`, `ocsf`, `cim`, `beats` or `none`, in any case, with `splunk` and `splunk_cim` read as `cim` and `beats_legacy` as `beats`, and any other name loads none), and `files` adds CSV, YAML or JSON rule files, a later file winning. A column's `@renamed` or `@source` directive beats both. `default_action` (`rename`) and `overrides.<column>.action` choose between `rename` and `copy`. A rule file that can't be loaded is logged, and the loader runs with no mapping.
 
 ### ClickHouse insert path
 

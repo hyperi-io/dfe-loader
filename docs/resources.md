@@ -1,7 +1,7 @@
 <!--
   Project:      dfe-loader
   File:         docs/resources.md
-  Purpose:      Memory and CPU target, limit and measured peak
+  Purpose:      Memory and CPU target and limit
   Language:     Markdown
 
   License:      BUSL-1.1
