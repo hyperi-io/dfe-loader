@@ -46,7 +46,7 @@ dfe-loader reads records off Kafka or a direct gRPC listener, works out which Cl
 
 | Stage | What happens |
 |-------|--------------|
-| Parse | JSON only. SIMD parse, payload kept as `Arc<[u8]>`. A record that is not JSON is dead-lettered |
+| Parse | JSON only. SIMD parse, payload kept as reference-counted `Bytes`. A record that is not JSON is dead-lettered |
 | Route | `db.table` from configured fields, resolved BEFORE flattening |
 | Promote | Schema read from `system.columns`, matching fields become typed columns, the rest stays in `_json` |
 | Enrich | Optional GeoIP, reputation and risk columns |
@@ -70,7 +70,7 @@ Environment overrides use the `DFE_LOADER` prefix in two forms, and the differen
 | `clickhouse.protocol` | `http` | `native` (9000, 9440 with TLS) works for `rowbinary` inserts |
 | `clickhouse.database` | `dfe` | The connection database, separate from `routing.default_db` |
 | `clickhouse.insert_format` | `rowbinary` | `jsoneachrow` is the fallback |
-| `clickhouse.tls.enabled` | unset | The ONLY honoured TLS key. Mount a private CA into the container trust store rather than naming cert files |
+| `clickhouse.tls.enabled` | unset | `true` turns TLS on. With no `clickhouse.tls` section it's on for ports 8443 and 9440 and `clickhouse.cloud` hosts. For a private CA see [docs/clickhouse/tls.md](docs/clickhouse/tls.md) |
 | `kafka.group` | `dfe-loader` | |
 | `routing.default_db` / `default_table` | `dfe` / `main` | Where a record lands when neither a routing field nor its topic names a table, or the table it names does not exist |
 | `buffer.flush_rows` / `flush_bytes` / `flush_age_secs` | `20000` / `67108864` (64 MiB) / `5` | Per-table flush triggers, each greater than 0 |
