@@ -107,6 +107,8 @@ The figure it checks is what the kernel charges the loader. That is the cgroup's
 
 `memory.current` counts reclaimable page cache as well, such as a file DLQ, so the brake can engage a little early. That is the safe direction.
 
+Rows in memory hold their parsed values until ClickHouse takes them. Once those values take a third of the guard's limit, every buffer is flushed and the loader parses no more until they are stored, so records received together can land in several inserts. Offsets are still committed and gRPC senders still answered only once their records are stored or dead-lettered.
+
 ## Scaling
 
 The contract's ScaledObject scales on CPU and has a disabled Kafka lag trigger, so raw consumer lag never scales the loader. In a DFE deployment, dfe-infra's values set the CPU target to 70% and add the scaling-pressure trigger (target 70, read through dfe-keda-shim). The cooldown is the contract's 300 s. The slim profile clears the pressure trigger, so slim scales on CPU alone. The engine's [KEDA scaling page](https://github.com/hyperi-io/dfe-engine/blob/main/docs/deployment/keda-scaling.md) covers the triggers for every app.

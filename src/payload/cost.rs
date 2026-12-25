@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
-//! What a record takes in memory once it is parsed, counted before it is.
+//! What a record takes in memory once it is parsed, counted before it is, and
+//! what its row still takes after.
 //!
 //! A record is held to a share of the memory limit by what it costs parsed, not
 //! by its length, and one past that share is refused before any parse.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::payload::depth::MAX_PARSE_DEPTH;
 
@@ -40,7 +41,41 @@ const fn rounded(bytes: u64) -> u64 {
 #[inline]
 #[must_use]
 pub fn costs_more_than(payload: &[u8], limit: u64) -> bool {
-    (payload.len() as u64).saturating_mul(MAX_PER_BYTE) > limit && parsed_cost(payload) > limit
+    at_most(payload) > limit && parsed_cost(payload) > limit
+}
+
+/// The most memory `payload` could take parsed, from its length alone.
+#[inline]
+#[must_use]
+pub fn at_most(payload: &[u8]) -> u64 {
+    (payload.len() as u64).saturating_mul(MAX_PER_BYTE)
+}
+
+/// The memory the text, arrays and objects in `row`'s columns take, which it
+/// keeps until its insert.
+#[inline]
+#[must_use]
+pub fn row_cost(row: &Map<String, Value>) -> u64 {
+    row.values().map(value_cost).sum()
+}
+
+/// The memory `value` takes beyond the slot it sits in.
+fn value_cost(value: &Value) -> u64 {
+    match value {
+        Value::String(text) => text.len() as u64,
+        Value::Array(values) if !values.is_empty() => {
+            Container::holding(false, values.len()).cost()
+                + values.iter().map(value_cost).sum::<u64>()
+        }
+        Value::Object(fields) if !fields.is_empty() => {
+            Container::holding(true, fields.len()).cost()
+                + fields
+                    .iter()
+                    .map(|(name, value)| name.len() as u64 + value_cost(value))
+                    .sum::<u64>()
+        }
+        _ => 0,
+    }
 }
 
 /// The reason a record refused for its cost carries into the DLQ.
@@ -57,6 +92,14 @@ struct Container {
 }
 
 impl Container {
+    /// One holding `values`, which is at least 1.
+    const fn holding(object: bool, values: usize) -> Self {
+        Self {
+            object,
+            commas: values as u64 - 1,
+        }
+    }
+
     /// The memory its values take, given it holds any.
     const fn cost(self) -> u64 {
         let held = self.commas + 1;
@@ -191,6 +234,27 @@ mod tests {
             let tree = |text: &str| parsed_cost(text.as_bytes()) - text.len() as u64 * COPIES;
             assert_eq!(tree(compact), tree(spaced), "{compact}");
         }
+    }
+
+    /// What a row keeps is what its parse was counted at, less the bytes.
+    #[test]
+    fn a_row_costs_what_its_parsed_values_do() {
+        for text in [
+            r#"{"a":[[1],[2,3],[],{}],"b":{"c":1,"d":[1,2,3,4,5]}}"#,
+            r#"{"a":1,"b":null,"c":true}"#,
+        ] {
+            let row: Map<String, Value> = serde_json::from_str(text).expect("an object");
+            let fields = Container::holding(true, row.len()).cost();
+            let names: u64 = 2; // "c" and "d" of the nested object
+            let nested = if text.contains("[[") { names } else { 0 };
+            assert_eq!(
+                row_cost(&row) - nested,
+                parsed_cost(text.as_bytes()) - text.len() as u64 * COPIES - fields,
+                "{text}"
+            );
+        }
+        let row = serde_json::from_str(r#"{"message":"twelve bytes"}"#).expect("an object");
+        assert_eq!(row_cost(&row), 12);
     }
 
     /// No shape costs more a byte than the length test allows for.

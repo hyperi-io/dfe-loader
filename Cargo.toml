@@ -49,6 +49,7 @@ metrics = ">=0.24.6, <0.25"
 
 # `stats` gives the memory guard's heap source its stats.allocated.
 tikv-jemalloc-ctl = { version = ">=0.8.0, <0.9", optional = true, features = ["stats"] }
+tikv-jemalloc-sys = { version = ">=0.8.0, <0.9", optional = true }
 tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
 
 # GeoIP enrichment. scalo's geoip-download provisions the files.
@@ -198,7 +199,8 @@ debug = true
 strip = false
 
 [lints.rust]
-# Only the test modules that call env::set_var or remove_var (unsafe in edition 2024) allow it.
+# Only src/heap.rs and the test modules that call env::set_var or remove_var (unsafe in
+# edition 2024) allow it.
 unsafe_code = "deny"
 # cargo-tarpaulin sets `cfg(tarpaulin)`.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin)'] }
@@ -259,7 +261,7 @@ map_unwrap_or = "allow"
 [features]
 # docs/feature-flags.md describes each feature.
 default = []
-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys"]
 testcontainers = []
 pgo-driver = ["dep:rdkafka"]
 # Crate-private hot paths, exposed to the instr and contention benches and nothing else.

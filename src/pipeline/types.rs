@@ -21,6 +21,8 @@ pub struct ProcessedMessage {
     pub table: String,
     /// Transformed field map ready for ClickHouse insertion.
     pub data: serde_json::Map<String, Value>,
+    /// Memory the values in `data` take until the row's insert.
+    pub cost: u64,
     /// Raw payload bytes for zero-copy `_json` splice (json_primary path only).
     pub raw_payload: Option<Bytes>,
     /// Kafka offset for commit tracking.

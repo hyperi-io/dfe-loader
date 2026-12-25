@@ -519,6 +519,7 @@ impl MessageProcessor<'_> {
         debug!(table = %table, fields = data.len(), "Message processed");
         Ok(ProcessedMessage {
             table,
+            cost: crate::payload::cost::row_cost(&data),
             data,
             raw_payload,
             kafka_offset,

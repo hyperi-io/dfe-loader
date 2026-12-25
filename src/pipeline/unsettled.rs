@@ -87,6 +87,8 @@ fn first_row(batch: &FlushBatch) -> Option<FirstRow> {
 /// Held rows and the schedule their next attempt runs on.
 pub(crate) struct Unsettled {
     batches: Vec<FlushBatch>,
+    /// Memory the held batches' values take, a purged row's included until the next attempt.
+    cost: u64,
     /// When each held batch was first held, by the offset of its first row,
     /// which another attempt keeps.
     first_held: FxHashMap<FirstRow, Instant>,
@@ -169,6 +171,7 @@ impl Unsettled {
         let backoff = Backoff::new(HOLD_RETRY_BASE, max_delay);
         Self {
             batches: Vec::new(),
+            cost: 0,
             first_held: FxHashMap::default(),
             dead_letters: Vec::new(),
             awaiting_reread: Vec::new(),
@@ -183,7 +186,17 @@ impl Unsettled {
         if let Some(first) = first_row(&batch) {
             self.first_held.entry(first).or_insert_with(Instant::now);
         }
+        self.cost += batch
+            .rows
+            .iter()
+            .map(crate::payload::cost::row_cost)
+            .sum::<u64>();
         self.batches.push(batch);
+    }
+
+    /// Memory the values of the held batches' rows take.
+    pub(crate) fn cost(&self) -> u64 {
+        self.cost
     }
 
     /// Take every held batch for a table `retires` names that was first held
@@ -262,6 +275,9 @@ impl Unsettled {
             batch.purge_partition(topic, partition, purged);
         }
         self.batches.retain(|batch| !batch.rows.is_empty());
+        if self.batches.is_empty() {
+            self.cost = 0;
+        }
         purge_dead_letters(&mut self.dead_letters, topic, partition, purged);
         self.awaiting_reread
             .retain(|off| !off.is_from(topic, partition));
@@ -281,6 +297,7 @@ impl Unsettled {
     /// Take everything held for another attempt.
     pub(crate) fn take(&mut self) -> Held {
         self.retry_at = None;
+        self.cost = 0;
         Held {
             batches: std::mem::take(&mut self.batches),
             dead_letters: std::mem::take(&mut self.dead_letters),

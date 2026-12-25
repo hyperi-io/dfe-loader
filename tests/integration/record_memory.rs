@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
-//! A message's records are counted at what they cost in memory, and so is a
-//! record alone, so neither takes the loader past its pod's limit.
+//! Records are counted at what they cost in memory, in one message, alone or
+//! received together, so none of them takes the loader past its pod's limit.
 //!
 //! Runs the real orchestrator on the Kafka transport against Kafka and
 //! `ClickHouse` containers. Each test needs a process of its own (nextest),
@@ -22,7 +22,10 @@ use scalo::deployment::test_support::{assert_peak_memory, memory_quantity_bytes}
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::grpc_outage::{clickhouse_address, dead_letters, query_client, with_file_dlq};
+use super::grpc_outage::{
+    OutageProxy, clickhouse_address, dead_letters, free_port, grpc_loader, push_until_accepted,
+    query_client, start_loader as start_grpc_loader, with_file_dlq,
+};
 use super::kafka_offset_floor::{
     kafka_bootstrap, kafka_loader, produce, start_loader, wait_committed,
 };
@@ -63,7 +66,7 @@ impl Pod {
                 "CREATE TABLE default.{table} (\
                    _timestamp DateTime64(3), _timestamp_received DateTime64(3), \
                    _org_id LowCardinality(String), _source LowCardinality(String), \
-                   _json JSON, {}\
+                   _json JSON, id Nullable(UInt64), labels JSON, {}\
                  ) ENGINE = MergeTree() ORDER BY _timestamp",
                 columns.join(", ")
             ))
@@ -95,19 +98,46 @@ impl Pod {
     }
 
     fn start(&self) -> (CancellationToken, JoinHandle<()>) {
+        self.start_through(self.clickhouse.clone())
+    }
+
+    /// Start the loader with `clickhouse` as the address it reaches `ClickHouse` at.
+    fn start_through(&self, clickhouse: String) -> (CancellationToken, JoinHandle<()>) {
         let mut config = kafka_loader(
             &self.bootstrap,
             &self.topic,
             &self.group,
-            self.clickhouse.clone(),
+            clickhouse,
             &self.table,
         );
-        with_file_dlq(&mut config, self.dlq_dir.path());
+        self.fit(&mut config);
+        start_loader(config)
+    }
+
+    /// Hold `config`'s loader to the pod, with a file DLQ.
+    fn fit(&self, config: &mut Config) {
+        with_file_dlq(config, self.dlq_dir.path());
         // What the guard takes for itself in a pod with that limit.
         let pod = memory_quantity_bytes(&self.resources.limits.memory).expect("the limit");
         config.memory.limit_bytes = usize::try_from(pod * 85 / 100).expect("fits");
         config.buffer.flush_rows = 20_000;
-        start_loader(config)
+    }
+
+    /// How many rows landed for each of the first `ids` ids.
+    async fn landed_by_id(&self, ids: u64) -> Vec<usize> {
+        let direct = query_client(&self.clickhouse);
+        let table = format!("default.{}", self.table);
+        let mut landed = Vec::new();
+        for id in 0..ids {
+            let filter = format!("id = {id}");
+            landed.push(
+                direct
+                    .query_count(&table, Some(&filter))
+                    .await
+                    .expect("count"),
+            );
+        }
+        landed
     }
 
     /// The rows landed once there are `want`, or when the budget runs out.
@@ -137,6 +167,12 @@ impl Pod {
 /// A record holding a list of `n` lists.
 fn lists(n: usize) -> String {
     format!(r#"{{"unmapped":[{}]}}"#, vec!["[1]"; n].join(","))
+}
+
+/// A record holding a list of `n` lists under `field`, with an `id`.
+fn keyed(id: u64, field: &str, n: usize) -> String {
+    let list = vec!["[1]"; n].join(",");
+    format!(r#"{{"id":{id},"{field}":{{"list":[{list}]}}}}"#)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -201,4 +237,115 @@ async fn two_records_just_inside_their_memory_bound_land_together() {
 
     assert_eq!(landed, 2, "{refused:?}");
     assert_peak_memory(test_name!(), &resources);
+}
+
+/// Records just inside the bound in a promoted column and in `_json`, with two
+/// past it among them, each reach one place once inside the pod's limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn records_received_together_are_each_placed_once_inside_the_pods_memory() {
+    let pod = Pod::new(test_name!()).await;
+    for id in 0..5 {
+        pod.send(&keyed(id, "labels", 300_000)).await;
+    }
+    for id in [5, 6] {
+        pod.send(&keyed(id, "unmapped", 1_300_000)).await;
+        pod.send(&keyed(id + 2, "unmapped", 300_000)).await;
+    }
+    let last = pod.send(r#"{"id":9}"#).await;
+
+    let loader = pod.start();
+    let landed = pod.landed(8).await;
+    let committed = wait_committed(&pod.bootstrap, &pod.group, &pod.topic, last + 1).await;
+    let by_id = pod.landed_by_id(10).await;
+    let refused = dead_letters(pod.dlq_dir.path());
+    let resources = pod.resources.clone();
+    pod.stop(loader).await;
+
+    assert_peak_memory(test_name!(), &resources);
+    assert_eq!(landed, 8);
+    assert_eq!(by_id, [1, 1, 1, 1, 1, 0, 0, 1, 1, 1]);
+    assert_eq!(refused.len(), 2);
+    assert_eq!(committed, Some(last + 1));
+}
+
+/// `ClickHouse` goes away between the inserts of records received together.
+/// The commit stays below the first not stored, memory stays inside the pod's
+/// limit, and every record lands once `ClickHouse` is back, in the same loader
+/// or in the one that replaces it.
+#[test_case::test_case(false ; "the same loader")]
+#[test_case::test_case(true ; "a restarted loader")]
+#[tokio::test(flavor = "multi_thread")]
+async fn records_received_together_all_land_after_an_insert_fails(restart: bool) {
+    const IDS: u64 = 6;
+    let test = format!("insert_fails_{restart}");
+    let pod = Pod::new(&test).await;
+    let mut last = 0;
+    for id in 0..IDS {
+        last = pod.send(&keyed(id, "labels", 300_000)).await;
+    }
+    let proxy = OutageProxy::start(pod.clickhouse.clone()).await;
+
+    let mut loader = pod.start_through(proxy.address());
+    pod.landed(1).await;
+    proxy.down();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let stored = pod.landed_by_id(IDS).await;
+    let first_missing = stored.iter().position(|rows| *rows == 0);
+    let committed = wait_committed(&pod.bootstrap, &pod.group, &pod.topic, 1).await;
+    if restart {
+        loader.0.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(60), loader.1).await;
+        loader = pod.start_through(proxy.address());
+    }
+    proxy.up();
+    pod.landed(IDS as usize).await;
+    let settled = wait_committed(&pod.bootstrap, &pod.group, &pod.topic, last + 1).await;
+    let by_id = pod.landed_by_id(IDS).await;
+    let refused = dead_letters(pod.dlq_dir.path());
+    let resources = pod.resources.clone();
+    pod.stop(loader).await;
+
+    assert_peak_memory(&test, &resources);
+    let first_missing = first_missing.expect("the outage began after the last insert");
+    assert!(first_missing > 0, "no record landed before the outage");
+    assert!(
+        committed <= Some(first_missing as i64),
+        "committed {committed:?} past the first record not stored, {first_missing}"
+    );
+    assert!(by_id.iter().all(|rows| *rows > 0), "{by_id:?}");
+    assert_eq!(settled, Some(last + 1));
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// Senders pushing at once are each answered once their record lands, inside
+/// the pod's limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn records_pushed_together_all_land_inside_the_pods_memory() {
+    const IDS: u64 = 5;
+    let pod = Pod::new(test_name!()).await;
+    let port = free_port();
+    let mut config = grpc_loader(port, pod.clickhouse.clone(), &pod.table);
+    pod.fit(&mut config);
+    let (shutdown, loader, client) = start_grpc_loader(config, port).await;
+
+    let client = std::sync::Arc::new(client);
+    let until = tokio::time::Instant::now() + BUDGET;
+    let pushes: Vec<_> = (0..IDS)
+        .map(|id| {
+            let client = std::sync::Arc::clone(&client);
+            let body = bytes::Bytes::from(keyed(id, "labels", 300_000));
+            tokio::spawn(async move { push_until_accepted(&client, body, until).await.0 })
+        })
+        .collect();
+    let mut answered = Vec::new();
+    for push in pushes {
+        answered.push(push.await.expect("push task"));
+    }
+    let by_id = pod.landed_by_id(IDS).await;
+    let resources = pod.resources.clone();
+    pod.stop((shutdown, loader)).await;
+
+    assert_peak_memory(test_name!(), &resources);
+    assert_eq!(answered, [true; IDS as usize]);
+    assert!(by_id.iter().all(|rows| *rows > 0), "{by_id:?}");
 }

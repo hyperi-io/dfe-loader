@@ -174,14 +174,14 @@ fn every_test_port_is_safe_to_bind_and_to_configure() {
 }
 
 /// A loopback TCP proxy that can refuse and cut every connection on demand.
-struct OutageProxy {
+pub(super) struct OutageProxy {
     port: u16,
     up: Arc<AtomicBool>,
     cut: watch::Sender<u64>,
 }
 
 impl OutageProxy {
-    async fn start(upstream: String) -> Self {
+    pub(super) async fn start(upstream: String) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", free_port()))
             .await
             .expect("bind proxy");
@@ -215,17 +215,17 @@ impl OutageProxy {
         Self { port, up, cut }
     }
 
-    fn address(&self) -> String {
+    pub(super) fn address(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
     /// Refuse new connections and sever every open one.
-    fn down(&self) {
+    pub(super) fn down(&self) {
         self.up.store(false, Ordering::SeqCst);
         self.cut.send_modify(|n| *n += 1);
     }
 
-    fn up(&self) {
+    pub(super) fn up(&self) {
         self.up.store(true, Ordering::SeqCst);
     }
 }
@@ -237,7 +237,7 @@ fn id_payload(id: u64) -> String {
 
 /// Push `body` until the listener answers OK or `until` passes. Returns whether
 /// it was answered OK and how many answers told the sender to retry.
-async fn push_until_accepted(
+pub(super) async fn push_until_accepted(
     client: &GrpcTransport,
     body: bytes::Bytes,
     until: tokio::time::Instant,

@@ -214,6 +214,8 @@ struct TableBuffer {
     reserved: Vec<u64>,
     /// Input bytes of the buffered rows, the `flush_bytes` trigger's count
     bytes: u64,
+    /// Memory the rows' values take, a purged row's included until the flush
+    cost: u64,
     /// Created timestamp
     created_at: Instant,
 }
@@ -226,6 +228,7 @@ impl TableBuffer {
             raw_payloads: Vec::with_capacity(batch_size),
             reserved: Vec::with_capacity(batch_size),
             bytes: 0,
+            cost: 0,
             created_at: Instant::now(),
         }
     }
@@ -242,7 +245,9 @@ impl TableBuffer {
         offset: Option<KafkaOffset>,
         raw: Option<Bytes>,
         reserved: u64,
+        cost: u64,
     ) {
+        self.cost += cost;
         self.rows.push(data);
         if let Some(off) = offset {
             self.offsets.push(off);
@@ -278,6 +283,7 @@ impl TableBuffer {
         let raw_payloads = std::mem::take(&mut self.raw_payloads);
         let reserved = std::mem::take(&mut self.reserved);
         self.bytes = 0;
+        self.cost = 0;
         self.created_at = Instant::now();
         Some((rows, offsets, raw_payloads, reserved))
     }
@@ -313,6 +319,9 @@ impl TableBuffer {
             .zip(&self.raw_payloads)
             .map(|(reserved, raw)| Self::row_bytes(*reserved, raw))
             .sum();
+        if self.rows.is_empty() {
+            self.cost = 0;
+        }
     }
 }
 
@@ -388,11 +397,12 @@ impl BufferManager {
         offset: Option<KafkaOffset>,
         raw: Option<Bytes>,
     ) {
-        self.push_reserved(table, data, offset, raw, 0);
+        self.push_reserved(table, data, offset, raw, 0, 0);
     }
 
     /// Push a promoted row the memory guard holds `reserved` bytes for, which
-    /// the flush or purge that takes the row out releases.
+    /// the flush or purge that takes the row out releases, and whose values
+    /// take `cost` bytes of memory.
     #[inline]
     pub fn push_reserved(
         &mut self,
@@ -401,16 +411,17 @@ impl BufferManager {
         offset: Option<KafkaOffset>,
         raw: Option<Bytes>,
         reserved: u64,
+        cost: u64,
     ) {
         // Fast path: table already exists (common case after first message)
         if let Some(buffer) = self.buffers.get_mut(table) {
-            buffer.push(data, offset, raw, reserved);
+            buffer.push(data, offset, raw, reserved, cost);
             return;
         }
 
         // Slow path: new table — allocate key and create buffer
         let mut buffer = TableBuffer::new(self.batch_size);
-        buffer.push(data, offset, raw, reserved);
+        buffer.push(data, offset, raw, reserved, cost);
         self.buffers.insert(table.to_string(), buffer);
     }
 
@@ -552,6 +563,11 @@ impl BufferManager {
         for buffer in self.buffers.values_mut() {
             buffer.purge_partition(topic, partition, purged);
         }
+    }
+
+    /// Memory the values of every buffered row take.
+    pub fn pending_cost(&self) -> u64 {
+        self.buffers.values().map(|buffer| buffer.cost).sum()
     }
 
     /// Get total pending row count
@@ -888,7 +904,7 @@ mod tests {
         });
         for (i, bytes) in reserved.iter().enumerate() {
             let data = json!({"id": i}).as_object().unwrap().clone();
-            m.push_reserved("db.t", data, None, None, *bytes);
+            m.push_reserved("db.t", data, None, None, *bytes, 0);
         }
         if raw_len > 0 {
             let data = json!({"id": "raw"}).as_object().unwrap().clone();
@@ -928,6 +944,7 @@ mod tests {
                 Some(KafkaOffset::new("t", partition, offset)),
                 None,
                 400,
+                0,
             );
         }
         assert!(!m.should_flush(), "800 bytes is below 1000");
@@ -953,11 +970,11 @@ mod tests {
         let mut m = BufferManager::new(&test_config());
         for i in 0..3 {
             let data = json!({"id": i}).as_object().unwrap().clone();
-            m.push_reserved("db.a", data, None, None, 100);
+            m.push_reserved("db.a", data, None, None, 100, 7);
         }
         for i in 0..2 {
             let data = json!({"id": i}).as_object().unwrap().clone();
-            m.push_reserved("db.b", data, None, None, 30);
+            m.push_reserved("db.b", data, None, None, 30, 5);
         }
 
         let s = m.stats();
@@ -968,6 +985,9 @@ mod tests {
             s.pending_bytes, 360,
             "the rows' input bytes, 3 x 100 + 2 x 30"
         );
+        assert_eq!(m.pending_cost(), 31, "3 x 7 + 2 x 5");
+        m.flush_all();
+        assert_eq!(m.pending_cost(), 0);
     }
 
     #[test]
@@ -1000,6 +1020,7 @@ mod tests {
             None,
             None,
             500,
+            0,
         );
         m.push(
             "db.b",
@@ -1258,6 +1279,7 @@ mod tests {
             Some(KafkaOffset::new(topic, partition, offset)),
             Some(Bytes::copy_from_slice(payload)),
             payload.len() as u64,
+            1,
         );
     }
 

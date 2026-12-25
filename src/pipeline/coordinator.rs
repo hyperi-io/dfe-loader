@@ -227,6 +227,7 @@ impl BatchCoordinator<'_> {
                         Some(processed.kafka_offset),
                         processed.raw_payload,
                         msg.admitted_bytes(),
+                        processed.cost,
                     );
 
                     outcome.processed += 1;
@@ -344,6 +345,7 @@ mod tests {
             table: table.to_string(),
             routed_by_topic: false,
             data: serde_json::Map::new(),
+            cost: 0,
             raw_payload: None,
             kafka_offset: KafkaOffset {
                 topic: Arc::from("test-topic"),
