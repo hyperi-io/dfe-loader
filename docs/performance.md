@@ -65,12 +65,12 @@ W1 is a Kafka batch of B = 100 messages, one record each, cycled from 8 records 
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `control_copy_batch_b100` | A copy of each payload, the drift check no loader change touches | control | 10,000 | 100 | batch | 15,975 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
-| `fan_out_batch_b100` | The owned batch the transport hands over, then the intake's split, depth guard, memory bound and header-key check | intake, plain records | 10,000 | 100 | batch | 218,968 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
-| `process_batch_b100` | Parse, the external-tenant check, routing and the header extraction, with the payload kept for `_json` | json_primary, full capture | 10,000 | 100 | batch | 3,635,598 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
-| `encode_batch_b100` | Each processed message encoded as a RowBinary row | json_primary, full capture, rowbinary | 10,000 | 100 | batch | 4,174,171 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
-| `sink_batch_b100` | Each encoded row folded into the sink's digest, then dropped | json_primary, full capture, rowbinary, sink | 10,000 | 100 | batch | 4,348,880 whole arm, 4,174,077 net | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
-| `sink_only_batch_b100` | The same encoded rows into the sink alone | sink | 10,000 | 100 | batch | 174,803 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
+| `control_copy_batch_b100` | A copy of each payload, the drift check no loader change touches | control | 10,000 | 100 | batch | 16,013 | - | 8b87184 | 6806735485406819615 | provisional (#1613) | no | none |
+| `fan_out_batch_b100` | The owned batch the transport hands over, then the intake's split, depth guard, memory bound and header-key check | intake, plain records | 10,000 | 100 | batch | 206,677 | - | 8b87184 | 6806735485406819615 | provisional (#1613) | no | none |
+| `process_batch_b100` | Parse, the external-tenant check, routing and the header extraction, with the payload kept for `_json` | json_primary, full capture | 10,000 | 100 | batch | 3,562,312 | - | 8b87184 | 6806735485406819615 | provisional (#1613) | no | none |
+| `encode_batch_b100` | Each processed message encoded as a RowBinary row | json_primary, full capture, rowbinary | 10,000 | 100 | batch | 4,084,481 | - | 8b87184 | 6806735485406819615 | provisional (#1613) | no | none |
+| `sink_batch_b100` | Each encoded row folded into the sink's digest, then dropped | json_primary, full capture, rowbinary, sink | 10,000 | 100 | batch | 4,260,632 whole arm, 4,085,791 net | - | 8b87184 | 6806735485406819615 | provisional (#1613) | no | none |
+| `sink_only_batch_b100` | The same encoded rows into the sink alone | sink | 10,000 | 100 | batch | 174,841 | - | 8b87184 | 6806735485406819615 | provisional (#1613) | no | none |
 
 The sink stands where the ClickHouse client writes a row to the insert body. It folds each row's length and bytes into a 64-bit digest, allocates nothing and is never inlined. At the end of every step it checks the digest and the call schedule (call count and each length) against the rows setup captured, and fails the run naming the step. `sink_only_batch_b100` replays the rows `encode` made, captured once at setup into one buffer at the same lengths and offsets mod 64. `sink_batch_b100` is judged on its count less the sink-only arm's, with the whole-arm row beside it. The `process` arm runs the per-message stages one message after another on one thread, where the event loop runs them across a worker pool. Outside every arm: the Kafka consume and commit, the per-table buffer, the worker pool's dispatch, the schema read, and the ClickHouse client's network write and the server's reply.
 
@@ -80,9 +80,9 @@ W2 is a batch of messages that each carry several records: 20 messages of 5 reco
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `control_copy_batch_b100` | A copy of each record, the drift check no loader change touches | control | 10,000 | 100 | batch | 16,098 | - | daae38c | 15478622964130329498 | provisional (#1613) | no | none |
-| `split_batch_b100` | The owned batch the transport hands over, then the split of each array and newline-separated message into records | intake, array and ndjson | 10,000 | 100 | batch | 485,116 | - | daae38c | 15478622964130329498 | provisional (#1613) | no | none |
-| `fan_out_batch_b100` | The depth guard, the memory bound and the header-key check on each record | intake, array and ndjson | 10,000 | 100 | batch | 680,165 | - | daae38c | 15478622964130329498 | provisional (#1613) | no | none |
+| `control_copy_batch_b100` | A copy of each record, the drift check no loader change touches | control | 10,000 | 100 | batch | 16,134 | - | 8b87184 | 15478622964130329498 | provisional (#1613) | no | none |
+| `split_batch_b100` | The owned batch the transport hands over, then the split of each array and newline-separated message into records | intake, array and ndjson | 10,000 | 100 | batch | 203,954 | - | 8b87184 | 15478622964130329498 | provisional (#1613) | no | none |
+| `fan_out_batch_b100` | The depth guard, the memory bound and the header-key check on each record | intake, array and ndjson | 10,000 | 100 | batch | 381,997 | - | 8b87184 | 15478622964130329498 | provisional (#1613) | no | none |
 
 None of W2's arms drops its output, so none needs a sink row. Outside every arm: the same as W1.
 
