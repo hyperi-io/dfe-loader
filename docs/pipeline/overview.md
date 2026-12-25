@@ -123,7 +123,7 @@ On an external topic with [autoparse](routing.md#autoparse) on, each record is t
 ## 1. Parse
 
 A payload must open a JSON object or array (`{` or `[` after any leading
-whitespace) and is parsed with sonic-rs (SIMD). The original bytes are kept once as reference-counted `Bytes`, so the full payload can be written as `_raw` or `_json` later without re-serialising. Anything else is dead-lettered as `payload is not JSON` with its first 8 bytes in hex, and a payload that opens like JSON but does not parse is dead-lettered with the parse error.
+whitespace) and is parsed with sonic-rs (SIMD). The original bytes are kept once as reference-counted `Bytes`, so the full payload can be written as `_raw` or `_json` later without re-serialising. Anything else is dead-lettered as `payload is not JSON` with its first 8 bytes in hex, and a payload that opens like JSON but does not parse is dead-lettered with the parse error's code, line and column, and none of the payload's text.
 
 JSON is the only payload format. MessagePack, which DFE/XDR 2.0 and 2.1 accepted, was removed in DFE 2.2, and a MessagePack record is dead-lettered as not JSON: the JSON path (SIMD parsing with sonic-rs, zstd on the wire) is fast enough that MessagePack gave no CPU saving.
 

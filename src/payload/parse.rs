@@ -49,7 +49,7 @@ fn parse_json(payload: &[u8]) -> Result<serde_json::Value> {
     // Use sonic-rs's SIMD-accelerated parsing directly to serde_json::Value
     // This is efficient because sonic_rs::from_slice can deserialize into any
     // type implementing serde::Deserialize, including serde_json::Value
-    sonic_rs::from_slice(payload).map_err(|e| crate::Error::Json(format!("JSON parse error: {e}")))
+    sonic_rs::from_slice(payload).map_err(crate::Error::from)
 }
 
 /// True when the first non-whitespace byte opens a JSON array.
@@ -247,6 +247,31 @@ pub(crate) fn cut_parts(mut bytes: Vec<u8>, spans: &[Part], array: bool) -> Vec<
 mod tests {
     use super::*;
 
+    /// A refused payload's reason says why and where, never what it held.
+    #[test]
+    fn a_syntax_error_never_quotes_the_payload() {
+        let cases: [(&[u8], usize); 4] = [
+            (br#"{"password":"hunter2" "x":1}"#, 1),
+            (b"{\"password\":\"hunter2\",\n\"c\":hunter2}", 2),
+            (br#"{"password":"hunter2"#, 1),
+            (br#"{"password":hunter2}"#, 1),
+        ];
+        for (payload, at) in cases {
+            let error = parse_payload(payload).expect_err("not JSON");
+            let reason = error.to_string();
+            assert!(
+                matches!(error, crate::Error::Json { line, .. } if line == at),
+                "{reason}"
+            );
+            assert!(
+                reason.contains(&format!("at line {at} column ")),
+                "{reason}"
+            );
+            assert!(!reason.contains("unter"), "{reason}");
+            assert!(!reason.contains('\n'), "{reason}");
+        }
+    }
+
     #[test]
     fn a_batch_cut_into_parts_keeps_every_record_in_parts_the_split_accepts() {
         let ndjson: &[u8] = b"{\"a\":1}\n\n{\"a\":2}\r\n{\"a\":3} {\"a\":4}\n";
@@ -340,7 +365,7 @@ mod tests {
         let payload = b"{not valid";
         let err = parse_payload(payload).unwrap_err();
         match err {
-            crate::Error::Json(_) => {}
+            crate::Error::Json { .. } => {}
             other => panic!("Expected Json error, got {other:?}"),
         }
     }

@@ -80,18 +80,17 @@ fn log_header_pass_skipped(table: &str, reason: &str) {
     }
 }
 
-/// Count the tenant fields the external-topic policy replaced on `topic`.
+/// Count the tenant fields the external-topic policy replaced.
 ///
-/// `topic` is a label because only a topic listed under
-/// `routing.external_topics` reaches here, so the label set is the config's.
-fn count_external_replaced(topic: &str, replaced: TenantReplaced) {
+/// The topic is the policy's, as the config lists it, so the label set is the
+/// config's.
+fn count_external_replaced(replaced: TenantReplaced<'_>) {
+    let topic = || replaced.topic.to_string();
     if replaced.org_id {
-        metrics::counter!(names::EXTERNAL_ORG_ID_REPLACED_TOTAL, "topic" => topic.to_string())
-            .increment(1);
+        metrics::counter!(names::EXTERNAL_ORG_ID_REPLACED_TOTAL, "topic" => topic()).increment(1);
     }
     if replaced.source {
-        metrics::counter!(names::EXTERNAL_SOURCE_REPLACED_TOTAL, "topic" => topic.to_string())
-            .increment(1);
+        metrics::counter!(names::EXTERNAL_SOURCE_REPLACED_TOTAL, "topic" => topic()).increment(1);
     }
 }
 
@@ -195,16 +194,6 @@ fn capture_fills_row(schema: &TableSchema, mode: CaptureMode, raw_output: &str) 
     }
 }
 
-/// Refuse `payload` as not JSON, naming its leading bytes.
-#[cold]
-#[inline(never)]
-fn not_json(payload: &[u8]) -> crate::Error {
-    scalo::logger::security::input_validation_failure("format_check", "payload is not JSON", None);
-    crate::Error::NotJson {
-        leading: LeadingBytes::of(payload),
-    }
-}
-
 impl MessageProcessor<'_> {
     /// Process a single Kafka message through the full pipeline.
     ///
@@ -233,47 +222,43 @@ impl MessageProcessor<'_> {
 
         // Step 1: Refuse anything that is not JSON before the parser sees it
         if !opens_json_document(&msg.payload) {
-            return Err(not_json(&msg.payload));
+            return Err(crate::Error::NotJson {
+                leading: LeadingBytes::of(&msg.payload),
+            });
         }
 
         // Step 2: Parse payload to JSON Value
         let mut value: Value = sonic_rs::from_slice(&msg.payload).map_err(|e| {
-            scalo::logger::security::input_validation_failure(
-                "json_parse",
-                "invalid JSON payload",
-                None,
-            );
             // A batch the fan-out could not split reads as trailing
             // characters, so the shape is named instead (#184).
             if crate::payload::has_ndjson_boundary(&msg.payload) {
-                return crate::Error::Json(
-                    "payload holds more than one JSON record and did not split into whole records"
+                return crate::Error::Refused {
+                    check: "json_parse",
+                    reason: "payload holds more than one JSON record and did not split into whole \
+                             records"
                         .into(),
-                );
+                };
             }
-            crate::Error::Json(format!("JSON parse error: {e}"))
+            crate::Error::from(e)
         })?;
 
         // An array the fan-out left alone is not a batch of records, and the
         // capture would hand it to a per-row JSON column, so it is named here
         // rather than coming back as an encode error on an empty column (#128).
         if value.is_array() {
-            scalo::logger::security::input_validation_failure(
-                "payload_shape",
-                "top-level JSON array, expected one record object",
-                None,
-            );
-            return Err(crate::Error::Json(
-                "payload is a JSON array, not a record object".into(),
-            ));
+            return Err(crate::Error::Refused {
+                check: "payload_shape",
+                reason: "payload is a JSON array, not a record object".into(),
+            });
         }
 
         // An external pipeline writes this topic with no receiver in front, so
         // the record is held to its source's own tenant and source before
-        // anything reads them to route or fill a column.
+        // anything reads them to route or fill a column. So is a dead letter
+        // from such a topic, whichever app wrote it.
         let replaced = self.router.enforce_external_tenant(&msg.topic, &mut value);
         if replaced.any() {
-            count_external_replaced(&msg.topic, replaced);
+            count_external_replaced(replaced);
         }
 
         // Step 3: Route to table (db.table), falling back to the source the
@@ -288,8 +273,10 @@ impl MessageProcessor<'_> {
             }
             RouteResult::Dlq(reason) => {
                 debug!(reason = %reason, "Routing to DLQ");
-                scalo::logger::security::input_validation_failure("routing", &reason, None);
-                return Err(crate::Error::Json(format!("DLQ: {reason}")));
+                return Err(crate::Error::Refused {
+                    check: "routing",
+                    reason: format!("no table to route to: {reason}"),
+                });
             }
         };
 
@@ -3262,6 +3249,57 @@ mod tests {
             assert_eq!(text("source_topic"), source_topic, "{entry}");
             assert_eq!(text("service"), entry["service"].as_str(), "{entry}");
             assert_eq!(row.data.get("attempts"), entry.get("attempts"), "{entry}");
+        }
+    }
+
+    /// A dead letter is held to the tenants of the topic its record came from,
+    /// whichever app wrote it, and keeps the rest of its entry.
+    #[test]
+    fn a_dead_letter_from_an_external_topic_keeps_only_an_allowed_org_id() {
+        let entry = |topic: &str, org: Option<&str>| {
+            let mut entry = json!({
+                "timestamp": 1_762_740_000_000_i64,
+                "service": "loader",
+                "reason": crate::payload::depth::too_deep_reason(),
+                "attempts": 0,
+                "source": {"topic": topic, "partition": 2, "offset": 42},
+                "_source": "ext",
+                "_raw": "{}"
+            });
+            if let Some(org) = org {
+                entry["_org_id"] = org.into();
+            }
+            entry
+        };
+        // (source topic, the tenant claimed, the tenant the row carries, replacements counted)
+        let cases = [
+            (EXTERNAL_TOPIC, Some("victim"), "acme", 1),
+            (EXTERNAL_TOPIC, None, "acme", 1),
+            (EXTERNAL_TOPIC, Some("partner"), "partner", 0),
+            (EXTERNAL_TOPIC, Some("acme"), "acme", 0),
+            ("other_land", Some("victim"), "victim", 0),
+        ];
+        for dlq_topic in ["dfe_loader_dlq", "dfe_transform_dlq"] {
+            let harness = TestHarness::with_config(config_with_external_topic());
+            // The first load caches the table.
+            load_dead_letter(&harness, dlq_topic, &entry("other_land", None));
+            for (topic, claimed, want, replaced) in cases {
+                let recorder = crate::metrics::counting::CountingRecorder::default();
+                let row = metrics::with_local_recorder(&recorder, || {
+                    load_dead_letter(&harness, dlq_topic, &entry(topic, claimed))
+                });
+                let text = |field: &str| row.data.get(field).and_then(serde_json::Value::as_str);
+                assert_eq!(row.table, "dfe.dlq");
+                assert_eq!(text("_org_id"), Some(want), "{topic} {claimed:?}");
+                assert_eq!(text("source_topic"), Some(topic), "{topic} {claimed:?}");
+                assert_eq!(text("service"), Some("loader"));
+                assert_eq!(
+                    recorder.labelled(ORG_REPLACED, "topic", EXTERNAL_TOPIC),
+                    replaced,
+                    "{topic} {claimed:?}"
+                );
+                assert_eq!(recorder.total(ORG_REPLACED), replaced);
+            }
         }
     }
 

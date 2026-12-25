@@ -1002,6 +1002,7 @@ impl Config {
                         path: "config.geoip.enabled".into(),
                         value: "true".into(),
                     }),
+                WritablePath::new("dlq", Config::default().routing.dlq.file_path).size_limit("1Gi"),
             ],
             termination_grace_seconds: 45,
             resources: ResourcesContract {
@@ -1016,9 +1017,6 @@ impl Config {
             },
             ..DeploymentContract::default()
         }
-        // The default DLQ cascade writes files, so the chart mounts its
-        // directory writable on the read-only root filesystem.
-        .with_dlq(&Config::default().routing.dlq.to_scalo_config())
     }
 
     /// The Secrets the chart mounts as env vars.
@@ -2874,6 +2872,24 @@ logging:
             "no writable path gated on geoip covers {data_dir}: {:?}",
             contract.writable_paths
         );
+    }
+
+    /// The cascade writes dead letters to files under a read-only root, and
+    /// nothing in the loader caps their size, so the volume does.
+    #[test]
+    fn the_file_dlq_writes_to_a_volume_with_a_limit() {
+        let dlq = Config::default().routing.dlq.to_scalo_config();
+        assert!(dlq.file.enabled);
+
+        let contract = Config::deployment_contract();
+        let volumes: Vec<_> = contract
+            .writable_paths
+            .iter()
+            .filter(|writable| dlq.file.path.starts_with(&writable.path))
+            .collect();
+        assert_eq!(volumes.len(), 1, "{:?}", contract.writable_paths);
+        assert_eq!(volumes[0].size_limit, "1Gi");
+        assert!(volumes[0].when.is_none());
     }
 
     /// Committed reflectable artefacts under docs/ must not drift. Regenerate

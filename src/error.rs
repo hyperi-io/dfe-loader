@@ -20,8 +20,18 @@ pub enum Error {
     #[error("ClickHouse permanently rejected the data: {0}")]
     ClickHousePermanent(String),
 
-    #[error("JSON parse error: {0}")]
-    Json(String),
+    /// The parser refused the payload. Carries the parser's code and where it
+    /// stopped, never the payload text sonic-rs quotes beside them.
+    #[error("JSON parse error: {code} at line {line} column {column}")]
+    Json {
+        code: String,
+        line: usize,
+        column: usize,
+    },
+
+    /// A record refused for its shape or its route, and the check that did it.
+    #[error("{reason}")]
+    Refused { check: &'static str, reason: String },
 
     /// The payload's leading bytes do not open a JSON object or array, so no
     /// parse was attempted: a binary encoding, another system's topic,
@@ -50,8 +60,49 @@ pub enum Error {
     Transform(String),
 }
 
+impl Error {
+    /// The refusal without what differs from record to record, which is what
+    /// one log line a batch groups by. `None` where the whole message is that.
+    pub(crate) fn cause(&self) -> Option<&str> {
+        match self {
+            Self::Json { code, .. } => Some(code),
+            Self::NotJson { .. } => Some("payload is not JSON"),
+            _ => None,
+        }
+    }
+
+    /// The input check this refusal failed, for its security event.
+    pub(crate) fn failed_check(&self) -> Option<&'static str> {
+        match self {
+            Self::NotJson { .. } => Some("format_check"),
+            Self::Json { .. } => Some("json_parse"),
+            Self::Refused { check, .. } => Some(check),
+            _ => None,
+        }
+    }
+}
+
+impl From<sonic_rs::Error> for Error {
+    fn from(err: sonic_rs::Error) -> Self {
+        // A type error can quote the value, and any error's text ends in the
+        // bytes round it, so only the code ahead of the position is kept.
+        let code = if err.is_unmatched_type() {
+            "value of an unexpected type".to_string()
+        } else {
+            let mut text = err.to_string();
+            text.truncate(text.find(" at line ").unwrap_or(text.len()));
+            text
+        };
+        Self::Json {
+            code,
+            line: err.line(),
+            column: err.column(),
+        }
+    }
+}
+
 // Removed: impl From<String> for Error — masks error category.
-// Use explicit Error::Config(...), Error::Json(...), etc. at each call site.
+// Use explicit Error::Config(...), Error::Transform(...), etc. at each call site.
 
 impl From<crate::clickhouse::ClickHouseError> for Error {
     fn from(err: crate::clickhouse::ClickHouseError) -> Self {
@@ -82,8 +133,12 @@ mod tests {
 
     #[test]
     fn error_display_json() {
-        let e = Error::Json("bad payload".into());
-        assert!(e.to_string().contains("JSON"));
+        let e = Error::Json {
+            code: "EOF".into(),
+            line: 1,
+            column: 9,
+        };
+        assert_eq!(e.to_string(), "JSON parse error: EOF at line 1 column 9");
     }
 
     #[test]

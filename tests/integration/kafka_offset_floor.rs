@@ -779,6 +779,89 @@ async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands() {
     );
 }
 
+/// Dead letters waiting for a table that was never created: past the default
+/// `schema.pending_max_per_table`.
+const WAITING_DEAD_LETTERS: u64 = 1_100;
+
+/// With no DLQ table, more dead letters than the buffer holds for one table
+/// leave intake running, and every other table keeps landing.
+#[tokio::test(flavor = "multi_thread")]
+async fn dead_letters_with_no_table_leave_the_other_tables_landing() {
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let landing = unique_table_name("kafka_no_dlq_table");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{landing} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+    let topic = format!("no-dlq-table-{landing}");
+    let dlq_topic = format!("{landing}_dlq");
+    let group = format!("dfe-{landing}");
+    ensure_topic(&bootstrap, &topic).await;
+    ensure_topic(&bootstrap, &dlq_topic).await;
+
+    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &landing);
+    config.dlq_load.topics = vec![dlq_topic.clone()];
+    config.dlq_load.table = format!("{landing}_never_created");
+    // Past the test's budget, so no dead letter ages out to make room.
+    config.schema.pending_max_age_secs = 600;
+    let guard = Arc::new(MemoryGuard::with_usage_source(
+        MemoryGuardConfig {
+            limit_bytes: 1 << 30,
+            ..Default::default()
+        },
+        UsageSource::Reservations,
+    ));
+    let governor = SelfRegulationConfig::default()
+        .build(Arc::clone(&guard))
+        .expect("self-regulation is on by default");
+    let manager = MetricsManager::new("loader_no_dlq_table_it");
+    let metrics = Metrics::new(&manager);
+    let state = readiness_state(metrics.clone());
+    let orchestrator = Orchestrator::with_metrics(config, metrics)
+        .with_memory_guard(guard)
+        .with_governor(Some(governor));
+    let (shutdown, loader) = start_ready(orchestrator, &state);
+    let producer = make_producer(&bootstrap);
+    wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
+
+    for n in 0..WAITING_DEAD_LETTERS {
+        produce(
+            &producer,
+            &dlq_topic,
+            &format!(r#"{{"service":"loader","reason":"r","attempts":0,"_raw":"{n}"}}"#),
+        )
+        .await;
+    }
+    received_once_still(&manager, BUDGET).await;
+    let ids: BTreeSet<u64> = (1..=20).collect();
+    for id in &ids {
+        produce(&producer, &topic, &format!(r#"{{"id":{id}}}"#)).await;
+    }
+    let landed = wait_landed(&clickhouse, &landing, &ids, BUDGET).await;
+    let dropped = counter_value(&manager, "dead_letters_dropped_total", "dlq_load");
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{landing}"))
+        .await;
+
+    assert!(
+        landed.is_superset(&ids),
+        "dead letters with no table stopped the other tables: {landed:?}"
+    );
+    // Any that arrived before the loader learned the table is missing stay held.
+    assert!(
+        (1.0..=100.0).contains(&dropped),
+        "{dropped} dead letters over the cap were counted dropped"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_whose_insert_failed_holds_the_commit_below_it_until_it_lands() {
     let infra = TestInfrastructure::new(test_name!(), true, true).await;

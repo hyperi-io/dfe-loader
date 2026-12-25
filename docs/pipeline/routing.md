@@ -237,6 +237,8 @@ On a listed topic:
 
 Each replacement increments `loader_external_org_id_replaced_total{topic}` or `loader_external_source_replaced_total{topic}`, so a pipeline that keeps sending the wrong value shows up as a rate. A topic not listed behaves as before.
 
+A dead letter read back from a `dlq_load` topic is held to the policy of the topic its record came from, whichever DFE app wrote it, and a replacement counts under that topic.
+
 The tenant is replaced at `org_id_field`. The source is replaced in `_source` and in every field `metadata.source_fields` and `table_fields` name, so changing those lists does not open a way round the policy. The `_json` and `_raw` captures hold the payload as the sender wrote it, forged values included. The columns hold the replaced ones.
 
 ## Autoparse

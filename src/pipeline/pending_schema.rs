@@ -141,13 +141,23 @@ impl PendingSchemaBuffer {
         self.per_table.get(table).map_or(0, VecDeque::len)
     }
 
-    /// Whether any cap is reached: the global one, or any single table's.
+    /// Whether `table` holds dead letters, which wait for it even once it is
+    /// absent.
+    fn holds_dead_letters(&self, table: &str) -> bool {
+        self.dlq_load.as_ref().is_some_and(|d| d.loads_into(table))
+    }
+
+    /// Whether any cap is reached: the global one, or any single table's. Dead
+    /// letters never count, or a missing DLQ table would stop every other table.
     pub fn is_full(&self) -> bool {
-        self.total_count >= self.config.max_total
-            || self
-                .per_table
-                .values()
-                .any(|q| q.len() >= self.config.max_per_table)
+        let mut waiting = 0;
+        self.per_table.iter().any(|(table, queue)| {
+            if self.holds_dead_letters(table) {
+                return false;
+            }
+            waiting += queue.len();
+            queue.len() >= self.config.max_per_table || waiting >= self.config.max_total
+        })
     }
 
     /// The lowest offset held on each partition, evictions not yet collected
@@ -176,11 +186,13 @@ impl PendingSchemaBuffer {
             .collect()
     }
 
-    /// The `limit` tables holding the most messages, deepest first.
+    /// The `limit` tables holding the most messages, deepest first, the dead
+    /// letters' own aside.
     pub fn deepest_tables(&self, limit: usize) -> Vec<(&str, usize)> {
         let mut depths: Vec<(&str, usize)> = self
             .per_table
             .iter()
+            .filter(|(table, _)| !self.holds_dead_letters(table))
             .map(|(table, queue)| (table.as_str(), queue.len()))
             .collect();
         depths.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -200,25 +212,26 @@ impl PendingSchemaBuffer {
     /// buffer's free space, but never evicts another table's message. The
     /// global cap evicts the oldest message across all tables (queued in
     /// `evicted`) before inserting. Under [`OnFull::Backpressure`] every
-    /// message is enqueued and neither cap drops anything.
+    /// message is enqueued and neither cap drops anything, except that a dead
+    /// letter, which never stops intake, still meets the per-table cap.
     pub fn enqueue(
         &mut self,
         table: String,
         msg: KafkaMessage,
     ) -> Result<EnqueueOutcome, PendingOverflow> {
-        if self.config.on_full == OnFull::DeadLetter {
-            if self.len_per_table(&table) >= self.config.max_per_table
-                && (self.total_count >= self.config.max_total
-                    || self
-                        .last_requested_at
-                        .get(&table)
-                        .is_some_and(|r| r.answered))
-            {
-                return Err(PendingOverflow::PerTable(table));
-            }
-            if self.total_count >= self.config.max_total {
-                self.evict_oldest();
-            }
+        let sheds = self.config.on_full == OnFull::DeadLetter;
+        if (sheds || self.holds_dead_letters(&table))
+            && self.len_per_table(&table) >= self.config.max_per_table
+            && (self.total_count >= self.config.max_total
+                || self
+                    .last_requested_at
+                    .get(&table)
+                    .is_some_and(|r| r.answered))
+        {
+            return Err(PendingOverflow::PerTable(table));
+        }
+        if sheds && self.total_count >= self.config.max_total {
+            self.evict_oldest();
         }
 
         let queue = self.per_table.entry(table.clone()).or_default();
@@ -264,11 +277,12 @@ impl PendingSchemaBuffer {
         absent: &super::types::AbsentTables,
     ) -> Vec<KafkaMessage> {
         let mut out = Vec::new();
-        let waits = |t: &str| self.dlq_load.as_ref().is_some_and(|d| d.loads_into(t));
         let ready_tables: Vec<String> = self
             .per_table
             .keys()
-            .filter(|t| schema_cache.get(t).is_some() || (absent.contains(t) && !waits(t)))
+            .filter(|t| {
+                schema_cache.get(t).is_some() || (absent.contains(t) && !self.holds_dead_letters(t))
+            })
             .cloned()
             .collect();
         for table in ready_tables {
@@ -774,6 +788,35 @@ mod tests {
         let mut buf = PendingSchemaBuffer::new(small_cfg());
         buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
         assert!(!buf.is_full());
+    }
+
+    /// Dead letters over the cap for a table that doesn't exist are dropped, and
+    /// every other table still fills the buffer as before.
+    #[test]
+    fn dead_letters_waiting_for_a_missing_table_never_stop_intake() {
+        for max_total in [3, 1000] {
+            let mut buf = PendingSchemaBuffer::new(PendingSchemaConfig {
+                max_per_table: 3,
+                max_total,
+                ..backpressure_cfg()
+            })
+            .with_dlq_load(&DlqLoadConfig::default());
+            buf.enqueue("dfe.dlq".into(), make_msg(b"0")).unwrap();
+            buf.record_answer("dfe.dlq");
+            let refused = (1..1000)
+                .filter(|_| buf.enqueue("dfe.dlq".into(), make_msg(b"x")).is_err())
+                .count();
+            assert_eq!(buf.len_per_table("dfe.dlq"), 3);
+            assert_eq!(refused, 997);
+            assert_eq!(buf.deepest_tables(3), [] as [(&str, usize); 0]);
+
+            for _ in 0..3 {
+                assert!(!buf.is_full(), "dead letters stopped intake");
+                buf.enqueue("dfe.t1".into(), make_msg(b"y")).unwrap();
+            }
+            assert!(buf.is_full(), "another table at its cap stops intake");
+            assert_eq!(buf.deepest_tables(3), [("dfe.t1", 3)]);
+        }
     }
 
     fn msg_at(topic: &str, partition: i32, offset: i64) -> KafkaMessage {

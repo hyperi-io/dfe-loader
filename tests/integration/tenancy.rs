@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::grpc_outage::{
-    clickhouse_address, dead_lettered_ids, query_client, wait_landed, with_file_dlq,
+    clickhouse_address, dead_lettered_ids, query_client, too_deep_record, wait_landed,
+    with_file_dlq,
 };
 use super::kafka_offset_floor::{kafka_bootstrap, kafka_loader, produce, start_loader};
 use super::kafka_transport_e2e::{ensure_topic, make_producer};
@@ -157,7 +158,7 @@ async fn landed_tenants(clickhouse: &str, table: &str) -> BTreeMap<u64, (String,
 }
 
 /// A topic an external pipeline writes straight to keeps each record in its
-/// source's own tenant and table, and nothing is dead-lettered for it.
+/// source's own tenant and table, and so does the dead letter of one it sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_topic_replaces_a_foreign_tenant_and_source() {
     let infra = TestInfrastructure::new(test_name!(), true, true).await;
@@ -171,9 +172,26 @@ async fn an_external_topic_replaces_a_foreign_tenant_and_source() {
     let group = format!("dfe-{landing}");
     ensure_topic(&bootstrap, &topic).await;
 
-    let dlq_dir = tempfile::tempdir().expect("DLQ spool directory");
+    // Each dead letter's id is its record's offset.
+    let dead = unique_table_name("tenancy_external_dead");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{dead} (\
+               id UInt64 COMMENT '@source: source.offset - Offset', \
+               `_org_id` LowCardinality(String) COMMENT '@source: _org_id - Tenant'\
+             ) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create the dead letters' table");
+    let dlq_topic = format!("{landing}_dlq");
+    ensure_topic(&bootstrap, &dlq_topic).await;
+
     let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &landing);
-    with_file_dlq(&mut config, dlq_dir.path());
+    config.routing.dlq.enabled = true;
+    config.routing.dlq.mode = "kafka_only".to_string();
+    config.routing.dlq.topic.clone_from(&dlq_topic);
+    config.dlq_load.topics = vec![dlq_topic];
+    config.dlq_load.table.clone_from(&dead);
     config.routing.external_topics = vec![dfe_loader::config::ExternalTopic {
         topic: topic.clone(),
         org_id: "acme-ext".to_string(),
@@ -206,21 +224,32 @@ async fn an_external_topic_replaces_a_foreign_tenant_and_source() {
     let want: BTreeSet<u64> = records.iter().map(|(id, _, _)| *id).collect();
     let landed = wait_landed(&clickhouse, &landing, &want, BUDGET).await;
     let tenants = landed_tenants(&clickhouse, &landing).await;
-    let dead_lettered = dead_lettered_ids(dlq_dir.path());
+
+    let mut refused = BTreeMap::new();
+    for (named, want) in [("victim", "acme-ext"), ("partner", "partner")] {
+        let record = too_deep_record(9).replacen('{', &format!(r#"{{"_org_id":"{named}","#), 1);
+        let offset = produce(&producer, &topic, &record).await;
+        refused.insert(offset as u64, want.to_string());
+    }
+    let offsets: BTreeSet<u64> = refused.keys().copied().collect();
+    wait_landed(&clickhouse, &dead, &offsets, BUDGET).await;
+    let dead_letters = landed_orgs(&clickhouse, &dead).await;
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
-    let _ = direct
-        .execute(&format!("DROP TABLE IF EXISTS default.{landing}"))
-        .await;
+    for table in [&landing, &dead] {
+        let _ = direct
+            .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+            .await;
+    }
 
     assert_eq!(
         landed, want,
         "every record lands in the source's own table, a foreign _source included"
     );
-    assert!(
-        dead_lettered.is_disjoint(&want),
-        "a tenant mismatch must never reach the DLQ: {dead_lettered:?}"
+    assert_eq!(
+        dead_letters, refused,
+        "a dead letter names a tenant its topic may, and a tenant mismatch makes none"
     );
     let expected: BTreeMap<u64, (String, String)> = records
         .iter()

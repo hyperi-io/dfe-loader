@@ -58,14 +58,16 @@ const DEFAULT_ORG_ID_FIELD: &str = "_org_id";
 
 /// What the tenant policy replaced in one record.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TenantReplaced {
+pub struct TenantReplaced<'a> {
+    /// The external topic with the policy, as the config names it.
+    pub topic: &'a str,
     /// The record's `_org_id` was absent or outside the topic's allow-list.
     pub org_id: bool,
     /// The record's `_source` was absent or outside the topic's allow-list.
     pub source: bool,
 }
 
-impl TenantReplaced {
+impl TenantReplaced<'_> {
     /// Whether the policy changed anything.
     pub fn any(self) -> bool {
         self.org_id || self.source
@@ -236,14 +238,30 @@ impl Router {
     /// is absent or outside the topic's allow-list is replaced with the
     /// source's own value. The record is never rejected. Any other topic is
     /// untouched.
+    ///
+    /// A dead letter read back from a pinned topic carries the header its
+    /// record claimed, so it is held to the policy of the topic it names as its
+    /// source.
     #[inline]
-    pub fn enforce_external_tenant(&self, topic: &str, value: &mut Value) -> TenantReplaced {
-        let Some(policy) = self.external.get(topic) else {
+    pub fn enforce_external_tenant(&self, topic: &str, value: &mut Value) -> TenantReplaced<'_> {
+        if self.external.is_empty() {
+            return TenantReplaced::default();
+        }
+        let dead_letter = self.pinned.contains_key(topic);
+        let origin = if dead_letter {
+            value.pointer("/source/topic").and_then(Value::as_str)
+        } else {
+            Some(topic)
+        };
+        let Some(policy) = origin.and_then(|topic| self.external.get(topic)) else {
             return TenantReplaced::default();
         };
 
         let org_field = self.org_id_field.as_deref().unwrap_or(DEFAULT_ORG_ID_FIELD);
-        let mut replaced = TenantReplaced::default();
+        let mut replaced = TenantReplaced {
+            topic: &policy.topic,
+            ..TenantReplaced::default()
+        };
 
         if needs_replacing(get_value_path(value, org_field), true, |org| {
             org == policy.org_id || policy.allowed_org_ids.iter().any(|a| a == org)
@@ -252,7 +270,9 @@ impl Router {
             replaced.org_id = true;
         }
 
-        for path in &self.source_paths {
+        // A dead letter's other fields are its app's own, the topic it names among them.
+        let paths = self.source_paths.iter();
+        for path in paths.filter(|path| !dead_letter || *path == SOURCE_FIELD) {
             let required = path == SOURCE_FIELD;
             if needs_replacing(get_value_path(value, path), required, |source| {
                 source == policy.source || policy.allowed_sources.iter().any(|a| a == source)

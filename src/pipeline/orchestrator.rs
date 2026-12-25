@@ -1109,16 +1109,14 @@ impl Orchestrator {
 
                                 // Pre-route failures only the DLQ can take.
                                 let mut rejected = Vec::with_capacity(dlq_entries.len());
+                                let mut causes = super::coordinator::DlqCauses::default();
                                 for (idx, reason) in dlq_entries {
                                     let msg = &batch[idx];
-                                    super::coordinator::record_dlq_routed(
-                                        "pre_route",
-                                        &reason,
-                                        &msg.location(),
-                                    );
+                                    causes.count("pre_route", &reason, None, &reason, msg);
                                     rejected.push(super::coordinator::dead_letter(msg, reason));
                                     self.memory_guard.release(msg.admitted_bytes());
                                 }
+                                causes.log();
                                 self.queue_dead_letters(rejected);
 
                                 Some(pass_indices)
@@ -1887,15 +1885,18 @@ impl Orchestrator {
             return;
         }
         let reason = crate::payload::depth::too_deep_reason();
+        let mut causes = super::coordinator::DlqCauses::default();
         let dead_letters = too_deep
             .into_iter()
             .map(|msg| {
                 if let Some(ref m) = self.metrics {
                     m.record_json_too_deep();
                 }
-                self.intake_dead_letter(msg, "json_depth", reason.clone())
+                causes.count("json_depth", &reason, None, &reason, &msg);
+                self.intake_dead_letter(msg, reason.clone())
             })
             .collect();
+        causes.log();
         self.queue_dead_letters(dead_letters);
     }
 
@@ -1908,6 +1909,7 @@ impl Orchestrator {
         if duplicated.is_empty() {
             return;
         }
+        let mut causes = super::coordinator::DlqCauses::default();
         let dead_letters = duplicated
             .into_iter()
             .map(|(msg, key)| {
@@ -1915,9 +1917,11 @@ impl Orchestrator {
                     m.record_duplicate_header();
                 }
                 let reason = crate::payload::header_keys::duplicate_header_reason(key);
-                self.intake_dead_letter(msg, "duplicate_header", reason)
+                causes.count("duplicate_header", key, None, &reason, &msg);
+                self.intake_dead_letter(msg, reason)
             })
             .collect();
+        causes.log();
         self.queue_dead_letters(dead_letters);
     }
 
@@ -1931,6 +1935,7 @@ impl Orchestrator {
             return;
         }
         let mut dead_letters = Vec::new();
+        let mut causes = super::coordinator::DlqCauses::default();
         for over in over_cap {
             if let Some(ref m) = self.metrics {
                 m.record_over_record_cap();
@@ -1962,11 +1967,13 @@ impl Orchestrator {
                     timestamp_ms,
                     token: token.clone(),
                 };
-                let mut letter = self.intake_dead_letter(part, "record_cap", reason);
+                causes.count("record_cap", "", None, &reason, &part);
+                let mut letter = self.intake_dead_letter(part, reason);
                 letter.records = span.records;
                 dead_letters.push(letter);
             }
         }
+        causes.log();
         self.queue_dead_letters(dead_letters);
     }
 
@@ -1974,14 +1981,12 @@ impl Orchestrator {
     fn intake_dead_letter(
         &mut self,
         msg: crate::kafka::KafkaMessage,
-        action: &str,
         reason: String,
     ) -> DeadLetter {
         // The ledger ignores a settle for a row it never admitted.
         if self.holds_answers {
             self.acks.admit(seq_of(msg.offset));
         }
-        super::coordinator::record_dlq_routed(action, &reason, &msg.location());
         let source = scalo::dlq::DlqSource::kafka(&*msg.topic, msg.partition, msg.offset);
         let entry = DlqEntry::new("loader", reason, Vec::from(msg.payload)).with_source(source);
         DeadLetter::new(entry, msg.token)
@@ -2482,12 +2487,14 @@ impl Orchestrator {
         }
         if !self.holds_answers {
             warn!(count = messages.len(), "Pending-schema messages to DLQ");
+            let mut causes = super::coordinator::DlqCauses::default();
             let dead_letters = messages
                 .into_iter()
                 .map(|(msg, reason)| {
-                    expire_pending(&self.memory_guard, &self.metrics, msg, &reason)
+                    expire_pending(&self.memory_guard, &self.metrics, msg, &reason, &mut causes)
                 })
                 .collect();
+            causes.log();
             self.queue_dead_letters(dead_letters);
             return;
         }
@@ -3479,13 +3486,14 @@ fn format_pending_reason(reason: &super::pending_schema::ExpireReason) -> String
     }
 }
 
-/// Security-event category label for a pending-schema DLQ reason.
-fn pending_reason_label(reason: &super::pending_schema::ExpireReason) -> &'static str {
+/// Security-event category label for a pending-schema DLQ reason, and the
+/// table it names.
+fn pending_reason_label(reason: &super::pending_schema::ExpireReason) -> (&'static str, &str) {
     use super::pending_schema::ExpireReason;
     match reason {
-        ExpireReason::AgeExceeded { .. } => "schema_pending_timeout",
-        ExpireReason::GlobalCapEviction { .. } => "pending_schema_global_overflow",
-        ExpireReason::Shutdown { .. } => "schema_pending_shutdown",
+        ExpireReason::AgeExceeded { table, .. } => ("schema_pending_timeout", table),
+        ExpireReason::GlobalCapEviction { table } => ("pending_schema_global_overflow", table),
+        ExpireReason::Shutdown { table } => ("schema_pending_shutdown", table),
     }
 }
 
@@ -3782,15 +3790,20 @@ fn element_bytes(payload: &Bytes, element: &[u8]) -> Bytes {
     )
 }
 
-/// Twice the most events dfe-receiver takes in one request, so no batch DFE
-/// makes is over the cap however small the pod.
+/// Twice the most events dfe-receiver takes in one request, kept however small
+/// the pod.
 const MIN_RECORD_CAP: usize = 200_000;
 
+/// Bytes one record costs between the split and its insert, for a record with
+/// no fields: the message, its row and the columns the loader fills itself.
+/// Measured as resident memory, and a record's own fields come on top.
+const RECORD_COST: u64 = 1_300;
+
 /// The most records one message may split into, for a memory guard of
-/// `limit_bytes`: the records themselves take at most a quarter of it.
+/// `limit_bytes`: above the floor, records with no fields and their rows take
+/// at most a quarter of it.
 fn record_cap(limit_bytes: u64) -> usize {
-    let per_record = size_of::<crate::kafka::KafkaMessage>() as u64;
-    usize::try_from(limit_bytes / 4 / per_record)
+    usize::try_from(limit_bytes / 4 / RECORD_COST)
         .unwrap_or(usize::MAX)
         .max(MIN_RECORD_CAP)
 }
@@ -3914,21 +3927,19 @@ pub(crate) fn split_batched_records(
     fan
 }
 
-/// Retire a message whose schema never arrived: surface it (security event
-/// and metric), release its tracked memory, and build its DLQ entry. The loss
-/// is surfaced, never silent (#36).
+/// Retire a message whose schema never arrived: surface it (in `causes` and a
+/// metric), release its tracked memory, and build its DLQ entry. The loss is
+/// surfaced, never silent (#36).
 fn expire_pending(
     memory_guard: &MemoryGuard,
     metrics: &Option<Metrics>,
     msg: crate::kafka::KafkaMessage,
     reason: &ExpireReason,
+    causes: &mut super::coordinator::DlqCauses,
 ) -> DeadLetter {
     let reason_str = format_pending_reason(reason);
-    super::coordinator::record_dlq_routed(
-        pending_reason_label(reason),
-        &reason_str,
-        &msg.location(),
-    );
+    let (label, table) = pending_reason_label(reason);
+    causes.count(label, table, None, &reason_str, &msg);
     if let Some(m) = metrics {
         m.record_pending_schema_expired();
     }
@@ -3960,11 +3971,12 @@ mod tests {
 
     #[test]
     fn the_record_cap_follows_the_memory_limit_and_never_drops_under_its_floor() {
-        let per_record = size_of::<crate::kafka::KafkaMessage>() as u64;
         assert_eq!(record_cap(0), MIN_RECORD_CAP);
-        assert_eq!(record_cap(1_000_000 * 4 * per_record), 1_000_000);
-        // The figure docs/operations.md gives for the chart's 512 MiB limit.
-        assert_eq!(record_cap(512 * 1024 * 1024 * 85 / 100), 792_257);
+        assert_eq!(record_cap(1_000_000 * 4 * RECORD_COST), 1_000_000);
+        // The figures docs/operations.md gives for a 512 MiB and a 4 GiB pod.
+        let guard = |pod_mib: u64| pod_mib * 1024 * 1024 * 85 / 100;
+        assert_eq!(record_cap(guard(512)), MIN_RECORD_CAP);
+        assert_eq!(record_cap(guard(4096)), 702_061);
     }
 
     /// The bytes tracked for a record grow with the struct that holds it.

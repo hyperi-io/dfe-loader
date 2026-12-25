@@ -65,6 +65,8 @@ mod offset;
 mod property;
 #[cfg(feature = "testcontainers")]
 mod raw_capture_e2e;
+#[cfg(feature = "testcontainers")]
+mod record_memory;
 mod resilience;
 mod rls;
 mod schema;

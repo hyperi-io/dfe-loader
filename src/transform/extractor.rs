@@ -171,6 +171,8 @@ struct TablePlan {
     directives: Box<[ColumnDirectives]>,
     /// Whether `ClickHouse` generates each column, in the same order.
     generated: Box<[bool]>,
+    /// The columns a row fills whatever its record holds.
+    filled: usize,
     /// Source paths more than one column of this table reads.
     contended: FxHashSet<Box<str>>,
     /// Whether the table has a `_json` column to keep the whole payload in.
@@ -480,11 +482,26 @@ impl HeaderExtractor {
             );
         }
 
+        // Counted high where a directive skips the column: a spare slot, not a missing one.
+        let filled = schema
+            .columns
+            .iter()
+            .zip(&directives)
+            .filter(|(col, directives)| {
+                matches!(
+                    col.name.as_str(),
+                    "_org_id" | "_timestamp" | "_timestamp_received"
+                ) || directives.default.is_some()
+                    || (sources_json && col.name == "_json")
+            })
+            .count();
+
         TablePlan {
             columns: schema.columns.iter().map(|col| col.name.clone()).collect(),
             ddl_version,
             directives,
             generated: schema.columns.iter().map(is_generated).collect(),
+            filled,
             contended,
             stores_payload: !sources_json && schema.columns.iter().any(|col| col.name == "_json"),
             sources_json,
@@ -549,7 +566,6 @@ impl HeaderExtractor {
     ) -> HeaderExtraction {
         // Ingest time is stamped to the millisecond.
         let now = datetime::ingest_now();
-        let mut map = Map::with_capacity(schema.columns.len());
         // A table the snapshot lacks, or that changed since, takes the lock.
         let rebuilt;
         let snapshot = current_plan(&plans.plans, table, schema, plans.ddl_version);
@@ -569,6 +585,8 @@ impl HeaderExtractor {
         let Value::Object(mut parsed) = value else {
             return HeaderExtraction::empty("payload is not a JSON object");
         };
+        // Sized by what this record can fill, since the row is held until its insert.
+        let mut map = Map::with_capacity(schema.columns.len().min(parsed.len() + plan.filled));
 
         for (col, directives) in schema.columns.iter().zip(&plan.directives) {
             let name = &col.name;

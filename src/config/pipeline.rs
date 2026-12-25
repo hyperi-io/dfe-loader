@@ -767,6 +767,8 @@ impl DlqConfig {
             file: FileDlqConfig {
                 enabled: self.file_enabled,
                 path: self.file_path.clone().into(),
+                // Dead letters hold customer records.
+                write: scalo::io::FileWriteOptions::default().private_by_default(),
                 ..FileDlqConfig::default()
             },
             kafka,

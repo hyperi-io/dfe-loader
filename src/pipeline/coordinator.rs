@@ -22,11 +22,91 @@ use super::pending_schema::{EnqueueOutcome, PendingOverflow, PendingSchemaBuffer
 use super::types::{AbsentTables, ProcessedMessage};
 use super::unsettled::DeadLetter;
 
+/// The causes a batch logs by name. Any more share one line, because the table
+/// a cause names can come from the record.
+const MAX_CAUSES: usize = 16;
+
+/// Why a batch's records went to the DLQ, one entry a cause, so a batch writes
+/// a line a cause however many records a sender puts in it.
+#[derive(Default)]
+pub(crate) struct DlqCauses(Vec<DlqCause>);
+
+struct DlqCause {
+    action: &'static str,
+    cause: String,
+    /// The input check the records failed, which gets a security event as well.
+    check: Option<&'static str>,
+    /// The first record's own reason and place.
+    reason: String,
+    first: String,
+    dead_letters: u64,
+}
+
+impl DlqCauses {
+    /// Count a dead letter made from `msg` under `cause`.
+    pub(crate) fn count(
+        &mut self,
+        action: &'static str,
+        cause: &str,
+        check: Option<&'static str>,
+        reason: &str,
+        msg: &KafkaMessage,
+    ) {
+        let known = self
+            .0
+            .iter()
+            .position(|seen| seen.action == action && seen.cause == cause);
+        if let Some(at) = known.or((self.0.len() > MAX_CAUSES).then_some(MAX_CAUSES)) {
+            self.0[at].dead_letters += 1;
+            return;
+        }
+        let first = msg.location();
+        self.0.push(if self.0.len() == MAX_CAUSES {
+            DlqCause {
+                action: "other",
+                cause: String::new(),
+                check: None,
+                reason: format!(
+                    "more than {MAX_CAUSES} causes in one batch, the rest counted here"
+                ),
+                first,
+                dead_letters: 1,
+            }
+        } else {
+            DlqCause {
+                action,
+                cause: cause.to_string(),
+                check,
+                reason: reason.to_string(),
+                first,
+                dead_letters: 1,
+            }
+        });
+    }
+
+    /// Write the batch's lines: `data.dlq_routed` for each cause, and
+    /// `input.validation_failure` for each that failed an input check.
+    pub(crate) fn log(self) {
+        use scalo::logger::security::{SecurityEvent, SecurityOutcome};
+
+        for cause in self.0 {
+            let count = format!("dead_letters={}", cause.dead_letters);
+            let write = |event, action, reason| {
+                SecurityEvent::new(event, action, SecurityOutcome::Failure)
+                    .reason(reason)
+                    .resource(&cause.first)
+                    .detail(&count)
+                    .emit();
+            };
+            write("data.dlq_routed", cause.action, &cause.reason);
+            if let Some(check) = cause.check {
+                write("input.validation_failure", check, &cause.cause);
+            }
+        }
+    }
+}
+
 /// Emit the `data.dlq_routed` security event, naming what was dead-lettered.
-///
-/// Built here rather than through scalo's `record_dlq` because that passes its
-/// context as `detail`, which scalo's failure-level event never writes
-/// (scalo-rs#145). `resource` is written, so the location goes there.
 pub(crate) fn record_dlq_routed(action: &str, reason: &str, resource: &str) {
     use scalo::logger::security::{SecurityEvent, SecurityOutcome};
 
@@ -116,6 +196,7 @@ impl BatchCoordinator<'_> {
         let mut by_topic: rustc_hash::FxHashMap<&str, (String, u64)> =
             rustc_hash::FxHashMap::default();
 
+        let mut causes = DlqCauses::default();
         for (msg, result) in messages.zip(results) {
             match result {
                 Ok(mut processed) => {
@@ -174,15 +255,9 @@ impl BatchCoordinator<'_> {
                             if let Some(m) = self.metrics {
                                 m.record_pending_schema_overflow();
                             }
-                            record_dlq_routed(
-                                "pending_schema_overflow",
-                                &format!("per-table cap exceeded for {t}"),
-                                &msg.location(),
-                            );
-                            outcome.dead_letters.push(dead_letter(
-                                msg,
-                                format!("pending_schema_per_table_overflow table={t}"),
-                            ));
+                            let reason = format!("pending_schema_per_table_overflow table={t}");
+                            causes.count("pending_schema_overflow", &t, None, &reason, msg);
+                            outcome.dead_letters.push(dead_letter(msg, reason));
                             self.memory_guard.release(msg.admitted_bytes());
                         }
                     }
@@ -190,13 +265,21 @@ impl BatchCoordinator<'_> {
                 Err(e) => {
                     outcome.errors += 1;
                     let reason = e.to_string();
-                    record_dlq_routed("processing", &reason, &msg.location());
+                    causes.count(
+                        "processing",
+                        e.cause().unwrap_or(&reason),
+                        e.failed_check(),
+                        &reason,
+                        msg,
+                    );
                     debug!(error = %e, "Message queued for DLQ");
                     outcome.dead_letters.push(dead_letter(msg, reason));
                     self.memory_guard.release(msg.admitted_bytes());
                 }
             }
         }
+
+        causes.log();
 
         for (topic, (table, records)) in by_topic {
             super::processor::log_routing_field_absent(topic, &table, records);
@@ -226,7 +309,7 @@ mod tests {
     use crate::pipeline::types::{AbsentTables, ProcessedMessage};
     use crate::transform::ComputedColumnCache;
 
-    use super::{BatchCoordinator, BatchOutcome, record_dlq_routed};
+    use super::{BatchCoordinator, BatchOutcome, MAX_CAUSES, record_dlq_routed};
 
     fn make_kafka_message(
         payload: &[u8],
@@ -420,7 +503,7 @@ mod tests {
             42,
         )];
         let results: Vec<crate::Result<ProcessedMessage>> =
-            vec![Err(crate::Error::Json("format rejected".to_string()))];
+            vec![Err(crate::Error::Transform("format rejected".to_string()))];
 
         let capture = DlqEventCapture::default();
         tracing::subscriber::with_default(capture.clone(), || {
@@ -437,6 +520,75 @@ mod tests {
         );
         let reason = events[0].get("reason").map(String::as_str).unwrap_or("");
         assert!(reason.contains("format rejected"), "{events:?}");
+    }
+
+    /// However many records a batch refuses, it writes one line a cause with the
+    /// count, and the causes past the cap share one.
+    #[test]
+    fn a_batch_writes_one_line_a_cause_with_its_count() {
+        install_process_dispatcher();
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            limit_bytes: 1_073_741_824,
+            ..Default::default()
+        });
+        let mut buffer_manager = BufferManager::new(&BufferConfig::default());
+        let mut capture_overrides = CaptureOverrides::new(&MetadataConfig::default());
+        let mut field_mapping_cache = None;
+        let mut computed_column_cache = ComputedColumnCache::new(ComputedColumnsConfig::default());
+        let mut pending = make_pending();
+        let mut coord = make_coordinator(
+            &mut buffer_manager,
+            &mut capture_overrides,
+            &mut field_mapping_cache,
+            &mut computed_column_cache,
+            &None,
+            &guard,
+            &mut pending,
+        );
+        let messages: Vec<KafkaMessage> = (0..300)
+            .map(|n| make_kafka_message(b"x", "t", 0, n))
+            .collect();
+        let mut lines = |results: Vec<crate::Result<ProcessedMessage>>| -> Vec<(String, String)> {
+            let capture = DlqEventCapture::default();
+            tracing::subscriber::with_default(capture.clone(), || {
+                coord.apply_results(results, &messages);
+            });
+            let mut events = capture.events.lock().expect("capture lock");
+            events
+                .iter_mut()
+                .map(|event| {
+                    let mut field = |name: &str| event.remove(name).unwrap_or_default();
+                    (field("detail"), field("resource"))
+                })
+                .collect()
+        };
+
+        // Two causes, with a text of their own for every record.
+        let refused = (0..300)
+            .map(|n| {
+                let payload = match n % 3 {
+                    0 => format!("text {n}"),
+                    _ => format!("{}{{\"a\":tru}}", " ".repeat(n)),
+                };
+                Err(crate::payload::parse::parse_payload(payload.as_bytes())
+                    .expect_err("not a record"))
+            })
+            .collect();
+        let line = |count: usize, offset: usize| {
+            (
+                format!("dead_letters={count}"),
+                format!("topic=t partition=0 offset={offset}"),
+            )
+        };
+        assert_eq!(lines(refused), [line(100, 0), line(200, 1)]);
+
+        // A cause of its own for every record.
+        let named = (0..300)
+            .map(|n| Err(crate::Error::Config(format!("cause {n}"))))
+            .collect();
+        let named = lines(named);
+        assert_eq!(named.len(), MAX_CAUSES + 1);
+        assert_eq!(named[MAX_CAUSES], line(300 - MAX_CAUSES, MAX_CAUSES));
     }
 
     /// The DLQ security callsite is shared by the whole process. A first hit on
@@ -619,7 +771,7 @@ mod tests {
             make_kafka_message(b"bad2", "topic", 0, 11),
         ];
         let results: Vec<crate::Result<ProcessedMessage>> = vec![
-            Err(crate::Error::Json("parse failed".to_string())),
+            Err(crate::Error::Transform("parse failed".to_string())),
             Err(crate::Error::Transform("missing field".to_string())),
         ];
 
@@ -681,7 +833,7 @@ mod tests {
         ];
         let results: Vec<crate::Result<ProcessedMessage>> = vec![
             Ok(make_processed("dfe.events")),
-            Err(crate::Error::Json("parse error".to_string())),
+            Err(crate::Error::Transform("parse error".to_string())),
             Ok(make_processed("dfe.metrics")),
             Err(crate::Error::Schema("schema mismatch".to_string())),
             Ok(make_processed("dfe.events")),
@@ -725,7 +877,7 @@ mod tests {
             .map(|n| make_kafka_message(b"e", "topic", 0, n))
             .collect();
         let results: Vec<crate::Result<ProcessedMessage>> = (0..2_000)
-            .map(|n| Err(crate::Error::Json(format!("err{n}"))))
+            .map(|n| Err(crate::Error::Transform(format!("err{n}"))))
             .collect();
 
         let outcome = coord.apply_results(results, &messages);
@@ -760,7 +912,7 @@ mod tests {
         // 50-byte payload — memory should be released on error
         let messages = vec![make_kafka_message(&[0u8; 50], "topic", 0, 1)];
         let results: Vec<crate::Result<ProcessedMessage>> =
-            vec![Err(crate::Error::Json("fail".to_string()))];
+            vec![Err(crate::Error::Transform("fail".to_string()))];
         guard.add_bytes(messages[0].admitted_bytes() + 50);
 
         coord.apply_results(results, &messages);
@@ -798,7 +950,7 @@ mod tests {
         let messages: Vec<&KafkaMessage> = vec![&msg1, &msg2];
         let results: Vec<crate::Result<ProcessedMessage>> = vec![
             Ok(make_processed("dfe.events")),
-            Err(crate::Error::Json("parse fail".to_string())),
+            Err(crate::Error::Transform("parse fail".to_string())),
         ];
 
         let outcome = coord.apply_results_refs(results, &messages);
