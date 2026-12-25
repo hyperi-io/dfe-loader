@@ -58,7 +58,6 @@
         "password": "",
         "protocol": "http",
         "insert_format": "rowbinary",
-        "tables": [],
         "tls": null,
         "allow_insecure_transport": false,
         "connect_timeout_ms": 5000,
@@ -455,7 +454,7 @@
           "default": "dfe-loader"
         },
         "topics": {
-          "description": "Explicit topic list. Empty = auto-discover every `*_load` / `*_land`\ntopic on the broker, with load-over-land fallback applied. The\nloader's own DLQ topic is never discovered.",
+          "description": "Explicit topic list. Empty = auto-discover every topic on the broker that\nends in one of `routing.topic_suffixes` (`_land` and `_load` unless set),\nwith load-over-land fallback applied. The loader's own DLQ topic is\nnever discovered.",
           "type": "array",
           "items": {
             "type": "string"
@@ -463,7 +462,7 @@
           "default": []
         },
         "topic_regex": {
-          "description": "Regex that replaces the `*_load` / `*_land` match when auto-discovering.\nIgnored when `topics` is set.",
+          "description": "Regex that replaces the `routing.topic_suffixes` match when auto-discovering.\nIgnored when `topics` is set.",
           "type": [
             "string",
             "null"
@@ -1134,13 +1133,6 @@
           "$ref": "#/$defs/InsertFormat",
           "default": "rowbinary"
         },
-        "tables": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        },
         "tls": {
           "anyOf": [
             {
@@ -1254,21 +1246,21 @@
           "default": 60
         },
         "pending_max_per_table": {
-          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: on Kafka by\npausing the assigned partitions, which needs `self_regulation.enabled`.\nWith self-regulation off, Kafka takes the cap once the table's first\nschema fetch answers, and past it messages route to DLQ with a security\nevent.",
+          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: on Kafka by\npausing the assigned partitions, which needs `self_regulation.enabled`.\nWith self-regulation off, Kafka takes the cap once the table's first\nschema fetch answers, and past it messages route to DLQ with a security\nevent. With `kafka.acknowledgements.enabled` off as well, Kafka stops\npolling instead, and past `max.poll.interval.ms` it loses its partitions.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1000
         },
         "pending_max_total": {
-          "description": "Max messages buffered across all tables. At this cap intake stops until\nthe buffer drains, except on Kafka with `self_regulation.enabled` off,\nwhere the oldest entry across tables is evicted to the DLQ.",
+          "description": "Max messages buffered across all tables. At this cap intake stops until\nthe buffer drains. On Kafka with `self_regulation.enabled` off and\n`kafka.acknowledgements.enabled` on, the oldest entry across tables is\nevicted to the DLQ instead.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 10000
         },
         "pending_max_age_secs": {
-          "description": "Max age of a pending message before it is routed to DLQ. On gRPC with\nno working DLQ, messages keep waiting for their schema instead.",
+          "description": "Max age of a pending message before it is routed to DLQ. On gRPC with\n`grpc.acknowledgements.enabled` its sender is answered to retry instead.\nWhere nothing re-delivers it and no DLQ works, it keeps waiting.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -1741,7 +1733,7 @@
       "type": "object",
       "properties": {
         "limit_bytes": {
-          "description": "Maximum memory for buffers in bytes. 0 = auto-detect (67% of available)",
+          "description": "Maximum memory for buffers in bytes. 0 = auto-detect: 85% of the\ncontainer's limit, or of the host's memory where there is none.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -2231,7 +2223,7 @@
           "default": "rename"
         },
         "builtin": {
-          "description": "Built-in mapping preset: \"ecs\", \"cim\", \"beats\", or \"none\"",
+          "description": "Built-in mapping preset: \"ecs\", \"ocsf\", \"cim\", \"beats\", or \"none\"",
           "type": "string",
           "default": "none"
         },

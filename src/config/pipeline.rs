@@ -904,7 +904,8 @@ impl Default for BufferConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct MemoryConfig {
-    /// Maximum memory for buffers in bytes. 0 = auto-detect (67% of available)
+    /// Maximum memory for buffers in bytes. 0 = auto-detect: 85% of the
+    /// container's limit, or of the host's memory where there is none.
     pub limit_bytes: usize,
     /// Pressure threshold (0.0-1.0) - pause consumption above this
     pub pressure_threshold: f64,
@@ -1274,14 +1275,17 @@ pub struct SchemaConfig {
     /// pausing the assigned partitions, which needs `self_regulation.enabled`.
     /// With self-regulation off, Kafka takes the cap once the table's first
     /// schema fetch answers, and past it messages route to DLQ with a security
-    /// event.
+    /// event. With `kafka.acknowledgements.enabled` off as well, Kafka stops
+    /// polling instead, and past `max.poll.interval.ms` it loses its partitions.
     pub pending_max_per_table: usize,
     /// Max messages buffered across all tables. At this cap intake stops until
-    /// the buffer drains, except on Kafka with `self_regulation.enabled` off,
-    /// where the oldest entry across tables is evicted to the DLQ.
+    /// the buffer drains. On Kafka with `self_regulation.enabled` off and
+    /// `kafka.acknowledgements.enabled` on, the oldest entry across tables is
+    /// evicted to the DLQ instead.
     pub pending_max_total: usize,
     /// Max age of a pending message before it is routed to DLQ. On gRPC with
-    /// no working DLQ, messages keep waiting for their schema instead.
+    /// `grpc.acknowledgements.enabled` its sender is answered to retry instead.
+    /// Where nothing re-delivers it and no DLQ works, it keeps waiting.
     pub pending_max_age_secs: u64,
 }
 
@@ -1363,7 +1367,7 @@ pub struct FieldMappingConfig {
     /// - copy: source field retained, value cloned to destination
     pub default_action: String,
 
-    /// Built-in mapping preset: "ecs", "cim", "beats", or "none"
+    /// Built-in mapping preset: "ecs", "ocsf", "cim", "beats", or "none"
     pub builtin: String,
 
     /// External remap file paths (CSV/YAML/JSON, loaded in order)

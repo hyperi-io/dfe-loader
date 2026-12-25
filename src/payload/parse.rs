@@ -143,8 +143,8 @@ pub fn has_ndjson_boundary(payload: &[u8]) -> bool {
 /// Split a batch of records carried as newline-separated JSON objects into the
 /// raw bytes of each record, each a subslice of `payload`.
 ///
-/// dfe-transform-elastic batches its output this way and every stage below the
-/// split takes one message to be one record, so a single-value parser meets the
+/// A producer may batch its output this way and every stage below the split
+/// takes one message to be one record, so a single-value parser meets the
 /// second object and the whole message is lost (#184). Only a body that is two
 /// or more objects with nothing but whitespace between them is a batch: one
 /// object, a truncated tail, or a value that is not an object is left untouched

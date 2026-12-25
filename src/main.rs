@@ -266,7 +266,8 @@ fn wants_heap_source(source: &scalo::memory::UsageSource) -> bool {
 }
 
 /// Binds the listener on `DFE_LOADER_METRICS_ADDRESS`, a flat name scalo's cascade never reads,
-/// unless `--metrics-addr` or `METRICS_ADDR` set an address.
+/// unless `--metrics-addr` or `METRICS_ADDR` set an address. The process environment alone is
+/// read: `run_app` loads `./.env` after this.
 fn apply_flat_metrics_addr(common: &mut CommonArgs) {
     let given = common.metrics_addr.as_deref().unwrap_or_default();
     if given.trim().is_empty() {

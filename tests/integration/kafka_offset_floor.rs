@@ -43,6 +43,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use super::grpc_outage::{
     SIGXFSZ, STOPPED, clickhouse_address, counter_value, dead_lettered_ids, dead_letters,
@@ -50,6 +52,7 @@ use super::grpc_outage::{
     start_ready, too_deep_record, wait_dead_lettered, wait_landed, wait_metric, watch_readiness,
     with_file_dlq,
 };
+use super::kafka_rebalance::EventCount;
 use super::kafka_transport_e2e::{ensure_topic, make_producer, wait_for_broker};
 use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::TestInfrastructure;
@@ -675,10 +678,16 @@ async fn a_burst_for_a_listed_table_lands_with_no_later_schema_read() {
 }
 
 /// A burst for a table the loader can't read yet, larger than the buffer, waits
-/// on the topic: once the read answers, every record lands and none reaches the
-/// DLQ.
+/// on the topic, and the loader says so: once the read answers, every record
+/// lands and none reaches the DLQ.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands() {
+    let paused = EventCount::of("Pending-schema buffer is full");
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new("warn,dfe_loader=info"))
+        .with(paused.clone())
+        .with(tracing_subscriber::fmt::layer().with_test_writer())
+        .init();
     let infra = TestInfrastructure::new(test_name!(), true, true).await;
     let clickhouse = clickhouse_address(&infra).await;
     let bootstrap = kafka_bootstrap(&infra).await;
@@ -736,7 +745,9 @@ async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands() {
         )
         .await;
     }
-    tokio::time::sleep(UNREAD).await;
+    let until = tokio::time::Instant::now() + UNREAD;
+    let received = received_once_still(&manager, UNREAD).await;
+    tokio::time::sleep_until(until).await;
     let dead_while_unread = dead_lettered_ids(dlq_dir.path());
 
     proxy.allow_reads();
@@ -755,6 +766,11 @@ async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands() {
         dead_while_unread.is_empty() && dead_lettered.is_empty(),
         "records reached the DLQ for a full buffer: {dead_while_unread:?} {dead_lettered:?}"
     );
+    assert!(
+        received <= BURST as f64,
+        "the loader received {received} records, all of the burst, with its buffer full"
+    );
+    assert!(paused.hits() > 0, "nothing said intake had stopped");
     let lost: Vec<u64> = burst.difference(&landed).copied().collect();
     assert!(
         lost.is_empty(),
@@ -887,13 +903,16 @@ async fn set_offsets_record_limit(bootstrap: &str, bytes: &str) {
 
 /// A commit the broker refuses on every try stays owed: once the broker takes
 /// commits again the watermark reaches the rows written, with no new record.
+#[test_case::test_case(true ; "committed once written")]
+#[test_case::test_case(false ; "committed at receipt")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_commit_is_sent_again_with_no_new_record() {
-    let infra = TestInfrastructure::new(test_name!(), true, false).await;
+async fn a_refused_commit_is_sent_again_with_no_new_record(acknowledgements: bool) {
+    let test = format!("refused_commit_{acknowledgements}");
+    let infra = TestInfrastructure::new(&test, true, false).await;
     let clickhouse = clickhouse_address(&infra).await;
     // A broker of its own: refusing commits there would refuse every test's.
     let port = free_port();
-    let _kafka = start_kafka_on(test_name!(), port).await;
+    let _kafka = start_kafka_on(&test, port).await;
     let bootstrap = format!("127.0.0.1:{port}");
     wait_for_broker(&bootstrap).await;
     let direct = query_client(&clickhouse);
@@ -909,7 +928,8 @@ async fn a_refused_commit_is_sent_again_with_no_new_record() {
     let group = format!("dfe-{landing}");
     ensure_topic(&bootstrap, &topic).await;
 
-    let config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &landing);
+    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &landing);
+    config.kafka.acknowledgements.enabled = acknowledgements;
     let (shutdown, loader) = start_loader(config);
     let producer = make_producer(&bootstrap);
     wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
@@ -1497,13 +1517,18 @@ async fn a_clickhouse_restart_holds_the_commit_and_pauses_intake_without_a_resta
 const OVER_CAP: usize = 200_001;
 
 /// A message holding more records than the cap is dead-lettered in parts the
-/// DLQ keeps whole, committed past once it holds them all, and the parts loaded
+/// DLQ keeps whole, committed past with no record after it, and the parts loaded
 /// again give every record.
-#[test_case::test_case(false ; "newline separated")]
-#[test_case::test_case(true ; "json array")]
+#[test_case::test_case(false, true ; "newline separated")]
+#[test_case::test_case(true, true ; "json array")]
+#[test_case::test_case(false, false ; "committed at receipt")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_over_the_record_cap_is_dead_lettered_in_parts_that_load(array: bool) {
-    let infra = TestInfrastructure::new(&format!("record_cap_{array}"), true, true).await;
+async fn a_message_over_the_record_cap_is_dead_lettered_in_parts_that_load(
+    array: bool,
+    acknowledgements: bool,
+) {
+    let test = format!("record_cap_{array}_{acknowledgements}");
+    let infra = TestInfrastructure::new(&test, true, true).await;
     let clickhouse = clickhouse_address(&infra).await;
     let bootstrap = kafka_bootstrap(&infra).await;
     let direct = query_client(&clickhouse);
@@ -1525,6 +1550,7 @@ async fn a_message_over_the_record_cap_is_dead_lettered_in_parts_that_load(array
     // Small enough that the cap sits at its floor, whatever the host holds.
     config.memory.limit_bytes = 64 * 1024 * 1024;
     config.buffer.flush_rows = 100_000;
+    config.kafka.acknowledgements.enabled = acknowledgements;
     let manager = MetricsManager::new("loader_cap_it");
     let metrics = Metrics::new(&manager);
     let state = readiness_state(metrics.clone());
@@ -1547,7 +1573,17 @@ async fn a_message_over_the_record_cap_is_dead_lettered_in_parts_that_load(array
         .expect("producer creation");
     let offset = produce(&large, &topic, &message).await;
     let after = wait_committed(&bootstrap, &group, &topic, offset + 1).await;
-    let dead = dead_letters(dlq_dir.path());
+    // A commit at receipt leaves before the DLQ write does.
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut dead = dead_letters(dlq_dir.path());
+    while !dead
+        .first()
+        .is_some_and(|part| part.reason.ends_with(&format!(" of {}", dead.len())))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        dead = dead_letters(dlq_dir.path());
+    }
     let counted = counter_value(&manager, "over_record_cap_total", "");
     let cut = counter_value(&manager, "dlq_payload_truncated_total", "");
 

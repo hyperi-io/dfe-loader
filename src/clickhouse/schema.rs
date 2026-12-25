@@ -676,6 +676,9 @@ mod tests {
         assert!(before.get("dfe.a").is_some() && before.get("dfe.b").is_none());
         let after = cache.snapshot();
         assert!(after.get("dfe.a").is_none() && after.get("dfe.b").is_some());
-        assert!(SchemaCache::new(0).snapshot().get("dfe.a").is_none());
+
+        let expired = SchemaCache::new(0);
+        expired.insert("dfe.a".to_string(), make_test_schema("a"));
+        assert!(expired.snapshot().get("dfe.a").is_none());
     }
 }

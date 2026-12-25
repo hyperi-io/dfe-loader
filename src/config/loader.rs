@@ -190,7 +190,6 @@ pub struct ClickHouseConfig {
     /// Row encoding for INSERT: `rowbinary` (default) or `jsoneachrow`. The
     /// documented spellings `row_binary` and `json_each_row` parse as aliases.
     pub insert_format: crate::clickhouse::InsertFormat,
-    pub tables: Vec<String>,
     pub tls: Option<TlsConfig>,
     /// Let the loader reach a host off loopback without TLS in production.
     /// Default `false`: production refuses it at startup.
@@ -215,7 +214,6 @@ impl Default for ClickHouseConfig {
             password: SensitiveString::default(),
             protocol: "http".to_string(),
             insert_format: crate::clickhouse::InsertFormat::default(),
-            tables: Vec::new(),
             tls: None,
             allow_insecure_transport: false,
             connect_timeout_ms: crate::clickhouse::config::default_connect_timeout(),
@@ -1813,7 +1811,6 @@ kafka:
         assert_eq!(config.clickhouse.database, "dfe");
         assert_eq!(config.clickhouse.username, "default");
         assert_eq!(config.clickhouse.protocol, "http");
-        assert_eq!(config.clickhouse.tables, [] as [std::string::String; 0]);
         assert!(config.clickhouse.tls.is_none());
     }
 
@@ -2100,7 +2097,6 @@ kafka:
             password: SensitiveString::from("pwd"),
             protocol: "native".to_string(),
             insert_format: crate::clickhouse::InsertFormat::default(),
-            tables: vec!["events".to_string()],
             tls: None,
             ..ClickHouseConfig::default()
         };
@@ -2125,7 +2121,6 @@ kafka:
             password: SensitiveString::default(),
             protocol: "http".to_string(),
             insert_format: crate::clickhouse::InsertFormat::default(),
-            tables: vec![],
             tls: None,
             ..ClickHouseConfig::default()
         };

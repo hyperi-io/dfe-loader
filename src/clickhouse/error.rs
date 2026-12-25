@@ -668,9 +668,14 @@ mod tests {
 
     #[test]
     fn only_a_listed_code_leaves_the_rows_retryable() {
-        // The server was busy, short of memory or parts headroom, the network
-        // or Keeper failed, or an operator has to fix access or the table.
-        for retry in [159, 202, 209, 210, 241, 252, 242, 999, 60, 81, 497, 516] {
+        // The driver's list: the server was busy or short of a resource, the
+        // network or Keeper failed, or a replica was not ready.
+        let driver = [
+            95, 96, 159, 160, 173, 198, 201, 202, 203, 209, 210, 225, 236, 241, 242, 244, 252, 254,
+            279, 285, 286, 289, 290, 319, 364, 369, 384, 416, 439, 473, 529, 574, 659, 700, 733,
+            738, 745, 749, 762, 904, 999,
+        ];
+        for &retry in driver.iter().chain(RETRY_CODES) {
             assert!(
                 is_retry_code(retry),
                 "code {retry} was refused as the rows'"

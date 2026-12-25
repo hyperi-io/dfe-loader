@@ -47,11 +47,7 @@ async fn renamed_directive_applied_end_to_end_36() {
         .fetch_table_schema(&table)
         .await
         .expect("fetch schema");
-    let comments = client
-        .fetch_table_schema(&table)
-        .await
-        .map(|schema| schema.column_comments())
-        .expect("fetch column comments");
+    let comments = schema.column_comments();
 
     // Sanity: ClickHouse actually returned our @renamed comment.
     assert!(

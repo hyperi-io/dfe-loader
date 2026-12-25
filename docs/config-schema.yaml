@@ -79,7 +79,6 @@ properties:
       password: ""
       protocol: http
       insert_format: rowbinary
-      tables: []
       tls: null
       allow_insecure_transport: false
       connect_timeout_ms: 5000
@@ -404,16 +403,17 @@ $defs:
         default: dfe-loader
       topics:
         description: |-
-          Explicit topic list. Empty = auto-discover every `*_load` / `*_land`
-          topic on the broker, with load-over-land fallback applied. The
-          loader's own DLQ topic is never discovered.
+          Explicit topic list. Empty = auto-discover every topic on the broker that
+          ends in one of `routing.topic_suffixes` (`_land` and `_load` unless set),
+          with load-over-land fallback applied. The loader's own DLQ topic is
+          never discovered.
         type: array
         items:
           type: string
         default: []
       topic_regex:
         description: |-
-          Regex that replaces the `*_load` / `*_land` match when auto-discovering.
+          Regex that replaces the `routing.topic_suffixes` match when auto-discovering.
           Ignored when `topics` is set.
         type:
         - string
@@ -998,11 +998,6 @@ $defs:
           documented spellings `row_binary` and `json_each_row` parse as aliases.
         $ref: "#/$defs/InsertFormat"
         default: rowbinary
-      tables:
-        type: array
-        items:
-          type: string
-        default: []
       tls:
         anyOf:
         - $ref: "#/$defs/TlsConfig"
@@ -1126,7 +1121,8 @@ $defs:
           pausing the assigned partitions, which needs `self_regulation.enabled`.
           With self-regulation off, Kafka takes the cap once the table's first
           schema fetch answers, and past it messages route to DLQ with a security
-          event.
+          event. With `kafka.acknowledgements.enabled` off as well, Kafka stops
+          polling instead, and past `max.poll.interval.ms` it loses its partitions.
         type: integer
         format: uint
         minimum: 0
@@ -1134,8 +1130,9 @@ $defs:
       pending_max_total:
         description: |-
           Max messages buffered across all tables. At this cap intake stops until
-          the buffer drains, except on Kafka with `self_regulation.enabled` off,
-          where the oldest entry across tables is evicted to the DLQ.
+          the buffer drains. On Kafka with `self_regulation.enabled` off and
+          `kafka.acknowledgements.enabled` on, the oldest entry across tables is
+          evicted to the DLQ instead.
         type: integer
         format: uint
         minimum: 0
@@ -1143,7 +1140,8 @@ $defs:
       pending_max_age_secs:
         description: |-
           Max age of a pending message before it is routed to DLQ. On gRPC with
-          no working DLQ, messages keep waiting for their schema instead.
+          `grpc.acknowledgements.enabled` its sender is answered to retry instead.
+          Where nothing re-delivers it and no DLQ works, it keeps waiting.
         type: integer
         format: uint64
         minimum: 0
@@ -1565,7 +1563,9 @@ $defs:
     type: object
     properties:
       limit_bytes:
-        description: Maximum memory for buffers in bytes. 0 = auto-detect (67% of available)
+        description: |-
+          Maximum memory for buffers in bytes. 0 = auto-detect: 85% of the
+          container's limit, or of the host's memory where there is none.
         type: integer
         format: uint
         minimum: 0
@@ -2014,7 +2014,7 @@ $defs:
         type: string
         default: rename
       builtin:
-        description: "Built-in mapping preset: \"ecs\", \"cim\", \"beats\", or \"none\""
+        description: "Built-in mapping preset: \"ecs\", \"ocsf\", \"cim\", \"beats\", or \"none\""
         type: string
         default: none
       files:

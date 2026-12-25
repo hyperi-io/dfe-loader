@@ -275,6 +275,15 @@ async fn test_zoned_timestamps_land_at_their_utc_instant_on_both_formats() {
     let (infra, client, ch) = spin_up(test_name!()).await;
     let reader = ch.clone();
     let (native_client, native) = native_clients(&infra).await;
+    // The server's `best_effort` default would read the zone itself, so the
+    // text insert runs under the reader that cannot.
+    let ch = ch.with_setting("date_time_input_format", "basic");
+    let in_force: String = ch
+        .query("SELECT getSetting('date_time_input_format')")
+        .fetch_one()
+        .await
+        .expect("read the setting");
+    assert_eq!(in_force, "basic");
 
     let table = unique_table_name("tc_zoned_ts");
     client
@@ -716,11 +725,7 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
         .fetch_table_schema(&table)
         .await
         .expect("fetch schema");
-    let comments = client
-        .fetch_table_schema(&table)
-        .await
-        .map(|schema| schema.column_comments())
-        .expect("fetch column comments");
+    let comments = schema.column_comments();
     assert!(
         comments
             .iter()
@@ -1148,11 +1153,94 @@ async fn test_inserter_retry_on_transient_error() {
         .await
         .expect_err("insert into non-existent table must fail");
 
-    let msg = err.to_string().to_lowercase();
+    // UNKNOWN_TABLE, held for another attempt rather than read as the rows' fault.
     assert!(
-        msg.contains("unknown") || msg.contains("table") || msg.contains("insert"),
-        "error should mention table/insert failure, got: {err}"
+        matches!(&err, dfe_loader::Error::ClickHouse(reason) if reason.contains("server error code 60:")),
+        "got: {err:?}"
     );
+}
+
+/// A loopback proxy to `ClickHouse` HTTP that answers a request naming
+/// `system.tables` with code 241 and passes every other one on. A read's SQL
+/// travels in the request body.
+async fn refuse_comment_reads(upstream: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BODY: &str = "Code: 241. DB::Exception: Memory limit exceeded";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let address = listener.local_addr().expect("proxy address").to_string();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut server = tokio::net::TcpStream::connect(&upstream).await?;
+                let (mut up, mut down) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+                loop {
+                    tokio::select! {
+                        read = client.read(&mut up) => {
+                            let sent = &up[..read?];
+                            if sent.is_empty() {
+                                break;
+                            }
+                            if String::from_utf8_lossy(sent).contains("system.tables") {
+                                let refusal = format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\
+                                     Connection: close\r\n\r\n{BODY}",
+                                    BODY.len()
+                                );
+                                client.write_all(refusal.as_bytes()).await?;
+                                break;
+                            }
+                            server.write_all(sent).await?;
+                        }
+                        read = server.read(&mut down) => {
+                            let answered = &down[..read?];
+                            if answered.is_empty() {
+                                break;
+                            }
+                            client.write_all(answered).await?;
+                        }
+                    }
+                }
+                Ok::<_, std::io::Error>(())
+            });
+        }
+    });
+    address
+}
+
+/// A table COMMENT that could not be read fails the schema read, because an
+/// empty one in its place would drop the table's capture mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_comment_read_fails_the_schema_read() {
+    let (infra, client, _ch) = spin_up(test_name!()).await;
+    let table = unique_table_name("tc_comment_read");
+    create_simple_table(&client, &table).await;
+    let container = infra.clickhouse.as_ref().expect("ClickHouse container");
+    let upstream = format!("{}:{}", container.host(), container.port(8123));
+    let refused = ClickHouseQueryClient::new(&ClickHouseConfig {
+        hosts: vec![refuse_comment_reads(upstream).await],
+        database: "default".to_string(),
+        username: "default".to_string(),
+        password: crate::common::containers::clickhouse_password().into(),
+        ..Default::default()
+    })
+    .expect("a client through the proxy");
+
+    let single = refused.fetch_table_schema(&table).await.map(|_| ());
+    let bulk = refused.fetch_table_schemas(&[table]).await.map(|_| ());
+    for (read, result) in [("single", single), ("bulk", bulk)] {
+        assert!(
+            matches!(
+                &result,
+                Err(dfe_loader::clickhouse::ClickHouseError::Schema(reason))
+                    if reason.contains("server error code 241:")
+            ),
+            "{read}: {result:?}"
+        );
+    }
 }
 
 /// The bulk read gives each existing table what its single read gives, and
@@ -2047,12 +2135,7 @@ async fn test_client_http_query_system_columns() {
     let positions: Vec<u64> = schema.columns.iter().map(|c| c.position).collect();
     assert_eq!(positions, vec![1, 2, 3]);
 
-    // Column-comment fetch.
-    let comments = client
-        .fetch_table_schema(&table)
-        .await
-        .map(|schema| schema.column_comments())
-        .expect("comments");
+    let comments = schema.column_comments();
     assert_eq!(
         comments.get("b").map(String::as_str),
         Some("the b column"),
@@ -2209,11 +2292,7 @@ async fn common_header_survives(test: &str, format: InsertFormat) {
         .fetch_table_schema(&table)
         .await
         .expect("fetch schema");
-    let comments = client
-        .fetch_table_schema(&table)
-        .await
-        .map(|schema| schema.column_comments())
-        .expect("fetch column comments");
+    let comments = schema.column_comments();
     let qualified = format!("{}.{}", schema.database, schema.table);
     let col_meta = ColumnMetaCache::new(ColumnDirectivesConfig::default());
     let directives: FxHashMap<String, _> = comments

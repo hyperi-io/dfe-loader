@@ -11,7 +11,6 @@
 //!
 //! A lookup is one binary search per list, whether an address or a network matches.
 
-use std::collections::HashSet;
 use std::net::IpAddr;
 
 use scalo::grippo::ip::{IpNetwork, IpSet};
@@ -268,6 +267,7 @@ impl ReputationEnricher {
         source: ThreatSource,
     ) -> usize {
         let mut entries = Vec::new();
+        let mut unread: Vec<&str> = Vec::new();
 
         for line in content.lines() {
             // A comment may follow the entry, as Spamhaus DROP writes it.
@@ -283,7 +283,17 @@ impl ReputationEnricher {
                 }
             } else if let Ok(addr) = line.parse::<IpAddr>() {
                 entries.push(addr.to_string());
+            } else {
+                unread.push(line);
             }
+        }
+        if let Some(first) = unread.first() {
+            warn!(
+                source = ?source,
+                lines = unread.len(),
+                first = %first,
+                "Skipped blocklist lines that are not an address or a network"
+            );
         }
 
         let count = entries.len();
@@ -338,23 +348,21 @@ impl ReputationEnricher {
     /// Perform actual blocklist lookup
     fn lookup_addr(&self, addr: IpAddr) -> ReputationResult {
         let mut result = ReputationResult::default();
-        let mut types_seen = HashSet::new();
-        let mut sources_seen = HashSet::new();
 
         for list in &self.lists {
             if list.set.contains(addr) {
                 self.apply_threat(&mut result, list.threat_type, list.source);
-                types_seen.insert(list.threat_type);
-                sources_seen.insert(list.source);
+                note_another(
+                    &mut result.threat_types,
+                    result.threat_type,
+                    list.threat_type,
+                );
+                note_another(
+                    &mut result.threat_sources,
+                    result.threat_source,
+                    list.source,
+                );
             }
-        }
-
-        // Collect unique threat types and sources
-        if types_seen.len() > 1 {
-            result.threat_types = types_seen.into_iter().collect();
-        }
-        if sources_seen.len() > 1 {
-            result.threat_sources = sources_seen.into_iter().collect();
         }
 
         result
@@ -425,6 +433,17 @@ impl ReputationEnricher {
     pub fn clear(&mut self) {
         self.lists.clear();
     }
+}
+
+/// Add `next` to `seen`, which stays empty while `first` is the only value.
+fn note_another<T: Copy + PartialEq>(seen: &mut Vec<T>, first: T, next: T) {
+    if next == first || seen.contains(&next) {
+        return;
+    }
+    if seen.is_empty() {
+        seen.push(first);
+    }
+    seen.push(next);
 }
 
 /// A blocklist line holding `/` as one network entry, or why it is not one.
@@ -698,12 +717,7 @@ hello world
 
         // First threat type should be the first added (Vpn)
         assert_eq!(result.threat_type, ThreatType::Vpn);
-        // Should have multiple types in the aggregated list
-        assert!(
-            result.threat_types.len() >= 2,
-            "Should have at least 2 distinct threat types: {:?}",
-            result.threat_types
-        );
+        assert_eq!(result.threat_types, [ThreatType::Vpn, ThreatType::Scanner]);
     }
 
     #[test]

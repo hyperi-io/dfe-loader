@@ -146,14 +146,16 @@ pub struct PlanSnapshot {
     plans: Arc<FxHashMap<String, Arc<TablePlan>>>,
 }
 
-impl PlanSnapshot {
-    /// `table`'s plan, where it still describes `schema` and the directives.
-    fn current(&self, table: &str, schema: &TableSchema) -> Option<&TablePlan> {
-        self.plans
-            .get(table)
-            .map(AsRef::as_ref)
-            .filter(|plan| plan.is_current(schema, self.ddl_version))
-    }
+/// `table`'s plan in `plans`, where it still describes `schema` and the directives.
+fn current_plan<'a>(
+    plans: &'a FxHashMap<String, Arc<TablePlan>>,
+    table: &str,
+    schema: &TableSchema,
+    ddl_version: u64,
+) -> Option<&'a Arc<TablePlan>> {
+    plans
+        .get(table)
+        .filter(|plan| plan.is_current(schema, ddl_version))
 }
 
 /// Per-table extraction state derived from the schema and its directives.
@@ -167,6 +169,8 @@ struct TablePlan {
     ddl_version: u64,
     /// Each column's directives, in the schema's column order.
     directives: Box<[ColumnDirectives]>,
+    /// Whether `ClickHouse` generates each column, in the same order.
+    generated: Box<[bool]>,
     /// Source paths more than one column of this table reads.
     contended: FxHashSet<Box<str>>,
     /// Whether the table has a `_json` column to keep the whole payload in.
@@ -180,7 +184,9 @@ impl TablePlan {
     ///
     /// An ALTER that adds, drops or renames a column changes the name list, and
     /// a changed COMMENT bumps the DDL generation. Either rebuilds the plan
-    /// rather than leaving a new collision undetected.
+    /// rather than leaving a new collision undetected. A column that starts or
+    /// stops being generated shows in neither, so
+    /// [`forget_regenerated`](HeaderExtractor::forget_regenerated) drops the plan.
     fn is_current(&self, schema: &TableSchema, ddl_version: u64) -> bool {
         self.ddl_version == ddl_version
             && self.columns.len() == schema.columns.len()
@@ -392,17 +398,28 @@ impl HeaderExtractor {
         col_meta: &ColumnMetaCache,
     ) -> Arc<TablePlan> {
         let ddl_version = col_meta.ddl_version();
-        {
-            let plans = self.plans.read();
-            if let Some(plan) = plans.get(table)
-                && plan.is_current(schema, ddl_version)
-            {
-                return Arc::clone(plan);
-            }
+        if let Some(plan) = current_plan(&self.plans.read(), table, schema, ddl_version) {
+            return Arc::clone(plan);
         }
         let plan = Arc::new(self.build_plan(table, schema, col_meta, ddl_version));
         Arc::make_mut(&mut self.plans.write()).insert(table.to_string(), Arc::clone(&plan));
         plan
+    }
+
+    /// Drop `table`'s plan where `schema`, read again, generates other columns
+    /// than the plan was built for.
+    pub fn forget_regenerated(&self, table: &str, schema: &TableSchema) {
+        let mut plans = self.plans.write();
+        let changed = plans.get(table).is_some_and(|plan| {
+            !schema
+                .columns
+                .iter()
+                .map(is_generated)
+                .eq(plan.generated.iter().copied())
+        });
+        if changed {
+            Arc::make_mut(&mut plans).remove(table);
+        }
     }
 
     /// The plans built so far, for one batch to read without a lock a record.
@@ -467,6 +484,7 @@ impl HeaderExtractor {
             columns: schema.columns.iter().map(|col| col.name.clone()).collect(),
             ddl_version,
             directives,
+            generated: schema.columns.iter().map(is_generated).collect(),
             contended,
             stores_payload: !sources_json && schema.columns.iter().any(|col| col.name == "_json"),
             sources_json,
@@ -534,7 +552,8 @@ impl HeaderExtractor {
         let mut map = Map::with_capacity(schema.columns.len());
         // A table the snapshot lacks, or that changed since, takes the lock.
         let rebuilt;
-        let plan: &TablePlan = if let Some(plan) = plans.current(table, schema) {
+        let snapshot = current_plan(&plans.plans, table, schema, plans.ddl_version);
+        let plan: &TablePlan = if let Some(plan) = snapshot {
             plan
         } else {
             rebuilt = self.plan_for(table, schema, col_meta);
@@ -1472,9 +1491,8 @@ mod tests {
 
     #[test]
     fn test_underscore_column_tries_stripped_name_first() {
-        let _extractor = default_extractor();
         // _source column: try "source" (stripped) before "_source"
-        let raw = br#"{"source": "auth"}"#;
+        let raw = br#"{"_source": "fw", "source": "auth"}"#;
         let schema = make_schema(&["_source"]);
 
         // Disable capture_source so it falls through to the general _ handling
@@ -1482,14 +1500,14 @@ mod tests {
             capture_source: false,
             ..Default::default()
         };
-        let extractor2 = HeaderExtractor::new(
+        let extractor = HeaderExtractor::new(
             &metadata,
             &RoutingConfig::default(),
             &TimestampDqConfig::default(),
         );
         let col_meta = empty_col_meta();
 
-        let map = extractor2
+        let map = extractor
             .extract(raw, "dfe.events", &schema, &col_meta, None)
             .fields;
         assert_eq!(map.get("_source"), Some(&Value::String("auth".into())));
@@ -2553,6 +2571,90 @@ mod tests {
             "a plan keyed on the old column list would miss the new collision"
         );
         assert_eq!(map.get("_tenant"), Some(&Value::String("acme".into())));
+    }
+
+    /// `MODIFY COLUMN ... AFTER` moves a column and changes no COMMENT, and a
+    /// directive has to follow its column.
+    #[test]
+    fn a_directive_follows_its_column_when_the_order_changes() {
+        let extractor = default_extractor();
+        let col_meta = empty_col_meta();
+        col_meta.apply_ddl(
+            "dfe.events",
+            [(
+                "a".to_string(),
+                crate::column_meta::parse_directives("@skip"),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        for columns in [["a", "b"], ["b", "a"]] {
+            let map = extractor
+                .extract(
+                    br#"{"a": 1, "b": 2}"#,
+                    "dfe.events",
+                    &make_schema(&columns),
+                    &col_meta,
+                    None,
+                )
+                .fields;
+            assert!(
+                map.contains_key("b") && !map.contains_key("a"),
+                "columns {columns:?} gave {map:?}"
+            );
+        }
+    }
+
+    /// `REMOVE MATERIALIZED` changes no name and no COMMENT, and the column then
+    /// reads the field another column was taking alone.
+    #[test]
+    fn a_column_that_stops_being_generated_fills_once_its_schema_is_read() {
+        let extractor = default_extractor();
+        let col_meta = empty_col_meta();
+        let plain = make_schema(&["_tenant", "tenant"]);
+        let mut generated = plain.clone();
+        generated.columns[1].default_kind = "MATERIALIZED".to_string();
+        for (schema, fills) in [(&generated, false), (&plain, true)] {
+            extractor.forget_regenerated("dfe.events", schema);
+            let map = extractor
+                .extract(
+                    br#"{"tenant": "acme"}"#,
+                    "dfe.events",
+                    schema,
+                    &col_meta,
+                    None,
+                )
+                .fields;
+            assert!(map.contains_key("_tenant"), "{map:?}");
+            assert_eq!(map.contains_key("tenant"), fills, "{map:?}");
+        }
+    }
+
+    /// A batch reads its plans from the snapshot, never the locked map.
+    #[test]
+    fn a_record_with_a_plan_in_the_snapshot_leaves_the_shared_map_alone() {
+        let extractor = default_extractor();
+        let col_meta = empty_col_meta();
+        let schema = make_schema(&["host"]);
+        let extract = |plans: &PlanSnapshot| {
+            extractor.extract_value(
+                serde_json::json!({"host": "a"}),
+                "dfe.events",
+                &schema,
+                &col_meta,
+                plans,
+                None,
+                std::iter::empty(),
+            );
+        };
+        extract(&extractor.plans(&col_meta));
+        let plans = extractor.plans(&col_meta);
+        *extractor.plans.write() = Arc::default();
+        extract(&plans);
+        assert!(
+            extractor.plans.read().is_empty(),
+            "the record rebuilt a plan its snapshot holds"
+        );
     }
 
     fn renamed_meta(column: &str, renamed: &str) -> ColumnMetaCache {

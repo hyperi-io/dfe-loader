@@ -25,7 +25,6 @@ pub enum Transport {
     /// HTTP protocol (port 8123).
     ///
     /// Better compatibility with proxies, load balancers, and firewalls.
-    /// Uses `JSONEachRow` format for dynamic schema inserts.
     #[default]
     Http,
 }

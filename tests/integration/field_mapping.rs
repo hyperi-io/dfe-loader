@@ -620,16 +620,13 @@ mod clickhouse_tests {
     use crate::common::{
         create_http_test_client, drop_http_test_table, load_dotenv, unique_table_name,
     };
+    use crate::require_clickhouse;
 
     #[tokio::test]
     async fn test_fetch_column_comments_with_renamed() {
         load_dotenv();
-        let client = if let Some(c) = create_http_test_client() {
-            c
-        } else {
-            eprintln!("Skipping: ClickHouse not reachable");
-            return;
-        };
+        require_clickhouse!();
+        let client = create_http_test_client().expect("a client for the ClickHouse in use");
 
         let table_name = unique_table_name("fm_comments");
         let oc = crate::common::on_cluster_clause();
@@ -646,12 +643,11 @@ mod clickhouse_tests {
         );
         client.execute(&ddl).await.expect("DDL failed");
 
-        // Fetch column comments
-        let comments = client
+        let schema = client
             .fetch_table_schema(&full_name)
             .await
-            .map(|schema| schema.column_comments())
-            .expect("fetch_column_comments failed");
+            .expect("fetch_table_schema failed");
+        let comments = schema.column_comments();
 
         assert!(
             comments.contains_key("source_ip"),
@@ -671,11 +667,6 @@ mod clickhouse_tests {
 
         let config = FieldMappingConfig::default();
         let builder = MappingBuilder::from_config(&config).unwrap();
-
-        let schema = client
-            .fetch_table_schema(&full_name)
-            .await
-            .expect("fetch_table_schema failed");
 
         // Convert FxHashMap<String, String> column comments into ColumnMetaCache
         // by parsing each comment string into ColumnDirectives via the DDL layer.

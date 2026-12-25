@@ -7,7 +7,7 @@ description = "Loads Kafka and gRPC streams into ClickHouse in large batched ins
 license = "LicenseRef-BUSL-1.1-HyperI"
 repository = "https://github.com/hyperi-io/dfe-loader"
 rust-version = "1.100"
-exclude = ["ci/", "docs/", "reference/", "scripts/"]
+exclude = ["ci/", "docs/", "scripts/"]
 
 [lib]
 name = "dfe_loader"
@@ -29,7 +29,7 @@ tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
 # `grippo-json` reads a record's top-level keys for the repeated-header check. `grippo-field` holds the reputation blocklists. Autoparse takes `parse`, `grippo-format-*` and `grippo-record`.
-scalo = { version = ">=2.14.84, <3", features = ["grippo-json", "grippo-field", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
+scalo = { version = ">=2.14.86, <3", features = ["grippo-json", "grippo-field", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order", "indexmap2"] }
@@ -92,11 +92,14 @@ criterion = { version = ">=0.8.2, <0.9", features = ["html_reports"] }
 proptest = ">=1.12.0, <2"
 test-case = ">=3.4.1, <4"
 
+# The paused clock tests run on.
+tokio = { version = ">=1.54.2, <2", features = ["test-util"] }
+
 # Blocking HTTP for sync test reachability probes (ClickHouseTestConfig::is_reachable).
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["blocking", "rustls"] }
 
 # The Kafka tests' broker image pin and TLS/SASL broker fixture.
-scalo = { version = ">=2.14.84, <3", features = ["transport-kafka-test-support"] }
+scalo = { version = ">=2.14.86, <3", features = ["transport-kafka-test-support"] }
 
 # The status code a raw Push is refused with, through scalo's generated gRPC
 # client. Same range as the copy scalo resolves, so cargo unifies to one.
@@ -111,8 +114,6 @@ time = ">=0.3.55, <0.4"
 uuid = { version = ">=1.29.3, <2", features = ["v4"] }
 
 rcgen = ">=0.14.12, <0.15"
-
-tokio-test = ">=0.4.6, <0.5"
 
 # Sends the loader's tracing output through the test harness's capture. Same
 # range as the copy scalo resolves, so cargo unifies to one.
@@ -261,5 +262,5 @@ default = []
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 testcontainers = []
 pgo-driver = ["dep:rdkafka"]
-# Crate-private hot paths, exposed to benches/instr and nothing else.
+# Crate-private hot paths, exposed to the instr and contention benches and nothing else.
 bench-internals = []

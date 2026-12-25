@@ -503,6 +503,8 @@ impl Orchestrator {
         .await
         .into();
 
+        let to_warm = not_read(collect_pre_warm_tables(&self.config.routing), &configured);
+
         // Per-table capture overrides (_json/_raw disable via config + DDL tags)
         let mut capture_overrides = CaptureOverrides::new(&self.config.metadata);
 
@@ -573,7 +575,7 @@ impl Orchestrator {
         // the event loop and hands each answer to it like any resolution.
         let mut pre_warm = tokio::spawn(pre_warm_schemas(
             Arc::clone(&http_client),
-            collect_pre_warm_tables(&self.config.routing),
+            to_warm,
             stages.default_table.clone(),
             Duration::from_secs(self.config.schema.pre_warm_retry_secs),
             schema_result_tx.clone(),
@@ -601,11 +603,10 @@ impl Orchestrator {
             // Where nothing re-delivers, intake stops while anything is held
             // and while the pending-schema buffer is full. Kafka keeps reading:
             // a held row keeps the commit below it instead.
+            let schema_full = on_full == OnFull::Backpressure && pending_schema_buffer.is_full();
             if let Some(ref hold) = schema_hold {
-                hold.set(pending_schema_buffer.is_full());
+                hold.set(schema_full);
             }
-            let schema_full =
-                !redelivers && schema_hold.is_none() && pending_schema_buffer.is_full();
             log_schema_pause_edge(
                 &mut schema_pause_logged,
                 schema_full,
@@ -613,7 +614,9 @@ impl Orchestrator {
             );
             // Everything a draining transport still holds was acknowledged, so
             // it is read even while the loader holds work of its own.
-            let intake_open = draining || redelivers || (self.unsettled.is_empty() && !schema_full);
+            let intake_open = draining
+                || redelivers
+                || (self.unsettled.is_empty() && (schema_hold.is_some() || !schema_full));
 
             tokio::select! {
                 biased; // Prioritize shutdown check
@@ -655,12 +658,13 @@ impl Orchestrator {
                         stages = new_stages;
                         let moved =
                             forget_moved_schemas(&self.config.routing, &new_config.routing, &inserter);
-                        let changed = listed_to_read(&new_config.routing, |table, qualified| {
-                            moved.contains(table) || schema_cache.needs_refresh(qualified)
-                        });
+                        let changed =
+                            listed_to_reread(&new_config.routing, &moved, &schema_cache);
                         configured.extend(read_listed(&http_client, changed, &self.shutdown).await);
-                        let to_warm =
-                            tables_to_warm(&new_config.routing, &mut absent_tables, &schema_cache);
+                        let to_warm = not_read(
+                            tables_to_warm(&new_config.routing, &mut absent_tables, &schema_cache),
+                            &configured,
+                        );
                         self.recheck_retired_held(&absent_tables, &stages.default_table, &resolve_tx);
                         if !to_warm.is_empty() {
                             pre_warm.abort();
@@ -746,8 +750,8 @@ impl Orchestrator {
                     self.flush_or_settle(&inserter, &transport, dlq.as_ref(), held.batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
                 }
 
-                // Apply schema resolution results: the configured columns of a
-                // deployed table first, then each read from the background resolver.
+                // Apply schema resolution results: the listed tables' columns
+                // first, then each read from the background resolver.
                 //
                 // Receives TableResolutionResult and applies to all three per-table caches:
                 //   - CaptureOverrides: DDL comment tags (_json/_raw disable)
@@ -794,6 +798,7 @@ impl Orchestrator {
                                     "Reputation enrichment is on and the table declares no rep_* column, so no verdict is stored"
                                 );
                             }
+                            stages.extractor.forget_regenerated(table, &schema);
                             // Populate SchemaCache for HeaderExtractor (Change A)
                             schema_cache.insert(table.clone(), schema);
                         }
@@ -924,6 +929,8 @@ impl Orchestrator {
                                     &mut buffer_manager,
                                     &mut pending_schema_buffer,
                                 );
+                            } else {
+                                self.note_leases(batch.leases);
                             }
                             Ok(messages)
                         }
@@ -1012,8 +1019,14 @@ impl Orchestrator {
                                 // Bounded, so an owed offset leaves with the higher
                                 // one and never after it, which would rewind.
                                 self.forget_ended_ahead(&transport);
-                                let to_commit =
-                                    self.bounded_commit(received_offsets(&fresh), &[]);
+                                let received = received_offsets(
+                                    fresh
+                                        .iter()
+                                        .chain(&fan.too_deep)
+                                        .chain(fan.duplicated.iter().map(|(msg, _)| msg))
+                                        .chain(fan.over_cap.iter().map(|over| &over.msg)),
+                                );
+                                let to_commit = self.bounded_commit(received, &[]);
                                 self.commit(&transport, to_commit).await;
                             }
                             let received = fresh.len()
@@ -1157,7 +1170,8 @@ impl Orchestrator {
                                         batch.iter().map(|msg| processor.process(msg)).collect()
                                     }
                                 };
-                            // Processor dropped here — immutable borrows released
+                            // Its cache snapshots would make a write during the flush copy the map.
+                            drop(processor);
 
                             // === SEQUENTIAL PHASE ===
                             let mut coordinator = super::coordinator::BatchCoordinator {
@@ -1635,9 +1649,8 @@ impl Orchestrator {
         // each partition. Doing it per batch buries a sibling table's withheld
         // offset, and `get_ready_for_flush` iterates an FxHashMap, so batch
         // order is not even deterministic.
-        // Committed at receipt already, and a lower offset committed now
-        // would rewind the watermark.
-        // Committed at receipt, only a commit that failed there is left to send.
+        // Committed at receipt, only a commit that failed there is left to
+        // send: a lower offset committed now would rewind the watermark.
         if self.commits_at_receipt {
             committable.clear();
             withheld.clear();
@@ -2003,6 +2016,7 @@ impl Orchestrator {
             self.unsettled.rearm();
             self.forget_ended_ahead(transport);
             let to_commit = if self.commits_at_receipt {
+                self.dlq_placed.clear();
                 self.bounded_commit(Vec::new(), &[])
             } else {
                 self.dlq_commit(still_held)
@@ -2051,6 +2065,17 @@ impl Orchestrator {
         }
     }
 
+    /// Take in the leases a batch committed at receipt was read under. A
+    /// partition under another lease loses its owed commit, which would rewind
+    /// the next owner, and keeps its rows, whose only copy is here.
+    fn note_leases(&mut self, leases: Vec<PartitionRead>) {
+        for read in leases {
+            if self.leases.observe(&read.topic, read.partition, read.lease) {
+                self.ahead.forget(&read.topic, read.partition);
+            }
+        }
+    }
+
     /// Discard every row of a partition whose lease a revoke has ended, from
     /// `batches` about to be written and everywhere else this process holds
     /// one.
@@ -2061,7 +2086,8 @@ impl Orchestrator {
         buffers: &mut BufferManager,
         pending: &mut PendingSchemaBuffer,
     ) {
-        if self.leases.is_empty() {
+        // A row committed at receipt has its only copy here.
+        if self.leases.is_empty() || self.commits_at_receipt {
             return;
         }
         let ended = self
@@ -2681,6 +2707,28 @@ fn listed_to_read(
     tables
 }
 
+/// The listed tables a reload reads: each whose version `moved`, and each with
+/// no fresh schema in `cache`.
+fn listed_to_reread(
+    routing: &crate::config::RoutingConfig,
+    moved: &FxHashSet<String>,
+    cache: &SchemaCache,
+) -> Vec<String> {
+    listed_to_read(routing, |table, qualified| {
+        moved.contains(table) || cache.needs_refresh(qualified)
+    })
+}
+
+/// `tables` without each one `read` already holds an answer for.
+fn not_read(
+    mut tables: Vec<String>,
+    read: &std::collections::VecDeque<TableResolutionResult>,
+) -> Vec<String> {
+    let read: FxHashSet<&str> = read.iter().map(|result| result.table.as_str()).collect();
+    tables.retain(|table| !read.contains(table.as_str()));
+    tables
+}
+
 /// How long the start, or a reload, waits on the listed tables' columns before
 /// receiving without them.
 const LISTED_READ_WAIT: Duration = Duration::from_secs(5);
@@ -2762,7 +2810,7 @@ impl PressureSource for SchemaBufferFull {
     }
 }
 
-/// The next resolution to apply: a configured one first, else the next read
+/// The next resolution to apply: a listed table's first, else the next read
 /// from `ClickHouse`. Cancel-safe, as `recv` is.
 async fn next_resolution(
     configured: &mut std::collections::VecDeque<TableResolutionResult>,
@@ -2857,9 +2905,9 @@ where
     }
 }
 
-/// Schema resolutions run at once. Each is three `system.columns` and comment
-/// queries, so a burst of new tables against a slow ClickHouse would otherwise
-/// pile up queries and memory without limit.
+/// Schema resolutions run at once. Each is a query on `system.columns` and one
+/// on `system.tables`, so a burst of new tables against a slow ClickHouse would
+/// otherwise pile up queries and memory without limit.
 const MAX_CONCURRENT_RESOLUTIONS: usize = 8;
 
 /// Resolve each table `requests` names, at most `limit` at a time, sending
@@ -3143,8 +3191,8 @@ const ABSENT_TABLE_CAPACITY: usize = 1024;
 /// rows it was waiting on -- a refused row is held and offered again.
 const DLQ_ROUTE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// How long a rejected Kafka commit holds the loop, so a commit the broker
-/// will never take costs each flush no more than this.
+/// How long a Kafka commit scalo gave up on is sent again. scalo itself retries
+/// a transient refusal for its own window, 60 s at most, inside one attempt.
 const COMMIT_RETRY_WINDOW: Duration = Duration::from_secs(2);
 
 /// First and longest wait between two attempts at a rejected Kafka commit.
@@ -3180,9 +3228,10 @@ fn seq_of(offset: i64) -> u64 {
 }
 
 /// The offsets of `messages`, for a commit at receipt.
-fn received_offsets(messages: &[crate::kafka::KafkaMessage]) -> Vec<KafkaOffset> {
+fn received_offsets<'a>(
+    messages: impl Iterator<Item = &'a crate::kafka::KafkaMessage>,
+) -> Vec<KafkaOffset> {
     messages
-        .iter()
         .map(crate::kafka::KafkaMessage::kafka_offset)
         .collect()
 }
@@ -3274,8 +3323,8 @@ fn log_schema_pause_edge(
         warn!(
             tables = ?pending.deepest_tables(SCHEMA_PAUSE_TABLES_LOGGED),
             pending = pending.len(),
-            "Pending-schema buffer is full -- intake stopped until these tables' schemas resolve, \
-             so senders get RESOURCE_EXHAUSTED (max 1 per 60s)"
+            "Pending-schema buffer is full -- intake stopped until these tables' schemas resolve: \
+             Kafka partitions pause, gRPC senders get RESOURCE_EXHAUSTED (max 1 per 60s)"
         );
         *logged = true;
     } else if !full && *logged {
@@ -3353,9 +3402,9 @@ fn committable_offsets(
         .collect()
 }
 
-/// Commit `offsets`, trying again for [`COMMIT_RETRY_WINDOW`] because a broker
-/// rejects a commit sent as its group changes generation, and dropping one for
-/// written rows lets the partition's next owner write them again.
+/// Commit `offsets`, trying again for [`COMMIT_RETRY_WINDOW`] because scalo
+/// hands back a commit sent under a generation the group has left, and dropping
+/// one for written rows lets the partition's next owner write them again.
 async fn commit_with_retry(transport: &TransportBackend, offsets: &[KafkaOffset]) -> Result<()> {
     let give_up = tokio::time::Instant::now() + COMMIT_RETRY_WINDOW;
     let mut waits = scalo::backoff::Backoff::new(COMMIT_RETRY_BASE, COMMIT_RETRY_MAX).delays();
@@ -3690,7 +3739,7 @@ fn rejected_payload(payloads: &[Bytes], row: &FailedRow) -> Option<Vec<u8>> {
 enum BatchShape {
     /// A top-level JSON array of objects, as dfe-receiver forwarded (#128).
     Array,
-    /// Newline-separated JSON objects, as dfe-transform-elastic emits (#184).
+    /// Newline-separated JSON objects, as dfe-transform-elastic emitted (#184).
     Ndjson,
 }
 
@@ -6114,7 +6163,7 @@ mod tests {
                 cache.insert(table.to_string(), cached_schema(table));
             }
 
-            forget_moved_schemas(
+            let moved = forget_moved_schemas(
                 &routing_versions(before),
                 &routing_versions(after),
                 &inserter,
@@ -6128,13 +6177,34 @@ mod tests {
             let mut absent =
                 super::super::types::AbsentTables::new(ABSENT_TABLE_TTL, ABSENT_TABLE_CAPACITY);
             let warm = tables_to_warm(&routing_versions(after), &mut absent, &cache);
+            let mut want: Vec<String> = want
+                .iter()
+                .filter(|table| table.starts_with("dfe."))
+                .map(|table| (*table).to_string())
+                .collect();
             assert_eq!(
-                warm,
-                want.iter()
-                    .filter(|table| table.starts_with("dfe."))
-                    .map(|table| (*table).to_string())
-                    .collect::<Vec<String>>(),
+                warm, want,
                 "the reload's pre-warm reads the moved table again, versions {before:?} then {after:?}"
+            );
+            assert_eq!(
+                listed_to_reread(&routing_versions(after), &moved, &cache),
+                want,
+                "the listed read, versions {before:?} then {after:?}"
+            );
+            let read = want
+                .iter()
+                .map(|_| listed_resolution(cached_schema("rcproof")));
+            assert_eq!(not_read(warm, &read.collect()), [] as [String; 0]);
+
+            // A table with no fresh schema is read whether or not its version moved,
+            // and a moved one whether or not its schema is fresh.
+            cache.invalidate("dfe.main");
+            cache.insert("dfe.rcproof".to_string(), cached_schema("rcproof"));
+            want.insert(0, "dfe.main".to_string());
+            assert_eq!(
+                listed_to_reread(&routing_versions(after), &moved, &cache),
+                want,
+                "the listed read with one table uncached, versions {before:?} then {after:?}"
             );
         }
     }

@@ -602,7 +602,7 @@ impl ClickHouseQueryClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the config has no hosts or names the native transport.
+    /// Returns an error if the config has no hosts.
     pub fn new(config: &ClickHouseConfig) -> Result<Self> {
         let ch_client = build_client(config)?;
         Ok(Self {
@@ -746,26 +746,22 @@ impl ClickHouseQueryClient {
         let failed = |e: String| ClickHouseError::Schema(format!("Failed to fetch schemas: {e}"));
 
         let (columns, comments): (Vec<ListedColumn>, Vec<ListedComment>) = match &self.ch_client {
-            ChClient::Http(client) => (
-                self.read_bound
-                    .run(client.query(&columns).fetch_all())
-                    .await
-                    .map_err(|e| failed(super::error::error_text(&e)))?,
-                self.read_bound
-                    .run(client.query(&comments).fetch_all())
-                    .await
-                    .map_err(|e| failed(super::error::error_text(&e)))?,
-            ),
-            ChClient::Native(client) => (
-                self.native_blocks(client, &columns)
-                    .await
-                    .and_then(|blocks| listed_columns(&blocks).map_err(|e| e.to_string()))
-                    .map_err(failed)?,
-                self.native_blocks(client, &comments)
-                    .await
-                    .and_then(|blocks| listed_comments(&blocks).map_err(|e| e.to_string()))
-                    .map_err(failed)?,
-            ),
+            ChClient::Http(client) => tokio::try_join!(
+                self.read_bound.run(client.query(&columns).fetch_all()),
+                self.read_bound.run(client.query(&comments).fetch_all()),
+            )
+            .map_err(|e| failed(super::error::error_text(&e)))?,
+            ChClient::Native(client) => {
+                let (columns, comments) = tokio::try_join!(
+                    self.native_blocks(client, &columns),
+                    self.native_blocks(client, &comments),
+                )
+                .map_err(failed)?;
+                (
+                    listed_columns(&columns).map_err(|e| failed(e.to_string()))?,
+                    listed_comments(&comments).map_err(|e| failed(e.to_string()))?,
+                )
+            }
         };
 
         let comments: FxHashMap<(String, String), String> = comments

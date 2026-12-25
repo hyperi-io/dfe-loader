@@ -321,12 +321,8 @@ async fn test_schema_cache_background_refresh_keeps_warm() {
 
     // Pre-populate both caches, the way a cold resolution does
     let schema = client.fetch_table_schema(&table_name).await.unwrap();
+    let warm_comments = schema.column_comments();
     cache.insert(table_name.clone(), schema);
-    let warm_comments = client
-        .fetch_table_schema(&table_name)
-        .await
-        .map(|schema| schema.column_comments())
-        .expect("Failed to read the column comments");
     col_meta.apply_ddl(
         &table_name,
         warm_comments
@@ -353,18 +349,13 @@ async fn test_schema_cache_background_refresh_keeps_warm() {
         let col_meta = Arc::clone(&col_meta);
         tokio::spawn(async move {
             while let Some(table) = rx.recv().await {
-                if let Ok(comments) = client
-                    .fetch_table_schema(&table)
-                    .await
-                    .map(|schema| schema.column_comments())
-                {
-                    let directives = comments
+                if let Ok(schema) = client.fetch_table_schema(&table).await {
+                    let directives = schema
+                        .column_comments()
                         .into_iter()
                         .map(|(col, comment)| (col, parse_directives(&comment)))
                         .collect();
                     col_meta.apply_ddl(&table, directives);
-                }
-                if let Ok(schema) = client.fetch_table_schema(&table).await {
                     cache.insert(table, schema);
                 }
             }

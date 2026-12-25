@@ -308,6 +308,15 @@ impl MessageProcessor<'_> {
             (routed, None)
         };
 
+        // Only a processed record reaches the batch's count of the records a
+        // topic routed, so one that fails below is counted here.
+        let count_failed = || {
+            if choice == TableChoice::Topic {
+                let named = fell_back_from.as_ref().unwrap_or(&table);
+                log_routing_field_absent(&msg.topic, named, 1);
+            }
+        };
+
         // Step 4: Build the promoted field map.
         //
         // json_primary path: HeaderExtractor SIMD scan + zero-copy _json.
@@ -377,6 +386,7 @@ impl MessageProcessor<'_> {
                     && capture_fills_row(schema, capture_mode, raw_output))
             {
                 log_header_pass_skipped(&table, reason);
+                count_failed();
                 return Err(crate::Error::Transform(format!(
                     "header pass promoted no columns for {table}"
                 )));
@@ -433,11 +443,10 @@ impl MessageProcessor<'_> {
                 None
             };
 
-            let transform_result = self.transformer.transform_with_raw(
-                value,
-                org_id_owned.as_deref(),
-                source_owned.as_deref(),
-            )?;
+            let transform_result = self
+                .transformer
+                .transform_with_raw(value, org_id_owned.as_deref(), source_owned.as_deref())
+                .inspect_err(|_| count_failed())?;
             let mut d = transform_result.data;
 
             // Apply capture mode to legacy path
@@ -1204,6 +1213,19 @@ mod tests {
             harness.coordinate(results, &msgs);
         });
         assert_eq!(hits, 3, "three records in the batch, three counted");
+
+        // One that fails once it is routed never reaches the batch's count.
+        harness.schema_cache.insert(
+            "dfe.elastic".to_string(),
+            probe_schema("dfe.elastic", &[("absent", "")]),
+        );
+        let hits = counted("dfe_loader_routing_field_absent_total", || {
+            let msg = harness.make_msg_on("elastic_load", &payload);
+            let failed = harness.processor_json_primary().process(&msg);
+            assert!(failed.is_err(), "no column takes a field of the record");
+            harness.coordinate(vec![failed], &[msg]);
+        });
+        assert_eq!(hits, 1, "a failed record is counted once");
     }
 
     #[test]

@@ -85,11 +85,6 @@ clickhouse:
   # Protocol: "http" (default, port 8123 or 8443 with TLS) or "native" (port
   # 9000 or 9440 with TLS). insert_format json_each_row needs "http".
   protocol: http
-  tables:
-    - auth_events
-    - api_events
-    - admin_events
-    - error_events
   # TLS (required for ClickHouse Cloud): scalo's client tls section.
   # server_name and skip_verify are startup errors.
   # tls:
@@ -120,8 +115,6 @@ clickhouse:
 #   # (public_pki signatures, x25519) unless tls.exception names another.
 #   tls:
 #     enabled: true
-#   tables:
-#     - auth_events
 
 # Message routing configuration
 # Routes messages to destination db.table based on event data fields
@@ -194,7 +187,7 @@ buffer:
 # The loader tracks buffer memory and applies backpressure before OOM
 memory:
   # Maximum memory for buffers in bytes
-  # Set to 0 for auto-detection (67% of available)
+  # Set to 0 for auto-detection (85% of the container's limit)
   limit_bytes: 0
   # Pressure threshold (0.0-1.0) - pause consumption above this
   pressure_threshold: 0.8
@@ -381,7 +374,7 @@ schema:
   refresh_on_error: true          # refresh cache on insert errors
   pre_warm_retry_secs: 60        # retry budget for initial schema fetch at startup
   pending_max_per_table: 1000     # buffered messages per table while awaiting schema
-  pending_max_total: 10000        # total buffered across all tables; intake stops at the cap
+  pending_max_total: 10000        # total buffered across all tables; intake stops at the cap, or with self_regulation off Kafka dead-letters the oldest
   pending_max_age_secs: 30        # DLQ pending messages older than this
 
 # Hot-reload: watch config file for changes at runtime
