@@ -128,7 +128,7 @@ flowchart LR
 
 ## Interfaces
 
-In: message bytes from the transport, with their topic, partition and offset. Out: per-table batches of typed rows for the ClickHouse insert layer, and dead letters for the DLQ. A record goes to the DLQ when it isn't JSON, is nested deeper than 64 levels, has `_org_id` or `_source` twice, comes in a message over the record cap, or waits longer than `schema.pending_max_age_secs` for its table.
+In: message bytes from the transport, with their topic, partition and offset. Out: per-table batches of typed rows for the ClickHouse insert layer, and dead letters for the DLQ. A record goes to the DLQ when it isn't JSON, is nested deeper than 64 levels, would take too much memory parsed, has `_org_id` or `_source` twice, comes in a message over the record cap, or waits longer than `schema.pending_max_age_secs` for its table.
 
 ## Scaling and failure
 

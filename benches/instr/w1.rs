@@ -6,7 +6,7 @@
 //! the ClickHouse client takes the row. Each arm adds, and drains to:
 //!
 //! - `control_copy_batch_b100`: a copy of each payload, which no loader change touches. A copied payload.
-//! - `fan_out_batch_b100`: the owned batch the transport hands over, then the intake's split, depth guard and header-key check. An intake record.
+//! - `fan_out_batch_b100`: the owned batch the transport hands over, then the intake's split, depth guard, memory bound and header-key check. An intake record.
 //! - `process_batch_b100`: parse, the external-tenant check, routing and the header extraction, with the payload kept for `_json`. A processed message.
 //! - `encode_batch_b100`: each processed message encoded as a RowBinary row. An encoded row.
 //! - `sink_batch_b100`: each encoded row folded into the sink's digest, then dropped. The sink. Its net row subtracts the next arm.

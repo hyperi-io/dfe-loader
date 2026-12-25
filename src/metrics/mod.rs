@@ -55,6 +55,7 @@ pub mod names {
     pub const AUTOPARSE_HITS_TOTAL: &str = name!("autoparse_hits_total");
     pub const AUTOPARSE_MISSES_TOTAL: &str = name!("autoparse_misses_total");
     pub const DUPLICATE_HEADER_TOTAL: &str = name!("duplicate_header_total");
+    pub const OVER_MEMORY_BOUND_TOTAL: &str = name!("over_memory_bound_total");
     pub const OVER_RECORD_CAP_TOTAL: &str = name!("over_record_cap_total");
     pub const PERMANENT_REJECT_TOTAL: &str = name!("permanent_reject_total");
     pub const UNKNOWN_TABLE_FALLBACK_TOTAL: &str = name!("unknown_table_fallback_total");
@@ -178,6 +179,9 @@ pub struct Metrics {
 
     /// Messages dead-lettered at intake for holding more records than the cap.
     pub over_record_cap: Counter,
+
+    /// Records dead-lettered at intake for the memory they would take parsed.
+    pub over_memory_bound: Counter,
 
     /// Rows `ClickHouse` took: the landed-rows counter dashboards read.
     pub rows_inserted: Counter,
@@ -405,6 +409,11 @@ impl Metrics {
                 "Messages dead-lettered for holding more records than one message may",
             ),
 
+            over_memory_bound: manager.counter(
+                names::OVER_MEMORY_BOUND_TOTAL,
+                "Records dead-lettered for the memory they would take parsed",
+            ),
+
             duplicate_header: manager.counter(
                 names::DUPLICATE_HEADER_TOTAL,
                 "Records dead-lettered for carrying the _org_id or _source key more than once",
@@ -420,6 +429,11 @@ impl Metrics {
     /// Record a message dead-lettered for holding too many records.
     pub fn record_over_record_cap(&self) {
         self.over_record_cap.increment(1);
+    }
+
+    /// Record a record dead-lettered for the memory it would take parsed.
+    pub fn record_over_memory_bound(&self) {
+        self.over_memory_bound.increment(1);
     }
 
     /// Record batched arrays split into one record per element.

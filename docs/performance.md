@@ -66,7 +66,7 @@ W1 is a Kafka batch of B = 100 messages, one record each, cycled from 8 records 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `control_copy_batch_b100` | A copy of each payload, the drift check no loader change touches | control | 10,000 | 100 | batch | 15,975 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
-| `fan_out_batch_b100` | The owned batch the transport hands over, then the intake's split, depth guard and header-key check | intake, plain records | 10,000 | 100 | batch | 218,968 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
+| `fan_out_batch_b100` | The owned batch the transport hands over, then the intake's split, depth guard, memory bound and header-key check | intake, plain records | 10,000 | 100 | batch | 218,968 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
 | `process_batch_b100` | Parse, the external-tenant check, routing and the header extraction, with the payload kept for `_json` | json_primary, full capture | 10,000 | 100 | batch | 3,635,598 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
 | `encode_batch_b100` | Each processed message encoded as a RowBinary row | json_primary, full capture, rowbinary | 10,000 | 100 | batch | 4,174,171 | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
 | `sink_batch_b100` | Each encoded row folded into the sink's digest, then dropped | json_primary, full capture, rowbinary, sink | 10,000 | 100 | batch | 4,348,880 whole arm, 4,174,077 net | - | daae38c | 6806735485406819615 | provisional (#1613) | no | none |
@@ -82,7 +82,7 @@ W2 is a batch of messages that each carry several records: 20 messages of 5 reco
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `control_copy_batch_b100` | A copy of each record, the drift check no loader change touches | control | 10,000 | 100 | batch | 16,098 | - | daae38c | 15478622964130329498 | provisional (#1613) | no | none |
 | `split_batch_b100` | The owned batch the transport hands over, then the split of each array and newline-separated message into records | intake, array and ndjson | 10,000 | 100 | batch | 485,116 | - | daae38c | 15478622964130329498 | provisional (#1613) | no | none |
-| `fan_out_batch_b100` | The depth guard and the header-key check on each record | intake, array and ndjson | 10,000 | 100 | batch | 680,165 | - | daae38c | 15478622964130329498 | provisional (#1613) | no | none |
+| `fan_out_batch_b100` | The depth guard, the memory bound and the header-key check on each record | intake, array and ndjson | 10,000 | 100 | batch | 680,165 | - | daae38c | 15478622964130329498 | provisional (#1613) | no | none |
 
 None of W2's arms drops its output, so none needs a sink row. Outside every arm: the same as W1.
 

@@ -8,7 +8,7 @@
 //!
 //! - `control_copy_batch_b100`: a copy of each record, which no loader change touches. A copied record.
 //! - `split_batch_b100`: the owned batch the transport hands over, then the split of each array and newline-separated message into records. A split record.
-//! - `fan_out_batch_b100`: the depth guard and the header-key check on each record. An intake record.
+//! - `fan_out_batch_b100`: the depth guard, the memory bound and the header-key check on each record. An intake record.
 
 use bench_harness::{Arm, BatchIteration, fixture, select_all};
 use dfe_loader::bench_internals;

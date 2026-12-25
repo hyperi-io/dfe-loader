@@ -990,7 +990,12 @@ impl Orchestrator {
                             // the bytes admitted equal to the bytes later
                             // released.
                             let cap = record_cap(self.memory_guard.limit_bytes());
-                            let fan = fan_out_batched_records(fresh, cap);
+                            let pool = self.batch_engine.as_ref().map(|e| e.pool());
+                            let bound = parse_bound(
+                                self.memory_guard.limit_bytes(),
+                                pool.map_or(1, |pool| pool.max_threads()),
+                            );
+                            let mut fan = fan_out_batched_records(fresh, cap, bound);
                             if let Some(ref m) = self.metrics {
                                 if fan.arrays > 0 {
                                     m.record_batched_array_fanout(fan.arrays, fan.array_records);
@@ -1002,8 +1007,10 @@ impl Orchestrator {
                             let mut fresh = fan.messages;
                             // Before the guard, so the bytes admitted are the
                             // bytes a parsed record later releases.
-                            let pool = self.batch_engine.as_ref().map(|e| e.pool());
                             let parsed = stages.autoparsers.apply(&mut fresh, pool.map(Arc::as_ref));
+                            if !parsed.is_empty() {
+                                fan.too_costly.extend(take_too_costly(&mut fresh, bound));
+                            }
                             if let Some(ref m) = self.metrics
                                 && !parsed.is_empty()
                             {
@@ -1023,6 +1030,7 @@ impl Orchestrator {
                                     fresh
                                         .iter()
                                         .chain(&fan.too_deep)
+                                        .chain(&fan.too_costly)
                                         .chain(fan.duplicated.iter().map(|(msg, _)| msg))
                                         .chain(fan.over_cap.iter().map(|over| &over.msg)),
                                 );
@@ -1031,6 +1039,7 @@ impl Orchestrator {
                             }
                             let received = fresh.len()
                                 + fan.too_deep.len()
+                                + fan.too_costly.len()
                                 + fan.duplicated.len()
                                 + fan.over_cap.len();
                             self.stats.messages_received += received as u64;
@@ -1040,6 +1049,7 @@ impl Orchestrator {
                                 }
                             }
                             self.dead_letter_too_deep(fan.too_deep);
+                            self.dead_letter_too_costly(fan.too_costly, bound);
                             self.dead_letter_duplicate_header(fan.duplicated);
                             self.dead_letter_over_cap(fan.over_cap, cap);
                             let ready = pending_schema_buffer
@@ -1874,26 +1884,53 @@ impl Orchestrator {
         self.dead_letters.extend(dead_letters);
     }
 
-    /// Dead-letter every record too deeply nested to parse, each counted and
-    /// carrying its reason.
+    /// Dead-letter every record too deeply nested to parse.
+    fn dead_letter_too_deep(&mut self, too_deep: Vec<crate::kafka::KafkaMessage>) {
+        let reason = crate::payload::depth::too_deep_reason();
+        self.dead_letter_unparsed(
+            too_deep,
+            "json_depth",
+            &reason,
+            Metrics::record_json_too_deep,
+        );
+    }
+
+    /// Dead-letter every record that would take more than `bound` bytes parsed.
+    fn dead_letter_too_costly(&mut self, too_costly: Vec<crate::kafka::KafkaMessage>, bound: u64) {
+        let reason = crate::payload::cost::too_costly_reason(bound);
+        self.dead_letter_unparsed(
+            too_costly,
+            "json_memory",
+            &reason,
+            Metrics::record_over_memory_bound,
+        );
+    }
+
+    /// Dead-letter every record refused before a parse for `reason`, each
+    /// counted by `count`.
     ///
     /// Where a sender waits on the record it is admitted first, so the DLQ's
     /// outcome answers that sender and a sibling split from the same message
     /// cannot answer it alone.
-    fn dead_letter_too_deep(&mut self, too_deep: Vec<crate::kafka::KafkaMessage>) {
-        if too_deep.is_empty() {
+    fn dead_letter_unparsed(
+        &mut self,
+        refused: Vec<crate::kafka::KafkaMessage>,
+        action: &'static str,
+        reason: &str,
+        count: fn(&Metrics),
+    ) {
+        if refused.is_empty() {
             return;
         }
-        let reason = crate::payload::depth::too_deep_reason();
         let mut causes = super::coordinator::DlqCauses::default();
-        let dead_letters = too_deep
+        let dead_letters = refused
             .into_iter()
             .map(|msg| {
                 if let Some(ref m) = self.metrics {
-                    m.record_json_too_deep();
+                    count(m);
                 }
-                causes.count("json_depth", &reason, None, &reason, &msg);
-                self.intake_dead_letter(msg, reason.clone())
+                causes.count(action, reason, None, reason, &msg);
+                self.intake_dead_letter(msg, reason.to_string())
             })
             .collect();
         causes.log();
@@ -3767,6 +3804,8 @@ pub(crate) struct FanOut {
     pub(crate) messages: Vec<crate::kafka::KafkaMessage>,
     /// Records nested too deeply to parse, taken out before any stage reads them.
     pub(crate) too_deep: Vec<crate::kafka::KafkaMessage>,
+    /// Records that would take more memory parsed than one may, taken out the same way.
+    pub(crate) too_costly: Vec<crate::kafka::KafkaMessage>,
     /// Records carrying a header key more than once, with that key, taken out the same way.
     pub(crate) duplicated: Vec<(crate::kafka::KafkaMessage, &'static str)>,
     /// Messages holding more records than the cap, whole.
@@ -3808,8 +3847,26 @@ fn record_cap(limit_bytes: u64) -> usize {
         .max(MIN_RECORD_CAP)
 }
 
+/// The most memory one record may take parsed, for a memory guard of
+/// `limit_bytes` and a pool of `workers`: two thirds of the limit between the
+/// records parsed at once, and never fewer than two.
+fn parse_bound(limit_bytes: u64, workers: usize) -> u64 {
+    limit_bytes / 3 * 2 / workers.max(2) as u64
+}
+
+/// Take out every record that would take more than `bound` bytes parsed.
+fn take_too_costly(
+    messages: &mut Vec<crate::kafka::KafkaMessage>,
+    bound: u64,
+) -> impl Iterator<Item = crate::kafka::KafkaMessage> + '_ {
+    messages.extract_if(.., move |msg| {
+        crate::payload::cost::costs_more_than(&msg.payload, bound)
+    })
+}
+
 /// Expand every batched message into one message per record, then take out
-/// every record nested too deeply to parse or carrying a header key twice.
+/// every record nested too deeply or too costly to parse, or carrying a header
+/// key twice.
 ///
 /// This is the first thing done to a received batch, and pre-route and the
 /// processor both hand a record to sonic-rs, which recurses once per nesting
@@ -3818,6 +3875,7 @@ fn record_cap(limit_bytes: u64) -> usize {
 pub(crate) fn fan_out_batched_records(
     batch: Vec<crate::kafka::KafkaMessage>,
     max_records: usize,
+    parse_bound: u64,
 ) -> FanOut {
     let mut fan = split_batched_records(batch, max_records);
     fan.too_deep = fan
@@ -3826,6 +3884,7 @@ pub(crate) fn fan_out_batched_records(
             crate::payload::depth::nests_too_deep(&msg.payload)
         })
         .collect();
+    fan.too_costly = take_too_costly(&mut fan.messages, parse_bound).collect();
     let mut keys = Vec::new();
     let duplicated: Vec<_> = fan
         .messages
@@ -3957,13 +4016,13 @@ mod tests {
             (&br#"[{"a":1},{"a":2},{"a":3},{"a":4}]"#[..], 4),
             (&b"{}\n{}\n{}\n{}\n{}\n"[..], 5),
         ] {
-            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records - 1);
+            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records - 1, u64::MAX);
             assert!(fan.messages.is_empty(), "nothing is split out of it");
             let over = &fan.over_cap[0];
             assert_eq!((&over.msg.payload[..], over.records), (payload, records));
             assert_eq!(over.parts.len(), 1, "a short message is one part");
 
-            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records);
+            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records, u64::MAX);
             assert_eq!(fan.messages.len(), records, "at the cap it splits");
             assert!(fan.over_cap.is_empty());
         }
@@ -3977,6 +4036,40 @@ mod tests {
         let guard = |pod_mib: u64| pod_mib * 1024 * 1024 * 85 / 100;
         assert_eq!(record_cap(guard(512)), MIN_RECORD_CAP);
         assert_eq!(record_cap(guard(4096)), 702_061);
+    }
+
+    #[test]
+    fn a_record_over_its_memory_bound_is_taken_out_whole_and_its_batch_stays() {
+        let costly = format!(r#"{{"n":[{}1]}}"#, "1,".repeat(100_000));
+        let batch = format!("{{\"n\":1}}\n{costly}\n{{\"n\":3}}\n");
+        let bound = 1_000_000;
+        assert!((costly.len() as u64) < bound, "its length alone would pass");
+
+        let fan = fan_out_batched_records(
+            vec![
+                msg_at(1, costly.as_bytes()),
+                msg_at(2, batch.as_bytes()),
+                msg_at(3, br#"{"n":4}"#),
+            ],
+            usize::MAX,
+            bound,
+        );
+        assert_eq!(offsets(&fan.messages), vec![2, 2, 3]);
+        assert_eq!(offsets(&fan.too_costly), vec![1, 2]);
+        assert!(
+            fan.too_costly
+                .iter()
+                .all(|m| m.payload == costly.as_bytes())
+        );
+    }
+
+    /// The records parsed at once never take more than two thirds of the limit.
+    #[test]
+    fn the_parse_bound_is_shared_by_the_workers() {
+        let limit = 300_000_000;
+        for (workers, bound) in [(0, 100), (1, 100), (2, 100), (4, 50), (32, 6)] {
+            assert_eq!(parse_bound(limit, workers) / 1_000_000, bound, "{workers}");
+        }
     }
 
     /// The bytes tracked for a record grow with the struct that holds it.
@@ -4155,7 +4248,7 @@ mod tests {
             br#"[{"_source": "syslog", "n": 1}, {"_source": "syslog", "n": 2}]"#,
         );
         let received = Arc::clone(&source.token.as_ref().expect("msg_at carries a token").topic);
-        let fan = fan_out_batched_records(vec![source], usize::MAX);
+        let fan = fan_out_batched_records(vec![source], usize::MAX, u64::MAX);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -4185,7 +4278,7 @@ mod tests {
     #[test]
     fn an_unbatched_batch_is_returned_untouched() {
         let batch = vec![msg_at(1, br#"{"a": 1}"#), msg_at(2, br#"{"b": 2}"#)];
-        let fan = fan_out_batched_records(batch, usize::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
 
         assert_eq!(fan.arrays, 0);
         assert_eq!(fan.array_records, 0);
@@ -4203,7 +4296,7 @@ mod tests {
             msg_at(2, br#"[{"b": 2}, {"c": 3}]"#),
             msg_at(3, br"[1, 2, 3]"),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -4225,7 +4318,11 @@ mod tests {
     fn the_split_bytes_equal_what_the_memory_guard_will_release() {
         // The guard is fed after the split, so the two must agree or the
         // accounting drifts every batch.
-        let fan = fan_out_batched_records(vec![msg_at(9, br#"[{"a": 1}, {"b": 2}]"#)], usize::MAX);
+        let fan = fan_out_batched_records(
+            vec![msg_at(9, br#"[{"a": 1}, {"b": 2}]"#)],
+            usize::MAX,
+            u64::MAX,
+        );
         let admitted: usize = fan.messages.iter().map(|m| m.payload.len()).sum();
         assert_eq!(admitted, br#"{"a": 1}"#.len() + br#"{"b": 2}"#.len());
     }
@@ -4242,7 +4339,7 @@ mod tests {
 {"n": 4}
 {"n": 5}
 "#;
-        let fan = fan_out_batched_records(vec![msg_at(11, batch)], usize::MAX);
+        let fan = fan_out_batched_records(vec![msg_at(11, batch)], usize::MAX, u64::MAX);
 
         assert_eq!(fan.ndjson, 1);
         assert_eq!(fan.ndjson_records, 5);
@@ -4267,7 +4364,7 @@ mod tests {
             msg_at(1, br#"[{"a": 1}, {"b": 2}]"#),
             msg_at(2, b"{\"c\": 3}\n{\"d\": 4}\n{\"e\": 5}"),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
 
         assert_eq!((fan.arrays, fan.array_records), (1, 2));
         assert_eq!((fan.ndjson, fan.ndjson_records), (1, 3));
@@ -4335,7 +4432,7 @@ mod tests {
                     msg_at(5, in_ndjson.as_bytes()),
                 ];
 
-                let fan = fan_out_batched_records(batch, usize::MAX);
+                let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
                 pre_route(&fan.messages);
 
                 // The array cannot be split without parsing its deep element, so
@@ -4375,6 +4472,7 @@ mod tests {
                     msg_at(4, batch_over.as_bytes()),
                 ],
                 usize::MAX,
+                u64::MAX,
             );
 
             assert_eq!(offsets(&fan.messages), vec![1, 3, 3]);
@@ -4397,7 +4495,7 @@ mod tests {
             msg_at(5, b"{\"n\":5}\n{\"_org_id\":\"a\",\"_org_id\":\"b\"}"),
             msg_at(6, br#"[{"n":6},{"_source":"x","_source":"y"}]"#),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
 
         assert_eq!(offsets(&fan.messages), vec![1, 5, 6]);
         let duplicated: Vec<(i64, &str)> = fan
@@ -5444,6 +5542,7 @@ mod tests {
                 token: None,
             }],
             usize::MAX,
+            u64::MAX,
         );
         assert_eq!(
             offsets(&fan.too_deep),
