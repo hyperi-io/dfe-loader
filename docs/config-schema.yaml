@@ -822,7 +822,9 @@ $defs:
         minimum: 0
         default: 10000
       recv_timeout_ms:
-        description: Receive timeout in milliseconds (0 = non-blocking).
+        description: |-
+          Milliseconds a receive waits for a first record. Must be above 0,
+          because an idle loop that never waits uses a whole core.
         type: integer
         format: uint64
         minimum: 0

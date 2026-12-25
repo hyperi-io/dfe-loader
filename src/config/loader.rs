@@ -793,8 +793,8 @@ impl Config {
             ));
         }
 
-        // Buffer validation. A zero period panics tokio's interval, at startup
-        // and on a hot reload alike.
+        // A zero period panics tokio's interval, at startup and on a hot reload
+        // alike, and with a zero receive wait an idle loop uses a whole core.
         for (name, zero) in [
             ("buffer.flush_bytes", self.buffer.flush_bytes == 0),
             ("buffer.flush_rows", self.buffer.flush_rows == 0),
@@ -802,6 +802,10 @@ impl Config {
             (
                 "hot_reload.poll_interval_secs",
                 self.hot_reload.enabled && self.hot_reload.poll_interval_secs == 0,
+            ),
+            (
+                "grpc.recv_timeout_ms",
+                self.transport == TRANSPORT_GRPC && self.grpc.recv_timeout_ms == 0,
             ),
         ] {
             if zero {
@@ -3018,12 +3022,13 @@ clickhouse:
         let _ = result;
     }
 
-    /// A zero flush threshold never flushes, and a zero period panics the
-    /// interval it builds, so each is refused by name.
+    /// A zero flush threshold never flushes, a zero period panics the interval
+    /// it builds, and a zero receive wait never lets an idle loop sleep, so
+    /// each is refused by name.
     #[test]
-    fn a_zero_buffer_or_poll_bound_is_refused() {
+    fn a_zero_buffer_poll_or_receive_bound_is_refused() {
         type Set = fn(&mut Config);
-        let cases: [(&str, Set, Option<&str>); 6] = [
+        let cases: [(&str, Set, Option<&str>); 9] = [
             (
                 "flush_rows",
                 |c| c.buffer.flush_rows = 0,
@@ -3056,6 +3061,27 @@ clickhouse:
                 None,
             ),
             ("flush_age_one", |c| c.buffer.flush_age_secs = 1, None),
+            (
+                "receive_wait",
+                |c| {
+                    c.transport = TRANSPORT_GRPC.into();
+                    c.grpc.recv_timeout_ms = 0;
+                },
+                Some("grpc.recv_timeout_ms"),
+            ),
+            (
+                "receive_wait_one",
+                |c| {
+                    c.transport = TRANSPORT_GRPC.into();
+                    c.grpc.recv_timeout_ms = 1;
+                },
+                None,
+            ),
+            (
+                "receive_wait_unread_on_kafka",
+                |c| c.grpc.recv_timeout_ms = 0,
+                None,
+            ),
         ];
         for (case, set, refused) in cases {
             let mut config = Config::default();

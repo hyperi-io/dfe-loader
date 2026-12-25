@@ -98,7 +98,8 @@ pub struct GrpcConfig {
     /// Receive buffer size (messages buffered from incoming RPCs).
     pub recv_buffer_size: usize,
 
-    /// Receive timeout in milliseconds (0 = non-blocking).
+    /// Milliseconds a receive waits for a first record. Must be above 0,
+    /// because an idle loop that never waits uses a whole core.
     pub recv_timeout_ms: u64,
 
     /// Maximum message size in bytes (both send and receive).
