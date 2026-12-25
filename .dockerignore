@@ -6,7 +6,7 @@ tests/
 benches/
 docs/
 *.md
-.env*
+**/.env*
 .cargo/
 .tmp/
 schemas/
