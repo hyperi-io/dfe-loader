@@ -57,10 +57,6 @@ pub struct PipelineStats {
     pub errors: u64,
 }
 
-// EnrichmentPipeline moved to super::enrichment (enrichment.rs)
-// CaptureOverrides moved to super::capture (capture.rs)
-// TableResolutionResult moved to super::types (types.rs)
-
 use super::acks::AckLedger;
 use super::ahead::WrittenAhead;
 use super::capture::CaptureOverrides;
@@ -131,6 +127,8 @@ pub struct Orchestrator {
     /// The DLQ topics the transport subscribed at startup. A reload never
     /// changes them, so a topic still read is still pinned and never re-dead-lettered.
     dlq_load: DlqLoadConfig,
+    /// The most bytes one dead-lettered part of a message holds.
+    part_bytes: usize,
 }
 
 /// A hold whose attempts are never further apart than the flush interval.
@@ -185,6 +183,7 @@ impl Orchestrator {
         Self {
             unsettled,
             dlq_load: config.dlq_load.clone(),
+            part_bytes: dlq_part_bytes(&config),
             config,
             shared_config: None,
             shutdown: CancellationToken::new(),
@@ -252,8 +251,7 @@ impl Orchestrator {
     /// Set the self-regulation governor (default-on).
     ///
     /// When `Some`, its Kafka pause-partitions inbound gate is attached to the
-    /// receive transport in [`run`](Self::run). `None` disables self-regulation
-    /// (byte-identical to the pre-governor data path).
+    /// receive transport in [`run`](Self::run). `None` disables self-regulation.
     #[must_use]
     pub fn with_governor(mut self, governor: Option<SelfRegulationGovernor>) -> Self {
         self.governor = governor;
@@ -407,14 +405,14 @@ impl Orchestrator {
             report_dlq_unavailable("the DLQ is configured but no backend started");
         }
 
-        // Schema cache — shared with background resolver and (after Change A) HeaderExtractor.
+        // Schema cache — shared with background resolver and HeaderExtractor.
         // Background resolver populates it; orchestrator reads it in process_message.
         let schema_cache: SharedSchemaCache =
             Arc::new(SchemaCache::new(self.config.schema.cache_ttl_secs));
 
         // Wire schema cache into inserter for drift-error invalidation (fixes #20).
         // RowBinary inserts that fail with data errors (e.g. "Cannot parse JSON",
-        // "type mismatch") now invalidate the schema cache and retry with fresh schema.
+        // "type mismatch") invalidate the schema cache and retry with fresh schema.
         inserter = inserter.with_schema_cache(Arc::clone(&schema_cache));
 
         // Column directive cache — unified framework for skip/default/renamed/computed/coerce.
@@ -426,6 +424,8 @@ impl Orchestrator {
         // Channel pair:
         //   resolve_tx  → send table names that need resolution
         //   result_rx   → receive TableResolutionResult back (applied in select!)
+        //
+        // Sized to buffer a burst of new tables without backpressure on the hot path.
         const SCHEMA_RESOLVE_CAPACITY: usize = 256;
         let (resolve_tx, resolve_rx) = mpsc::channel::<String>(SCHEMA_RESOLVE_CAPACITY);
         let (schema_result_tx, mut schema_result_rx) =
@@ -462,7 +462,7 @@ impl Orchestrator {
 
         // Pipeline mode gate: json_primary (default) or legacy_flatten.
         // json_primary uses HeaderExtractor + zero-copy _json splice; legacy_flatten
-        // uses the existing full-flatten Transformer path (unchanged).
+        // uses the full-flatten Transformer path.
         let json_primary_mode = self.config.payload.pipeline_mode != "legacy_flatten";
 
         let mut buffer_manager = BufferManager::new(&self.config.buffer);
@@ -747,7 +747,7 @@ impl Orchestrator {
                     // Push the per-pod Kafka inbound scaling signal into the
                     // ScalingPressure engine served to KEDA at /scaling/pressure. assigned_lag() sums lag over
                     // THIS pod's ASSIGNED partitions (scale-invariant). gRPC has no
-                    // broker lag -> None -> the kafka_lag term stays 0 (CPU-only).
+                    // broker lag -> None -> the kafka_lag term stays 0.
                     // The flush tick (every flush_age_secs, default 5s) is fresher
                     // than the engine's evaluation tick. The circuit-open gate is
                     // pushed from the flush path on every insert outcome.
@@ -822,7 +822,7 @@ impl Orchestrator {
                                 );
                             }
                             stages.extractor.forget_regenerated(table, &schema);
-                            // Populate SchemaCache for HeaderExtractor (Change A)
+                            // Populate SchemaCache for HeaderExtractor
                             schema_cache.insert(table.clone(), schema);
                         }
                         SchemaResolution::TableNotFound if *table == stages.default_table => {
@@ -918,11 +918,10 @@ impl Orchestrator {
                 // (refcount only).
                 //
                 // Inbound memory backpressure is handled by the self-regulation
-                // governor, NOT a hand-rolled pause loop here: the Kafka
-                // pause-partitions gate (attached to the receive transport) pauses
-                // the consumer's ASSIGNED partitions under pressure — the member
-                // stays in the group (no rebalance), consumer lag rises, KEDA
-                // scales up. The gate is evaluated automatically inside recv, so
+                // governor: the Kafka pause-partitions gate (attached to the
+                // receive transport) pauses the consumer's ASSIGNED partitions
+                // under pressure — the member stays in the group (no rebalance),
+                // consumer lag rises, KEDA scales up. The gate is evaluated automatically inside recv, so
                 // recv simply returns an empty batch while paused. We never gate
                 // the outbound ClickHouse drain — gating the sink would deadlock.
                 //
@@ -969,15 +968,11 @@ impl Orchestrator {
                     // fetch during a transient ClickHouse outage). Runs every recv
                     // tick regardless of whether a batch arrived.
                     //
-                    // Note: with inbound backpressure now handled at the transport
-                    // (the governor's pause-partitions gate), there is no
-                    // memory-pressure `continue` short-circuiting this block — recv
-                    // simply returns an empty batch every poll while partitions are
-                    // paused. Maintenance therefore keeps running under sustained
-                    // pressure: stuck tables still re-request and aged entries still
-                    // expire, while no new payload bytes are admitted. The caps
-                    // still bound the buffer: by eviction on Kafka, by stopping
-                    // intake on gRPC.
+                    // The governor pauses partitions in the transport, so recv returns
+                    // an empty batch under memory pressure and this block still runs:
+                    // stuck tables re-request and aged entries expire. The caps bound
+                    // the buffer by stopping intake. They evict instead where Kafka
+                    // redelivers and self-regulation is off.
                     let now_pending = std::time::Instant::now();
                     {
                         // With no re-delivery and no DLQ to take them, aged
@@ -1150,7 +1145,7 @@ impl Orchestrator {
                                     (Some(indices), None) => {
                                         indices.iter().map(|&i| processor.process(&batch[i])).collect()
                                     }
-                                    // No pre-route + pool: process all in parallel (original path)
+                                    // No pre-route + pool: process all in parallel
                                     (None, Some(pool)) => {
                                         pool.process_batch(&batch, |msg| processor.process(msg))
                                     }
@@ -1411,15 +1406,12 @@ impl Orchestrator {
         Ok(())
     }
 
-    // process_message moved to super::processor::MessageProcessor
-
     /// Flush batches to `ClickHouse`, then commit ONE Kafka watermark for the
     /// whole cycle.
     ///
     /// A batch is per TABLE; a Kafka commit is per PARTITION. Committing batch
     /// by batch therefore buries whatever another table withheld on the same
-    /// partition -- see [`committable_offsets`], which is where that decision
-    /// now lives.
+    /// partition -- see [`committable_offsets`], which makes that decision.
     ///
     /// `still_held` is the caller's post-take [`unplaced_offsets`]: rows in a
     /// buffer that was not ready this cycle and messages waiting on a schema,
@@ -1449,7 +1441,7 @@ impl Orchestrator {
         debug!(batches = batch_count, rows = total_rows, "Flushing batches");
 
         // Extract per-batch offsets and byte sizes — enables independent commit and memory release.
-        // A failure in Table A must not block offset commit for Table B (correctness fix).
+        // A failure in Table A must not block offset commit for Table B.
         let mut per_batch_offsets: Vec<Vec<KafkaOffset>> = Vec::with_capacity(batches.len());
         let mut per_batch_bytes: Vec<u64> = Vec::with_capacity(batches.len());
         let mut per_batch_tables: Vec<String> = Vec::with_capacity(batches.len());
@@ -1468,7 +1460,7 @@ impl Orchestrator {
             })
             .collect();
 
-        // Inserter in-flight / queue depth (2.8.10 audit): the number of insert
+        // Inserter in-flight / queue depth: the number of insert
         // tasks the inserter runs concurrently this cycle (bounded by its
         // semaphore). A high steady value means inserts are the bottleneck.
         if let Some(ref m) = self.metrics {
@@ -1551,6 +1543,7 @@ impl Orchestrator {
                 }
             }
 
+            let table_missing = result.table_missing();
             match result.disposition {
                 BatchDisposition::Retry(reason) => {
                     cycle_err += 1;
@@ -1588,7 +1581,7 @@ impl Orchestrator {
                                 );
                             }
                             batch.offsets = offsets;
-                            self.unsettled.hold(batch);
+                            self.unsettled.hold(batch, table_missing);
                         }
                         None if redelivers => {
                             error!(
@@ -2171,7 +2164,7 @@ impl Orchestrator {
         let cap = record_cap(limit);
         let pool = self.batch_engine.as_ref().map(|engine| engine.pool());
         let bound = parse_bound(limit, pool.map_or(1, |pool| pool.max_threads()));
-        let mut fan = fan_out_batched_records(next, cap, bound);
+        let mut fan = fan_out_batched_records(next, cap, self.part_bytes, bound);
         if let Some(ref m) = self.metrics {
             if fan.arrays > 0 {
                 m.record_batched_array_fanout(fan.arrays, fan.array_records);
@@ -2512,9 +2505,9 @@ impl Orchestrator {
         kept
     }
 
-    /// Drop every batch held for the `dlq_load` table past
-    /// `schema.pending_max_age_secs`, the age a dead letter waiting for that
-    /// table's schema is retired at.
+    /// Drop every batch held for the `dlq_load` table once `ClickHouse` has
+    /// answered for `schema.pending_max_age_secs` that the table is missing, as
+    /// a dead letter waiting for its schema is. An outage never ages one.
     ///
     /// Each row is counted under `dlq_load` and its offset committed, and the
     /// record stays on its DLQ topic until retention.
@@ -2523,7 +2516,7 @@ impl Orchestrator {
         let dlq_load = &self.dlq_load;
         let expired = self
             .unsettled
-            .take_held_past(max_age, |table| dlq_load.loads_into(table));
+            .take_missing_past(max_age, |table| dlq_load.loads_into(table));
         for batch in expired {
             let rows = batch.rows.len();
             static HELD_TS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2532,7 +2525,7 @@ impl Orchestrator {
                     table = %batch.table,
                     rows,
                     max_age_secs = max_age.as_secs(),
-                    "Dead letters held for the dlq table past the pending-schema age cap -- dropped, never dead-lettered again, counted in pipeline_dead_letters_dropped_total (max 1 per 60s)"
+                    "Dead letters held for a missing dlq table past the pending-schema age cap -- dropped, never dead-lettered again, counted in pipeline_dead_letters_dropped_total (max 1 per 60s)"
                 );
             }
             self.memory_guard.release(batch.reserved_bytes());
@@ -2757,7 +2750,7 @@ fn warn_restart_required(old: &Config, new: &Config) {
     if old.column_directives != new.column_directives {
         warn!("column_directives config changed — requires restart to take effect");
     }
-    // Under the routing hot path, so an edit here no longer rolls the pods.
+    // `routing` is a hot path, so an edit here doesn't roll the pods.
     if old.routing.dlq != new.routing.dlq {
         warn!("routing.dlq config changed -- requires restart to take effect");
     }
@@ -3438,6 +3431,32 @@ fn dlq_backends(config: &Config) -> (scalo::dlq::DlqConfig, Option<scalo::transp
     (dlq, Some(kafka))
 }
 
+/// The bytes a dead letter takes beside its payload and copied header: its
+/// reason, the longest topic name Kafka allows and the record's framing.
+const DEAD_LETTER_ENVELOPE: usize = 1_024;
+
+/// The most bytes of a message one dead-lettered part may hold, so the DLQ
+/// `config` builds writes it whole: half its payload cap, or half of what
+/// `message.max.bytes` leaves where that is less. Header values can be copied
+/// beside a payload, which at most doubles it.
+fn dlq_part_bytes(config: &Config) -> usize {
+    let (dlq, kafka) = dlq_backends(config);
+    let payload = dlq
+        .max_payload_bytes
+        .unwrap_or(scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES);
+    let message = kafka
+        .filter(|_| dlq.kafka.enabled)
+        .and_then(|kafka| {
+            kafka
+                .librdkafka_overrides
+                .get("message.max.bytes")?
+                .parse::<usize>()
+                .ok()
+        })
+        .map_or(usize::MAX, |max| max.saturating_sub(DEAD_LETTER_ENVELOPE));
+    (payload.min(message) / 2).max(1)
+}
+
 /// Start the DLQ the config asks for, or `None` when it is disabled or fails
 /// to start.
 fn spawn_dlq(config: &Config) -> Option<Arc<Dlq>> {
@@ -3925,9 +3944,11 @@ fn rejected_payload(payloads: &[Bytes], row: &FailedRow) -> Option<Vec<u8>> {
 
 /// The wire shape a producer used to put several records in one message.
 enum BatchShape {
-    /// A top-level JSON array of objects (#128).
+    /// A top-level JSON array of objects: a batched POST, as dfe-receiver
+    /// forwarded one whole before it split them itself (#128).
     Array,
-    /// Newline-separated JSON objects (#184).
+    /// Newline-separated JSON objects, as dfe-transform-elastic sent its output
+    /// before it sent one record a message (#184).
     Ndjson,
 }
 
@@ -4039,9 +4060,10 @@ fn take_too_costly(
 pub(crate) fn fan_out_batched_records(
     batch: Vec<crate::kafka::KafkaMessage>,
     max_records: usize,
+    part_bytes: usize,
     parse_bound: u64,
 ) -> FanOut {
-    let mut fan = split_batched_records(batch, max_records);
+    let mut fan = split_batched_records(batch, max_records, part_bytes);
     fan.too_deep = fan
         .messages
         .extract_if(.., |msg| {
@@ -4068,14 +4090,13 @@ pub(crate) fn fan_out_batched_records(
 /// consumer rather than at each producer in turn (#128, #184). Each element
 /// inherits its source message's topic, partition and offset, so a batch still
 /// commits as one unit and the memory guard counts the elements it will later
-/// release.
+/// release. A message past `max_records` is cut into parts of `part_bytes`
+/// instead.
 pub(crate) fn split_batched_records(
     batch: Vec<crate::kafka::KafkaMessage>,
     max_records: usize,
+    part_bytes: usize,
 ) -> FanOut {
-    // Half the DLQ's cut, so a part has room for the header values copied
-    // beside it.
-    let part_bytes = scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES / 2;
     if !batch.iter().any(|m| {
         crate::payload::opens_json_array(&m.payload)
             || crate::payload::has_ndjson_boundary(&m.payload)
@@ -4174,19 +4195,82 @@ fn expire_pending(
 
 #[cfg(test)]
 mod tests {
+    /// Bytes a part holds where a test cuts none.
+    const PART: usize = usize::MAX;
+
+    /// Every part of an over-cap message fits the DLQ the config builds, at its
+    /// payload cap and under a smaller `message.max.bytes`, header values copied
+    /// beside a record included. A record over the cap keeps its start.
+    #[tokio::test]
+    async fn a_part_is_never_cut_or_refused_by_the_dlq_the_config_builds() {
+        let config = |max: Option<&str>| {
+            let mut config = Config::default();
+            config.kafka.brokers = vec!["127.0.0.1:1".to_string()];
+            config.kafka.allow_insecure_transport = true;
+            config.routing.dlq.mode = "kafka_only".to_string();
+            if let Some(max) = max {
+                config
+                    .kafka
+                    .librdkafka_overrides
+                    .insert("message.max.bytes".to_string(), max.to_string());
+            }
+            config
+        };
+        // All of the record is a header value, which the entry holds twice.
+        let record = |bytes: usize| format!(r#"{{"_tags":"{}"}}"#, "x".repeat(bytes));
+        for (max, part_bytes) in [
+            (None, 262_144),
+            (Some("20000000"), 262_144),
+            (Some("300000"), 149_488),
+            (Some("20000"), 9_488),
+        ] {
+            let config = config(max);
+            assert_eq!(dlq_part_bytes(&config), part_bytes, "{max:?}");
+            let dlq = spawn_dlq(&config).expect("the DLQ starts");
+            let mut orchestrator = Orchestrator::new(config);
+            // One record fills a part, and small ones share the rest.
+            let full = record(part_bytes - 13);
+            assert_eq!(full.len() + 1, part_bytes);
+            let batch = format!("{full}\n{}", "{\"a\":\"\\\"\"}\n".repeat(part_bytes / 4));
+            let topic = "t".repeat(249);
+            let mut msg = msg_at(1, batch.as_bytes());
+            msg.topic = topic.into();
+            let fan = fan_out_batched_records(vec![msg], 1, orchestrator.part_bytes, u64::MAX);
+            orchestrator.dead_letter_over_cap(fan.over_cap, 1);
+            let parts = orchestrator.take_queued_dead_letters();
+            assert!(parts.len() > 2, "{max:?}: {} parts", parts.len());
+            for part in parts {
+                let capped = dlq.cap(part.entry);
+                assert!(!capped.truncated, "{max:?} cut a part");
+                assert!(dlq.refusal(&capped).is_none(), "{max:?} refused a part");
+            }
+        }
+
+        let recorder = crate::metrics::counting::CountingRecorder::default();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let config = config(None);
+        let dlq = spawn_dlq(&config).expect("the DLQ starts");
+        let whole = record(600_000);
+        let cut = dlq.cap(DlqEntry::new("loader", "r", whole.clone().into_bytes()));
+        assert!(cut.truncated && whole.as_bytes().starts_with(&cut.payload));
+        assert_eq!(cut.original_bytes, Some(whole.len()));
+        assert_eq!(recorder.total("dlq_payload_truncated_total"), 1);
+    }
+
     #[test]
     fn a_message_over_the_record_cap_is_kept_whole() {
         for (payload, records) in [
             (&br#"[{"a":1},{"a":2},{"a":3},{"a":4}]"#[..], 4),
             (&b"{}\n{}\n{}\n{}\n{}\n"[..], 5),
         ] {
-            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records - 1, u64::MAX);
+            let fan =
+                fan_out_batched_records(vec![msg_at(1, payload)], records - 1, PART, u64::MAX);
             assert!(fan.messages.is_empty(), "nothing is split out of it");
             let over = &fan.over_cap[0];
             assert_eq!((&over.msg.payload[..], over.records), (payload, records));
             assert_eq!(over.parts.len(), 1, "a short message is one part");
 
-            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records, u64::MAX);
+            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records, PART, u64::MAX);
             assert_eq!(fan.messages.len(), records, "at the cap it splits");
             assert!(fan.over_cap.is_empty());
         }
@@ -4219,6 +4303,7 @@ mod tests {
                 msg_at(3, br#"{"n":4}"#),
             ],
             usize::MAX,
+            PART,
             bound,
         );
         assert_eq!(offsets(&fan.messages), vec![2, 2, 3]);
@@ -4303,7 +4388,7 @@ mod tests {
         let mut failed = staged_buffers();
         failed.push("dfe.foo", row, None, None);
         for batch in failed.flush_all() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
         assert!(!orchestrator.has_room(&buffers));
         orchestrator.unsettled.take();
@@ -4486,7 +4571,7 @@ mod tests {
             br#"[{"_source": "syslog", "n": 1}, {"_source": "syslog", "n": 2}]"#,
         );
         let received = Arc::clone(&source.token.as_ref().expect("msg_at carries a token").topic);
-        let fan = fan_out_batched_records(vec![source], usize::MAX, u64::MAX);
+        let fan = fan_out_batched_records(vec![source], usize::MAX, PART, u64::MAX);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -4516,7 +4601,7 @@ mod tests {
     #[test]
     fn an_unbatched_batch_is_returned_untouched() {
         let batch = vec![msg_at(1, br#"{"a": 1}"#), msg_at(2, br#"{"b": 2}"#)];
-        let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
 
         assert_eq!(fan.arrays, 0);
         assert_eq!(fan.array_records, 0);
@@ -4534,7 +4619,7 @@ mod tests {
             msg_at(2, br#"[{"b": 2}, {"c": 3}]"#),
             msg_at(3, br"[1, 2, 3]"),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -4559,6 +4644,7 @@ mod tests {
         let fan = fan_out_batched_records(
             vec![msg_at(9, br#"[{"a": 1}, {"b": 2}]"#)],
             usize::MAX,
+            PART,
             u64::MAX,
         );
         let admitted: usize = fan.messages.iter().map(|m| m.payload.len()).sum();
@@ -4577,7 +4663,7 @@ mod tests {
 {"n": 4}
 {"n": 5}
 "#;
-        let fan = fan_out_batched_records(vec![msg_at(11, batch)], usize::MAX, u64::MAX);
+        let fan = fan_out_batched_records(vec![msg_at(11, batch)], usize::MAX, PART, u64::MAX);
 
         assert_eq!(fan.ndjson, 1);
         assert_eq!(fan.ndjson_records, 5);
@@ -4602,7 +4688,7 @@ mod tests {
             msg_at(1, br#"[{"a": 1}, {"b": 2}]"#),
             msg_at(2, b"{\"c\": 3}\n{\"d\": 4}\n{\"e\": 5}"),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
 
         assert_eq!((fan.arrays, fan.array_records), (1, 2));
         assert_eq!((fan.ndjson, fan.ndjson_records), (1, 3));
@@ -4670,7 +4756,7 @@ mod tests {
                     msg_at(5, in_ndjson.as_bytes()),
                 ];
 
-                let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
+                let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
                 pre_route(&fan.messages);
 
                 // The array cannot be split without parsing its deep element, so
@@ -4710,6 +4796,7 @@ mod tests {
                     msg_at(4, batch_over.as_bytes()),
                 ],
                 usize::MAX,
+                PART,
                 u64::MAX,
             );
 
@@ -4733,7 +4820,7 @@ mod tests {
             msg_at(5, b"{\"n\":5}\n{\"_org_id\":\"a\",\"_org_id\":\"b\"}"),
             msg_at(6, br#"[{"n":6},{"_source":"x","_source":"y"}]"#),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX, u64::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
 
         assert_eq!(offsets(&fan.messages), vec![1, 5, 6]);
         let duplicated: Vec<(i64, &str)> = fan
@@ -4779,8 +4866,6 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    // CaptureOverrides tests moved to capture.rs
 
     #[test]
     fn test_orchestrator_with_shared_config() {
@@ -5780,6 +5865,7 @@ mod tests {
                 token: None,
             }],
             usize::MAX,
+            PART,
             u64::MAX,
         );
         assert_eq!(
@@ -6136,7 +6222,7 @@ mod tests {
             );
         }
         for batch in buffers.get_ready_for_flush() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
         let mut absent =
             super::super::types::AbsentTables::new(ABSENT_TABLE_TTL, ABSENT_TABLE_CAPACITY);
@@ -6166,7 +6252,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_dead_letter_batch_held_past_the_age_cap_is_dropped_counted_and_committed() {
+    async fn a_dead_letter_batch_is_dropped_only_once_its_table_is_missing_past_the_age_cap() {
         let mut orchestrator = Orchestrator::new(Config::default());
         let recorder = crate::metrics::counting::CountingRecorder::default();
         let _local = metrics::set_default_local_recorder(&recorder);
@@ -6184,7 +6270,7 @@ mod tests {
             );
         }
         for batch in buffers.get_ready_for_flush() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
         let absent =
             super::super::types::AbsentTables::new(ABSENT_TABLE_TTL, ABSENT_TABLE_CAPACITY);
@@ -6201,16 +6287,24 @@ mod tests {
             out
         };
 
-        // Under the cap, both are taken for another attempt, which fails and
-        // holds them again without restarting their age.
-        tokio::time::advance(cap.saturating_sub(Duration::from_secs(1))).await;
-        let held = orchestrator.take_unsettled_for(&absent, "dfe.main");
-        assert_eq!(tables(&held), ["dfe.dlq", "dfe.kept"]);
-        assert_eq!(dropped(&recorder), 0);
-        for batch in held.batches {
-            orchestrator.unsettled.hold(batch);
+        // An outage keeps both past the cap, and one more failure of any other
+        // kind starts a missing table's age over.
+        let nearly = cap.saturating_sub(Duration::from_secs(1));
+        for (waited, missing) in [
+            (cap * 10, true),
+            (nearly, false),
+            (cap, true),
+            (nearly, true),
+        ] {
+            tokio::time::advance(waited).await;
+            let held = orchestrator.take_unsettled_for(&absent, "dfe.main");
+            assert_eq!(tables(&held), ["dfe.dlq", "dfe.kept"]);
+            assert_eq!(dropped(&recorder), 0);
+            for batch in held.batches {
+                orchestrator.unsettled.hold(batch, missing);
+            }
+            orchestrator.unsettled.rearm();
         }
-        orchestrator.unsettled.rearm();
 
         tokio::time::advance(Duration::from_secs(1)).await;
         let held = orchestrator.take_unsettled_for(&absent, "dfe.main");
@@ -6274,7 +6368,7 @@ mod tests {
                 buffered_row(&mut buffers, "dfe.gone", 0, off);
             }
             for batch in buffers.get_ready_for_flush() {
-                orchestrator.unsettled.hold(batch);
+                orchestrator.unsettled.hold(batch, false);
             }
 
             let _ = tables_to_warm(&routing_naming(after), &mut absent, &cache);
@@ -6328,7 +6422,7 @@ mod tests {
                 buffered_row(&mut buffers, table, 0, off);
             }
             for batch in buffers.get_ready_for_flush() {
-                orchestrator.unsettled.hold(batch);
+                orchestrator.unsettled.hold(batch, false);
             }
 
             let asked = orchestrator.retired_held_tables(&absent, "dfe.main");
@@ -6652,7 +6746,7 @@ mod tests {
             buffered_row(&mut held, "dfe.foo", 0, off);
         }
         for batch in held.get_ready_for_flush() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
 
         let later: Vec<KafkaOffset> = (105..110).map(|off| offset("dfe-events", 0, off)).collect();
@@ -6806,7 +6900,7 @@ mod tests {
     #[test]
     fn an_empty_buffer_leaves_the_watermark_where_it_was() {
         // Nothing buffered means nothing to hold back: the flushed batch
-        // commits in full, exactly as before this floor existed.
+        // commits in full.
         let mut buffers = staged_buffers();
         for off in 100..105 {
             buffered_row(&mut buffers, "dfe.foo", 0, off);
@@ -7122,7 +7216,7 @@ mod tests {
         read_row(&mut failed, "dfe.baz", 0, 6);
         read_row(&mut failed, "dfe.baz", 1, 7);
         for batch in failed.flush_all() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
         // Split and not yet parsed: partition 0 at 12, 1 at 13. Not yet split: 14 and 15.
         let unparsed = |partition, offset| crate::kafka::KafkaMessage {

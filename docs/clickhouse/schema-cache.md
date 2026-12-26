@@ -137,7 +137,7 @@ tables) and bounds how long a stale schema can persist after a benign
 
 The loader keeps a second cache of the same read, `SchemaCache` in `src/clickhouse/schema.rs`, which decides the fields the header extractor promotes. Its entries live for `schema.cache_ttl_secs` as well, and every 60 s a background task hands each entry within 30 s of expiry to the schema resolver, which re-reads its columns and comments together.
 
-With `routing.table_schema_versions` present, the loader fills `SchemaCache` from one bulk read before its first receive and on a reload ([routing](../pipeline/routing.md#a-routing-edit-applies-without-a-restart)).
+With `routing.table_schema_versions` present, the loader fills `SchemaCache` from one bulk read before its first receive and on a reload ([routing](../pipeline/routing.md#a-routing-edit-applies-without-a-restart)). It waits up to 5 s for that read, then receives without it. A table the read gave no answer for is read when a record first names it.
 
 ## Mismatch recovery
 

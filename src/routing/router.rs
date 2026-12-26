@@ -941,7 +941,7 @@ mod tests {
 
     #[test]
     fn a_blank_source_routes_to_the_default_table_not_the_dlq() {
-        // The DLQ is on by default, which is what an empty table name used to reach.
+        // The DLQ is on by default, so an empty table name would reach it.
         let router = Router::default();
 
         for payload in [

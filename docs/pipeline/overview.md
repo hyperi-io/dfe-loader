@@ -106,12 +106,15 @@ per-message entry point):
 
 Every stage below this takes one message to be one record, so a message
 carrying several is split into one message per record before anything else
-runs. Two wire formats are batches, counted apart:
+runs. Two wire formats are batches, counted apart so a dashboard says which
+producer is batching:
 
-| Format | Counters |
-| --- | --- |
-| a non-empty JSON array of objects | `dfe_loader_batched_array_messages_total` / `dfe_loader_batched_array_records_total` |
-| newline-separated JSON objects | `dfe_loader_batched_ndjson_messages_total` / `dfe_loader_batched_ndjson_records_total` |
+| Format | Producer it came from | Counters |
+| --- | --- | --- |
+| a non-empty JSON array of objects | dfe-receiver forwarding a batched POST | `dfe_loader_batched_array_messages_total` / `dfe_loader_batched_array_records_total` |
+| newline-separated JSON objects | dfe-transform-elastic emitting its output | `dfe_loader_batched_ndjson_messages_total` / `dfe_loader_batched_ndjson_records_total` |
+
+Both apps send one record a message now, so a rising count means an older release of one or another producer.
 
 Each element keeps its source message's topic, partition and offset, so a batch still commits as one unit. What is not a batch of records goes through untouched, so the format check and the DLQ see exactly what arrived: a scalar array, an empty array, a single object however it is formatted, a truncated tail, bytes after an array's closing bracket, and any body with elements that are not all objects. Newline-separated records split by their brackets and quotes, so a broken one goes to the DLQ on its own and the records around it load. A message over the [record cap](../operations.md#dlq) isn't split: it goes to the DLQ in parts.
 

@@ -117,3 +117,7 @@ The payload is never inserted into the promoted `Map`. Where capture stores it a
 A payload must open a JSON object or array (`{` or `[` after any leading whitespace). Anything else, MessagePack included, is dead-lettered as not JSON before a parser reads it.
 
 With RowBinary the server takes the bytes as typed, so the encoder in `dfe-clickhouse`'s `dynamic` module converts each value to its column's type itself: an epoch read by magnitude at the column's precision, zoned text to UTC, hyphen-less UUID hex, an integer IPv4, the geo forms and a single value bound for an `Array`. A value it cannot convert fails that row, which salvage dead-letters.
+
+## The first instruction counts
+
+The x86_64 rows in [performance.md](../performance.md) are provisional. They stay out of the TSV because no row file was recorded and no build floor was measured.

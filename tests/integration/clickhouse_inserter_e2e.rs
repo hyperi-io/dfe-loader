@@ -1313,8 +1313,8 @@ async fn an_unknown_table_is_held_not_dead_lettered(transport: Transport) {
         })
         .await;
     assert!(
-        !result.is_settled(),
-        "a batch for an absent table was settled: {:?}",
+        !result.is_settled() && result.table_missing(),
+        "a batch for an absent table was not held for it: {:?}",
         result.disposition
     );
     assert!(

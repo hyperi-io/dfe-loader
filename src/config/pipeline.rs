@@ -1144,7 +1144,7 @@ impl Default for MetadataConfig {
 
 /// Scaling pressure configuration for KEDA autoscaling.
 ///
-/// Produces a 0-100 composite metric (`loader_scaling_pressure`) based on
+/// Produces a 0-100 composite metric (`dfe_loader_scaling_pressure`) based on
 /// weighted application signals with two hard gates (circuit breaker, memory).
 ///
 /// Override weights at runtime via env vars:

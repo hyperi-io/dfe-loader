@@ -143,9 +143,10 @@ pub fn has_ndjson_boundary(payload: &[u8]) -> bool {
 /// Split a batch of records carried as newline-separated JSON objects into the
 /// raw bytes of each record, each a subslice of `payload`.
 ///
-/// A producer may batch its output this way and every stage below the split
-/// takes one message to be one record, so a single-value parser meets the
-/// second object and the whole message is lost (#184). Only a body that is two
+/// A producer may batch its output this way, as dfe-transform-elastic did, and
+/// every stage below the split takes one message to be one record, so a
+/// single-value parser meets the second object and the whole message is lost
+/// (#184). Only a body that is two
 /// or more objects with nothing but whitespace between them is a batch: one
 /// object, a truncated tail, or a value that is not an object is left untouched
 /// so the format check and the DLQ see exactly what arrived. Records are split
@@ -503,7 +504,7 @@ mod tests {
 
     #[test]
     fn the_whole_batch_is_what_a_single_value_parser_rejects() {
-        // The live symptom: sonic-rs reads the first object and calls the second
+        // sonic-rs reads the first object and calls the second
         // one trailing characters, so all three records are lost at once.
         let err = parse_payload(NDJSON_BATCH)
             .expect_err("a single-value parser cannot read a batch")

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
-//! End-to-end regression test for GitHub issue #36 against a real ClickHouse.
+//! A renamed column end to end against a real ClickHouse (#36).
 //!
-//! Proves the full path that the bug broke: a real `@renamed` column COMMENT
-//! in ClickHouse DDL is fetched, parsed into a directive, and applied by the
-//! `HeaderExtractor` (the json_primary path) so the renamed column is
-//! populated. The bug: a schema cache miss silently used the transformer
-//! path, which ignores `@renamed`, leaving the column NULL.
+//! A real `@renamed` column COMMENT in ClickHouse DDL is fetched, parsed into a
+//! directive, and applied by the `HeaderExtractor` (the json_primary path) so
+//! the renamed column is populated. The transformer path ignores `@renamed`, so
+//! a schema cache miss that used it would leave the column NULL.
 
 use dfe_loader::column_meta::{ColumnDirectivesConfig, ColumnMetaCache, parse_directives};
 use dfe_loader::config::{MetadataConfig, RoutingConfig, TimestampDqConfig};

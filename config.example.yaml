@@ -196,49 +196,26 @@ metrics:
   enabled: true
   address: "0.0.0.0:9090"
 
-# =============================================================================
-# Horizontal scaling-pressure engine (scalo; ENGAGED since the run_app cascade fix)
-# =============================================================================
-# The engine computes a correlated composite pressure from this pod's LOCAL
-# context (CPU + Kafka assigned-partition lag + ClickHouse sink circuit state)
-# and emits it as `dfe_loader_scaling_pressure{name="default"}` plus the gratis
-# `dfe_loader_transport_inbound_pressure_ratio` / `_outbound_` and
-# `dfe_loader_scaling_circuit_open`. KEDA's Prometheus scaler reads these.
-#
-# This `scaling:` section is SHARED with the legacy weighted ScalingPressure
-# (loader_scaling_pressure 0-100). Both deserialise from the same key and ignore
-# each other's fields. The legacy weighted knobs (weight_*, saturation_*,
-# memory_gate_threshold) keep their defaults unless overridden here.
-#
-# WIRING STATUS (read before tuning):
-#   - scalo's run_app populates the global config cascade from this --config
-#     file BEFORE the ServiceRuntime build, so the engine now actually reads
-#     `transport.inbound: kafka` below and builds with inbound=Kafka. Earlier
-#     builds silently defaulted to inbound=Other / CPU-only.
-#   - The ClickHouse sink circuit-open GATE is LIVE: the orchestrator pushes
-#     sink health to scaling_signals.set_circuit_open(...), so a dead sink
-#     zeroes the emitted pressure (more pods can't relieve a dead sink).
-#   - The Kafka assigned-lag term is LIVE (orchestrator pushes
-#     set_kafka_assigned_lag(...) from the recv loop, sourced from librdkafka
-#     statistics which the loader now enables by default). The inbound term
-#     uses it as a RATIO against `params.lag_target`; with lag_target unset the
-#     term degrades to the context-aware smart default (CPU + circuit gate)
-#     rather than mis-scaling — set lag_target (see below) to scale on backlog.
+# Scaling pressure: a 0-100 value for KEDA, served at /scaling/pressure and as
+# the dfe_loader_scaling_pressure gauge. It is the weighted sum of the five
+# signals below, each counted in full at its saturation point. It reads 0 while
+# every insert fails, since more pods can't relieve a dead ClickHouse. CPU isn't
+# in it: KEDA's own CPU trigger covers that.
 scaling:
   enabled: true
-  interval_secs: 15            # engine evaluation period (off the data hot-path)
-  transport:
-    inbound: kafka             # picks the Kafka assigned-lag inbound pressure term
-    outbound: other            # ClickHouse is NOT a scalo transport -> no outbound term
-  params:
-    cpu_target: 0.70           # CPU utilisation that counts as "full" for scale-out
-    # lag_target: <PER-POD>    # INTENTIONALLY OMITTED — needs sizing. PER-POD =
-    #   sustained_msgs_per_sec_per_pod * tolerable_backlog_seconds. Until sized,
-    #   the Kafka lag term contributes 0 (smart default = CPU + circuit gate)
-    #   rather than mis-scaling on an arbitrary number.
-  pressures: []                # empty => the context-aware smart default:
-                               #   circuit_open ? 0 : 100 * min(1, max(
-                               #     cpu_ratio / cpu_target, inbound_pressure_ratio))
+  memory_gate_threshold: 0.8        # memory at this ratio of the limit serves 100
+  # Weights, summing to 1.0. Kafka lag covers this pod's assigned partitions.
+  weight_kafka_lag: 0.35
+  weight_buffer_depth: 0.25
+  weight_insert_latency: 0.15
+  weight_memory: 0.15
+  weight_errors: 0.10
+  # Size saturation_kafka_lag to one pod: its sustained messages a second times
+  # the backlog in seconds you can live with.
+  saturation_kafka_lag: 100000
+  saturation_buffer_depth: 10000    # rows
+  saturation_insert_latency: 5.0    # seconds
+  saturation_errors: 100
 
 logging:
   level: info    # trace, debug, info, warn, error

@@ -376,7 +376,7 @@ async fn test_schema_cache_background_refresh_keeps_warm() {
     // Wait past TTL. Without background refresh, get() would return None here.
     tokio::time::sleep(Duration::from_millis(2500)).await;
 
-    // The bug fix: schema must still be available because the background task
+    // The schema must still be available because the background task
     // refreshed it before TTL expired.
     let cached = cache.get(&table_name);
     assert!(

@@ -889,7 +889,6 @@ mod tests {
             limit_bytes: 1_073_741_824,
             ..Default::default()
         });
-        // The lease ledger, not current_bytes, which also moves with the host's own usage.
 
         let mut buffer_manager = BufferManager::new(&BufferConfig::default());
         let mut capture_overrides = CaptureOverrides::new(&MetadataConfig::default());
@@ -914,6 +913,7 @@ mod tests {
         guard.add_bytes(messages[0].admitted_bytes() + 50);
 
         coord.apply_results(results, &messages);
+        // The lease ledger, not current_bytes, which also moves with the host's own usage.
         assert_eq!(
             guard.reserved_bytes(),
             50,

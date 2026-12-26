@@ -58,10 +58,10 @@ fn write_config(dir: &tempfile::TempDir, body: &str) -> String {
 /// its name spells out.
 ///
 /// The chart injects the Kafka SASL credentials and the `ClickHouse` password as
-/// `DFE_LOADER__SECTION__FIELD`. figment strips exactly `DFE_LOADER_`, so that
-/// form used to arrive as the key `_kafka.sasl.username`, which matches no field
-/// and serde drops without a word: the pod ran with no SASL and an empty
-/// `ClickHouse` password while the chart said otherwise.
+/// `DFE_LOADER__SECTION__FIELD`. figment strips exactly `DFE_LOADER_`, which
+/// alone gives the key `_kafka.sasl.username`: it matches no field and serde
+/// drops it without a word, so the pod would run with no SASL and an empty
+/// `ClickHouse` password while the chart says otherwise.
 ///
 /// Env vars are process-global, so the whole sweep is one test with set/remove
 /// around each case.
@@ -226,7 +226,7 @@ fn scram_without_credentials_fails_startup_validation() {
 }
 
 /// An unrecognised mechanism string must be an error, not a quiet fall back.
-/// `mechanism: gssapi` used to connect as SCRAM-SHA-512.
+/// `mechanism: gssapi` must not connect as SCRAM-SHA-512.
 #[test]
 fn unknown_sasl_mechanism_is_rejected_not_defaulted() {
     let mut config = Config::default();

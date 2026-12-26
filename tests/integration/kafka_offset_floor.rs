@@ -1104,6 +1104,97 @@ async fn dead_letters_with_no_table_leave_the_other_tables_landing() {
     );
 }
 
+/// Dead letters read from a `dlq_load` topic outlive a `ClickHouse` outage longer
+/// than `pending_max_age_secs`: held as a failed insert or waiting for their
+/// table's columns, none is dropped or committed past, and all land after it.
+#[test_case::test_case(true, true ; "inserts that fail")]
+#[test_case::test_case(false, true ; "columns not read")]
+#[test_case::test_case(false, false ; "columns not read with no governor")]
+#[tokio::test(flavor = "multi_thread")]
+async fn dead_letters_outlive_a_clickhouse_outage(read_before: bool, regulated: bool) {
+    let test = format!("dead_letters_outage_{read_before}_{regulated}");
+    let infra = TestInfrastructure::new(&test, true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let proxy = OutageProxy::start(clickhouse.clone()).await;
+    let landing = unique_table_name("kafka_dead_landing");
+    let dead = unique_table_name("kafka_dead_letters");
+    create_id_table(&direct, &landing, "").await;
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{dead} (\
+               id UInt64 COMMENT '@source: source.offset - Offset'\
+             ) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create the dead letters' table");
+    let topic = format!("dead-{landing}");
+    let dlq_topic = format!("{landing}_dlq");
+    let group = format!("dfe-{landing}");
+    ensure_topic(&bootstrap, &topic).await;
+    ensure_topic(&bootstrap, &dlq_topic).await;
+
+    let mut config = kafka_loader(&bootstrap, &topic, &group, proxy.address(), &landing);
+    config.dlq_load.topics = vec![dlq_topic.clone()];
+    config.dlq_load.table.clone_from(&dead);
+    config.schema.pending_max_per_table = 50;
+    config.schema.pending_max_age_secs = UNREAD_AGE_SECS;
+    let manager = MetricsManager::new("loader_dead_outage_it");
+    let metrics = Metrics::new(&manager);
+    let state = readiness_state(metrics.clone());
+    let orchestrator = if regulated {
+        governed(config, 1 << 30, metrics)
+    } else {
+        Orchestrator::with_metrics(config, metrics)
+    };
+    let (shutdown, loader) = start_ready(orchestrator, &state);
+    let producer = make_producer(&bootstrap);
+    wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
+    let letter = |id: u64| {
+        format!(
+            r#"{{"service":"loader","reason":"r","attempts":0,"source":{{"topic":"{topic}","partition":0,"offset":{id}}},"_raw":"x"}}"#
+        )
+    };
+    if read_before {
+        produce(&producer, &dlq_topic, &letter(0)).await;
+        let first = BTreeSet::from([0]);
+        let read = wait_landed(&clickhouse, &dead, &first, BUDGET).await;
+        assert_eq!(read, first, "the dead letters' table was never read");
+        wait_committed(&bootstrap, &group, &dlq_topic, 1).await;
+    }
+
+    proxy.down();
+    let sent: BTreeSet<u64> = (1..=BURST).collect();
+    let mut first_sent = None;
+    for id in &sent {
+        let offset = produce(&producer, &dlq_topic, &letter(*id)).await;
+        first_sent.get_or_insert(offset);
+    }
+    // Several times the age, and past the wait between two attempts.
+    tokio::time::sleep(UNREAD * 2).await;
+    let committed = committed_offset(&bootstrap, &group, &dlq_topic).await;
+    proxy.up();
+    let landed = wait_landed(&clickhouse, &dead, &sent, BUDGET).await;
+    let dropped = counter_value(&manager, "dead_letters_dropped_total", "dlq_load");
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    for table in [&landing, &dead] {
+        let _ = direct
+            .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+            .await;
+    }
+
+    assert_eq!(dropped, 0.0, "the outage dropped dead letters");
+    assert!(
+        committed <= first_sent,
+        "the group committed {committed:?} with nothing stored from {first_sent:?} on"
+    );
+    let lost = sent.difference(&landed).count();
+    assert_eq!(lost, 0, "of {BURST} dead letters, never landed");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_whose_insert_failed_holds_the_commit_below_it_until_it_lands() {
     let infra = TestInfrastructure::new(test_name!(), true, true).await;

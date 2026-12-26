@@ -242,9 +242,9 @@ Precedence, highest wins: **DDL tag > per-table > global**.
 
 A dead letter holds the `_source` of the record it wraps, so routing it by its fields would send it back to the table that rejected it. Each `dlq_load` topic routes to `dlq_load.table` instead, in the database `routing` picks for its tenant. The dlq table's `_json` column reads the entry's `_json` key (`@source: _json`), so the original record lands there rather than the whole entry.
 
-A dead letter never falls back to the default table. When `dlq_load.table` doesn't exist, in the default database or a tenant's, dead letters wait in the pending-schema buffer with their offsets uncommitted. A batch of them with a failed insert is held for the table. Each retires at `schema.pending_max_age_secs`, a held batch counted from when it was first held.
+A dead letter never falls back to the default table. When `dlq_load.table` doesn't exist, in the default database or a tenant's, dead letters wait in the pending-schema buffer with their offsets uncommitted. A batch of them with a failed insert is held for the table. Each retires once ClickHouse has answered for `schema.pending_max_age_secs` that the table is missing. An outage retires none, and neither does an insert that fails for any other reason: they wait like the records of any other table.
 
-Those in the buffer never stop intake for other tables: once a read of the table finishes, the excess past `schema.pending_max_per_table` is dropped and counted as below. A held batch counts towards the memory limit like any other.
+While the table is missing they never stop intake for other tables: the excess past `schema.pending_max_per_table` is dropped and counted as below. While ClickHouse can't be read they count towards a full buffer like any record. With `self_regulation.enabled` off a full buffer holds no intake, so past `schema.pending_max_total` the oldest records go, a dead letter among them dropped. A held batch counts towards the memory limit like any other.
 
 `dlq_load.table` holds dead letters alone. A record from any other topic with routing that names it, through `table_fields`, `source_to_table` or its topic, lands in the default table, as one naming an unknown table does. So `routing.default_table` cannot be `dlq_load.table` when `dlq_load.topics` lists a topic. Startup rejects it, and so does a reload, checked against the `dlq_load` the process started with.
 
@@ -274,18 +274,3 @@ Config hot-reloads on change: `hot_reload.enabled` is on unless set false, and t
 - Restart-required, with no warning: `batch_processing`. scalo's runtime builds the batch engine from it once, at startup (`ServiceRuntime` in scalo-rs `src/cli/runtime.rs`).
 
 On Kubernetes the deployment contract lists `routing` and `metadata.table_capture_modes` in `hot_paths`, so the chart leaves both out of the pod's config checksum. An edit to either reaches the running pods through the refreshed ConfigMap, and an edit anywhere else still rolls them.
-
-## Verifying config drives behaviour
-
-Config-loading is necessary but not sufficient -- the ACTION must align with the
-setting. dfe-loader's tests assert the observable outcome:
-
-- `capture_mode=raw_only` -> the row actually written has `_raw` = the full
-  payload and `_json` NULL (offline processor test).
-- `insert_format` + `transport` -> the row actually lands over the configured
-  format/transport (live integration test, docker or dev cluster).
-- ENV over yaml -> the resolved setting actually changes the behaviour, not just
-  the parsed value.
-
-See `src/pipeline/processor.rs` (capture-mode action tests) and
-`tests/integration/` (live insert tests).

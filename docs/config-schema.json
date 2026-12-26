@@ -1528,7 +1528,7 @@
       }
     },
     "ScalingConfig": {
-      "description": "Scaling pressure configuration for KEDA autoscaling.\n\nProduces a 0-100 composite metric (`loader_scaling_pressure`) based on\nweighted application signals with two hard gates (circuit breaker, memory).\n\nOverride weights at runtime via env vars:\n  `DFE_LOADER__SCALING__WEIGHT_KAFKA_LAG=0.45`\n  `DFE_LOADER__SCALING__SATURATION_BUFFER_DEPTH=20000`",
+      "description": "Scaling pressure configuration for KEDA autoscaling.\n\nProduces a 0-100 composite metric (`dfe_loader_scaling_pressure`) based on\nweighted application signals with two hard gates (circuit breaker, memory).\n\nOverride weights at runtime via env vars:\n  `DFE_LOADER__SCALING__WEIGHT_KAFKA_LAG=0.45`\n  `DFE_LOADER__SCALING__SATURATION_BUFFER_DEPTH=20000`",
       "type": "object",
       "properties": {
         "enabled": {

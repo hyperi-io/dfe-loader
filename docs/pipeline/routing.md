@@ -235,7 +235,7 @@ On a listed topic:
 - A value inside the list is kept.
 - Nothing is rejected or dead-lettered. The record lands, in the source's configured tenant and table.
 
-Each replacement increments `loader_external_org_id_replaced_total{topic}` or `loader_external_source_replaced_total{topic}`, so a pipeline that keeps sending the wrong value shows up as a rate. A topic not listed behaves as before.
+Each replacement increments `loader_external_org_id_replaced_total{topic}` or `loader_external_source_replaced_total{topic}`, so a pipeline that keeps sending the wrong value shows up as a rate. A record on a topic not listed keeps the `_org_id` and `_source` it arrived with.
 
 A dead letter read back from a `dlq_load` topic is held to the policy of the topic its record came from, whichever DFE app wrote it, and a replacement counts under that topic. Only `org_id_field` and `_source` are replaced there, since its other fields belong to the app that wrote it.
 

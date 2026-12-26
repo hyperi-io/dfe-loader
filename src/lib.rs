@@ -82,7 +82,8 @@ pub mod bench_internals {
     #[inline]
     pub fn fan_out(mut batch: Vec<KafkaMessage>) -> Intake {
         let next = orchestrator::take_slice(&mut batch, PARSE_BOUND);
-        let mut fan = orchestrator::fan_out_batched_records(next, usize::MAX, PARSE_BOUND);
+        let mut fan =
+            orchestrator::fan_out_batched_records(next, usize::MAX, usize::MAX, PARSE_BOUND);
         fan.messages = orchestrator::take_slice(&mut fan.messages, PARSE_BOUND);
         fan.into()
     }
@@ -90,7 +91,7 @@ pub mod bench_internals {
     /// The intake's split alone, before the checks on each record.
     #[inline]
     pub fn split(batch: Vec<KafkaMessage>) -> Intake {
-        orchestrator::split_batched_records(batch, usize::MAX).into()
+        orchestrator::split_batched_records(batch, usize::MAX, usize::MAX).into()
     }
 
     /// The per-message stages as the event loop builds them: the router, the

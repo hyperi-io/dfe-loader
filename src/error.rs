@@ -101,8 +101,8 @@ impl From<sonic_rs::Error> for Error {
     }
 }
 
-// Removed: impl From<String> for Error — masks error category.
-// Use explicit Error::Config(...), Error::Transform(...), etc. at each call site.
+// No `From<String>`: it would mask the error category. Each call site names its
+// variant.
 
 impl From<crate::clickhouse::ClickHouseError> for Error {
     fn from(err: crate::clickhouse::ClickHouseError) -> Self {

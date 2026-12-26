@@ -388,6 +388,5 @@ A third coordinate is read and ignored. A geohash, a latitude outside -90 to 90,
 
 Elasticsearch lets any field hold one value or many, so a scalar bound for an `Array(T)` column is written as a one-element array, and T's rules then decide whether it is valid. `"related_ip": "52.108.0.3"` lands in an `Array(IPv6)` column as `['::ffff:52.108.0.3']`. An object is wrapped only where the element is read from one (`JSON`, `Map`, `Point`). Bound for an array of scalars, it stays an encoding error. A null or absent array is the empty array. For an `Array(Point)` column, a bare `[lon, lat]` is one point, as Elasticsearch reads it.
 
-The rationale for RowBinary as the default: schema-reflected RowBinary leaves the server no row text to parse, cuts ClickHouse CPU, and gives full type support without
-requiring compile-time schemas. A JSON column's value is still JSON text the server parses. Records stay a `Map<String, Value>` from
+The rationale for RowBinary as the default: schema-reflected RowBinary leaves the server no row text to parse, cuts ClickHouse CPU, and needs no compile-time schemas. A JSON column's value is still JSON text the server parses. Records stay a `Map<String, Value>` from
 intake to insert -- encoding happens against `system.columns` at runtime.

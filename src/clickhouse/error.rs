@@ -151,6 +151,9 @@ pub fn is_server_refusal(err: &DynamicError) -> bool {
 /// rows land once the condition clears. Any code on neither list is a refusal
 /// of the rows, dead-lettered row by row after salvage unless the table changed
 /// under them.
+///
+/// Names from the server's `src/Common/ErrorCodes.cpp`, read out of the binary
+/// with `errorCodeToName`.
 const RETRY_CODES: &[i32] = &[
     // Stopped on purpose, and the insert is still wanted.
     394, // QUERY_WAS_CANCELLED
@@ -159,12 +162,12 @@ const RETRY_CODES: &[i32] = &[
     204, // CANNOT_FSYNC
     243, // NOT_ENOUGH_SPACE
     415, // ALL_REPLICAS_LOST
-    425, // SYSTEM_ERROR
+    425, // SYSTEM_ERROR -- an OS resource such as open files
     571, // DATABASE_REPLICATION_FAILED
     // These also cover permanent failures, such as a rejected credential.
     499,  // S3_ERROR
     500,  // AZURE_BLOB_STORAGE_ERROR
-    1000, // POCO_EXCEPTION
+    1000, // POCO_EXCEPTION -- any Poco library error the server did not wrap
     // An operator fix: true of every row, and the same rows land once fixed.
     60,  // UNKNOWN_TABLE
     81,  // UNKNOWN_DATABASE
@@ -178,6 +181,12 @@ const RETRY_CODES: &[i32] = &[
     516, // AUTHENTICATION_FAILED
     673, // RESOURCE_ACCESS_DENIED
 ];
+
+/// `UNKNOWN_TABLE` and `UNKNOWN_DATABASE`: the server has no such table.
+#[must_use]
+pub fn is_missing_table_code(code: i32) -> bool {
+    matches!(code, 60 | 81)
+}
 
 /// Whether a failure with the server code `code` leaves the rows retryable.
 #[must_use]

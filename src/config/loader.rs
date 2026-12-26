@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn test_sasl_config_unknown_mechanism_is_rejected() {
-        // 'gssapi' used to parse to SCRAM-SHA-512 and connect as that.
+        // 'gssapi' must not parse to SCRAM-SHA-512 and connect as that.
         let config = SaslConfig {
             enabled: true,
             mechanism: "gssapi".to_string(),

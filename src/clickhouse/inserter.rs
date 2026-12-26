@@ -54,7 +54,8 @@ use crate::clickhouse::client_http::{ChClient, ReadBound, insert_sink, parse_db_
 use crate::clickhouse::config::{InsertFormat, Timeouts};
 use crate::clickhouse::error::{
     ERROR_TEXT_CAP, ErrorCategory, classify_dynamic_error, classify_json_insert_error, cut_text,
-    error_text, is_schema_drift_error, is_server_refusal, retries, server_code,
+    error_text, is_missing_table_code, is_schema_drift_error, is_server_refusal, retries,
+    server_code,
 };
 use crate::clickhouse::{ClickHouseQueryClient, SchemaCache};
 
@@ -141,6 +142,8 @@ pub struct InsertResult {
     pub unsettled: Option<FlushBatch>,
     /// Whether `ClickHouse` itself answered any attempt for this batch.
     answered: bool,
+    /// Whether the batch came back because its table does not exist.
+    table_missing: bool,
 }
 
 impl InsertResult {
@@ -151,6 +154,7 @@ impl InsertResult {
             disposition: BatchDisposition::Settled,
             unsettled: None,
             answered: count > 0,
+            table_missing: false,
         }
     }
 
@@ -161,6 +165,7 @@ impl InsertResult {
             disposition: BatchDisposition::Settled,
             unsettled: None,
             answered: inserted > 0,
+            table_missing: false,
         }
     }
 
@@ -172,6 +177,7 @@ impl InsertResult {
             disposition: BatchDisposition::Retry(reason.into()),
             unsettled: None,
             answered: inserted > 0,
+            table_missing: false,
         }
     }
 
@@ -204,7 +210,17 @@ impl InsertResult {
     pub fn reached_server(&self) -> bool {
         self.answered
     }
+
+    /// Whether `ClickHouse` answered that the batch's table does not exist. An
+    /// outage is no such answer.
+    #[must_use]
+    pub fn table_missing(&self) -> bool {
+        self.table_missing
+    }
 }
+
+/// How a `RowBinary` insert whose table has no columns to read is reported.
+const NO_TABLE: &str = "RowBinary table: ";
 
 /// How a `RowBinary` row this loader could not encode is reported.
 const LOCAL_ENCODE: &str = "RowBinary encode: ";
@@ -220,6 +236,18 @@ fn answered_by_server(err: &crate::Error) -> bool {
             !message.starts_with(LOCAL_ENCODE)
                 && !message.starts_with(LOCAL_SERIALISE)
                 && server_code(message).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `err` is `ClickHouse` answering that the table does not exist.
+fn names_missing_table(err: &crate::Error) -> bool {
+    match err {
+        crate::Error::ClickHouse(message) => {
+            message.starts_with(NO_TABLE)
+                || (answered_by_server(err)
+                    && server_code(message).is_some_and(is_missing_table_code))
         }
         _ => false,
     }
@@ -627,9 +655,10 @@ impl Inserter {
             // The cached schema is stale, the read failed, or the table is
             // still being created: a fault of the moment, cleared by a fresh
             // schema.
-            DynamicError::SchemaMismatch { .. }
-            | DynamicError::SchemaFetch { .. }
-            | DynamicError::EmptySchema { .. } => {
+            DynamicError::EmptySchema { .. } => {
+                DynamicVerdict::Retry(crate::Error::ClickHouse(format!("{NO_TABLE}{e}")))
+            }
+            DynamicError::SchemaMismatch { .. } | DynamicError::SchemaFetch { .. } => {
                 DynamicVerdict::Retry(crate::Error::ClickHouse(message))
             }
             _ if is_schema_drift_error(&text) => {
@@ -1010,7 +1039,7 @@ impl Inserter {
                         error = %e,
                         "Insert failed, returning the batch for retry"
                     );
-                    return InsertResult::retry(0, e.to_string())
+                    let mut result = InsertResult::retry(0, e.to_string())
                         .with_server_answer(answered)
                         .returning(FlushBatch {
                             table,
@@ -1019,6 +1048,8 @@ impl Inserter {
                             raw_payloads,
                             reserved,
                         });
+                    result.table_missing = names_missing_table(&e);
+                    return result;
                 }
 
                 if !self.enable_salvage || num_rows <= 1 {
@@ -1421,6 +1452,18 @@ mod tests {
             "{:?} with {} inserted",
             result.disposition,
             result.inserted
+        );
+    }
+
+    #[test_case::test_case("RowBinary table: table 'dfe.dlq' has no columns or does not exist", true ; "no_columns")]
+    #[test_case::test_case("JSONEachRow insert: server error code 60: Unknown table dfe.dlq", true ; "unknown_table")]
+    #[test_case::test_case("RowBinary insert: server error code 81: Unknown database dfe", true ; "unknown_database")]
+    #[test_case::test_case("RowBinary insert: server error code 241: Memory limit, row Code: 60", false ; "another_code")]
+    #[test_case::test_case("RowBinary insert: connection reset by peer", false ; "no_answer")]
+    fn only_the_servers_word_makes_a_table_missing(message: &str, missing: bool) {
+        assert_eq!(
+            names_missing_table(&crate::Error::ClickHouse(message.to_string())),
+            missing
         );
     }
 

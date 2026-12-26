@@ -1472,7 +1472,7 @@ mod tests {
         let raw_value = processed.data["_raw"]
             .as_str()
             .expect("_raw should be string");
-        // Payload bytes as UTF-8 string (unchanged)
+        // Payload bytes as UTF-8 string
         assert!(
             raw_value.contains("syslog") && raw_value.contains("original payload text"),
             "_raw should contain original JSON payload: {raw_value}"
@@ -1983,12 +1983,10 @@ mod tests {
         );
     }
 
-    /// Regression test for #36: a column with an `@renamed` directive must be
-    /// populated via the extractor path. The bug was that a schema cache miss
-    /// in json_primary mode silently fell through to the transformer (which
-    /// ignores `@renamed`), NULLing the renamed column. Now a miss buffers
-    /// (`SchemaPending`); once the schema is cached the extractor applies the
-    /// rename. This proves the previously-lost data is correct.
+    /// A column with an `@renamed` directive is populated by the extractor path
+    /// (#36). A schema cache miss in json_primary mode buffers
+    /// (`SchemaPending`), because the transformer ignores `@renamed` and would
+    /// NULL the column. Once the schema is cached the extractor renames it.
     #[test]
     fn json_primary_applies_renamed_after_schema_cached_36() {
         use rustc_hash::FxHashMap;
@@ -2205,7 +2203,7 @@ mod tests {
         let harness = TestHarness::new();
         assert!(
             harness.config.routing.dlq.enabled,
-            "the DLQ is on by default, which an empty table name used to reach"
+            "the DLQ is on by default, so an empty table name would reach it"
         );
         apply_resolution(&harness, "dfe.main", HEADER_COLUMNS);
 
@@ -2456,10 +2454,9 @@ mod tests {
         assert!(processed.raw_payload.is_none(), "raw_only splices no _json");
     }
 
-    /// Regression for #144: a header pass that promotes nothing must reject the
-    /// message. It used to fall through and land a row of type defaults — no
-    /// `_source`, no `_tags`, `_timestamp` at epoch zero — which reads as data
-    /// while carrying none.
+    /// A header pass that promotes nothing must reject the message (#144). A row
+    /// of type defaults has no `_source`, no `_tags` and a `_timestamp` at epoch
+    /// zero, which reads as data while carrying none.
     #[test]
     fn json_primary_rejects_a_message_whose_header_pass_promoted_nothing_144() {
         use crate::clickhouse::{ColumnInfo, ParsedType, TableSchema};
@@ -2703,8 +2700,8 @@ mod tests {
         // ALTER TABLE ... ADD COLUMN probe_promote_value String COMMENT '@source: ...'
         let added = &[("in_json", ""), ("probe_promote_value", PROBE_NEW_COMMENT)];
 
-        // Fetching the column set alone is what the refresh used to do: the
-        // column arrives, its directive does not, and the column lands empty.
+        // With the column set alone, the column arrives without its directive
+        // and lands empty.
         harness
             .schema_cache
             .insert(table.clone(), probe_schema(&table, added));
