@@ -24,6 +24,11 @@ const COPIES: u64 = 3;
 /// The fewest values an array with any allocates.
 const FIRST_VALUES: u64 = 4;
 
+/// Bytes one record costs between the split and its insert, for a record with
+/// no fields: the message, its row and the columns the loader fills itself.
+/// Measured as resident memory, and a record's own fields come on top.
+pub const RECORD: u64 = 1_300;
+
 /// The most memory a byte of JSON costs.
 const MAX_PER_BYTE: u64 = rounded(FIRST_VALUES * VALUE) / 2 + COPIES;
 
@@ -51,12 +56,11 @@ pub fn at_most(payload: &[u8]) -> u64 {
     (payload.len() as u64).saturating_mul(MAX_PER_BYTE)
 }
 
-/// The memory the text, arrays and objects in `row`'s columns take, which it
-/// keeps until its insert.
+/// The memory `row` keeps until its insert.
 #[inline]
 #[must_use]
 pub fn row_cost(row: &Map<String, Value>) -> u64 {
-    row.values().map(value_cost).sum()
+    RECORD + fields_cost(row)
 }
 
 /// The memory `value` takes beyond the slot it sits in.
@@ -67,15 +71,21 @@ fn value_cost(value: &Value) -> u64 {
             Container::holding(false, values.len()).cost()
                 + values.iter().map(value_cost).sum::<u64>()
         }
-        Value::Object(fields) if !fields.is_empty() => {
-            Container::holding(true, fields.len()).cost()
-                + fields
-                    .iter()
-                    .map(|(name, value)| name.len() as u64 + value_cost(value))
-                    .sum::<u64>()
-        }
+        Value::Object(fields) => fields_cost(fields),
         _ => 0,
     }
+}
+
+/// The memory `fields` take, with their names.
+fn fields_cost(fields: &Map<String, Value>) -> u64 {
+    if fields.is_empty() {
+        return 0;
+    }
+    Container::holding(true, fields.len()).cost()
+        + fields
+            .iter()
+            .map(|(name, value)| name.len() as u64 + value_cost(value))
+            .sum::<u64>()
 }
 
 /// The reason a record refused for its cost carries into the DLQ.
@@ -236,7 +246,8 @@ mod tests {
         }
     }
 
-    /// What a row keeps is what its parse was counted at, less the bytes.
+    /// What a row keeps is what its parse was counted at, less the bytes, with
+    /// its names and what every record costs.
     #[test]
     fn a_row_costs_what_its_parsed_values_do() {
         for text in [
@@ -244,17 +255,18 @@ mod tests {
             r#"{"a":1,"b":null,"c":true}"#,
         ] {
             let row: Map<String, Value> = serde_json::from_str(text).expect("an object");
-            let fields = Container::holding(true, row.len()).cost();
-            let names: u64 = 2; // "c" and "d" of the nested object
-            let nested = if text.contains("[[") { names } else { 0 };
+            // Each name is one letter, and the nested object has two.
+            let names = row.len() as u64 + if text.contains("[[") { 2 } else { 0 };
             assert_eq!(
-                row_cost(&row) - nested,
-                parsed_cost(text.as_bytes()) - text.len() as u64 * COPIES - fields,
+                row_cost(&row) - RECORD - names,
+                parsed_cost(text.as_bytes()) - text.len() as u64 * COPIES,
                 "{text}"
             );
         }
-        let row = serde_json::from_str(r#"{"message":"twelve bytes"}"#).expect("an object");
-        assert_eq!(row_cost(&row), 12);
+        let row = |text: &str| serde_json::from_str(text).expect("an object");
+        assert_eq!(row_cost(&row("{}")), RECORD);
+        let (long, short) = (r#"{"message":"twelve bytes"}"#, r#"{"m":""}"#);
+        assert_eq!(row_cost(&row(long)) - row_cost(&row(short)), 12 + 6);
     }
 
     /// No shape costs more a byte than the length test allows for.

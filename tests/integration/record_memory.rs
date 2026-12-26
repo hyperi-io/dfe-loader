@@ -16,9 +16,11 @@ use std::time::Duration;
 
 use dfe_loader::config::Config;
 use rdkafka::ClientConfig;
-use rdkafka::producer::FutureProducer;
+use rdkafka::producer::{FutureProducer, Producer};
 use scalo::deployment::ResourcesContract;
 use scalo::deployment::test_support::{assert_peak_memory, memory_quantity_bytes};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -103,6 +105,10 @@ impl Pod {
 
     /// Start the loader with `clickhouse` as the address it reaches `ClickHouse` at.
     fn start_through(&self, clickhouse: String) -> (CancellationToken, JoinHandle<()>) {
+        start_loader(self.config(clickhouse))
+    }
+
+    fn config(&self, clickhouse: String) -> Config {
         let mut config = kafka_loader(
             &self.bootstrap,
             &self.topic,
@@ -111,7 +117,25 @@ impl Pod {
             &self.table,
         );
         self.fit(&mut config);
-        start_loader(config)
+        config
+    }
+
+    /// The members the broker counts in the loader's consumer group.
+    async fn members(&self) -> Vec<String> {
+        let (client, group) = (self.producer.clone(), self.group.clone());
+        tokio::task::spawn_blocking(move || {
+            let groups = client
+                .client()
+                .fetch_group_list(Some(&group), Duration::from_secs(5))
+                .expect("the group");
+            let members = groups
+                .groups()
+                .iter()
+                .flat_map(rdkafka::groups::GroupInfo::members);
+            members.map(|member| member.id().to_string()).collect()
+        })
+        .await
+        .expect("the group read")
     }
 
     /// Hold `config`'s loader to the pod, with a file DLQ.
@@ -348,4 +372,235 @@ async fn records_pushed_together_all_land_inside_the_pods_memory() {
     assert_peak_memory(test_name!(), &resources);
     assert_eq!(answered, [true; IDS as usize]);
     assert!(by_id.iter().all(|rows| *rows > 0), "{by_id:?}");
+}
+
+/// Messages of many small records, received together, are taken a few at a
+/// time, so memory stays inside the pod's limit.
+#[test_case::test_case("wide", r#"{"id":123456,"f1":"abcdefgh","f2":"ijklmnop"}"#, 1_000_000, 100 ; "a deep backlog")]
+#[test_case::test_case("narrow", r#"{"f0":1}"#, 1_800_000, 6 ; "messages at the record cap")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backlog_of_batched_messages_stays_inside_the_pods_memory(
+    case: &str,
+    record: &str,
+    bytes: usize,
+    messages: usize,
+) {
+    let test = format!("batched_backlog_{case}");
+    let pod = Pod::new(&test).await;
+    let records = bytes / (record.len() + 1);
+    let message = format!("{record}\n").repeat(records);
+    for _ in 0..messages {
+        pod.send(&message).await;
+    }
+
+    let loader = pod.start();
+    // Past the first message, with the rest of the backlog behind it.
+    let landed = pod.landed(records + 1).await;
+    let resources = pod.resources.clone();
+    pod.stop(loader).await;
+
+    assert!(landed > records, "only {landed} landed");
+    assert_peak_memory(&test, &resources);
+}
+
+/// Rows of very many columns are flushed on what they take, not on their count.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_of_many_columns_land_inside_the_pods_memory() {
+    const ROWS: usize = 45;
+    let pod = Pod::new(test_name!()).await;
+    let fields: Vec<String> = (0..90_000).map(|n| format!("\"k{n}\":1")).collect();
+    for _ in 0..ROWS {
+        pod.send(&format!("{{\"id\":1,{}}}", fields.join(",")))
+            .await;
+    }
+
+    let mut config = pod.config(pod.clickhouse.clone());
+    config.payload.pipeline_mode = "legacy_flatten".to_string();
+    config.buffer.flush_age_secs = 60;
+    let loader = start_loader(config);
+    let landed = pod.landed(1).await;
+    let resources = pod.resources.clone();
+    pod.stop(loader).await;
+
+    assert_peak_memory(test_name!(), &resources);
+    assert!(landed > 0, "no row landed ahead of the flush age");
+}
+
+/// `ClickHouse` stays away behind a deep backlog of heavy records. The loader
+/// stops reading, so memory stays inside the pod's limit, and goes on once
+/// `ClickHouse` is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_stays_level_while_clickhouse_is_away() {
+    const IDS: u64 = 150;
+    let pod = Pod::new(test_name!()).await;
+    for id in 0..IDS {
+        pod.send(&varied(id, 150_000)).await;
+    }
+    let proxy = OutageProxy::start(pod.clickhouse.clone()).await;
+
+    let loader = pod.start_through(proxy.address());
+    pod.landed(1).await;
+    proxy.down();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let before = pod.landed(1).await;
+    proxy.up();
+    let after = pod.landed(before + 10).await;
+    let resources = pod.resources.clone();
+    pod.stop(loader).await;
+
+    assert!(after >= before + 10, "{before} then {after}");
+    assert_peak_memory(test_name!(), &resources);
+}
+
+/// `ClickHouse` stops answering with a receive of many parts in hand. The
+/// consumer polls between them, so it stays the member of its group it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_clickhouse_keeps_the_consumer_in_its_group() {
+    let pod = Pod::new(test_name!()).await;
+    pod.send(r#"{"f0":1}"#).await;
+    let (address, hang) = hanging_proxy(pod.clickhouse.clone()).await;
+    let mut config = pod.config(address);
+    // The default ratio of the insert bound to the poll interval, a twentieth the length.
+    config.clickhouse.insert_timeout_ms = 3_000;
+    config.clickhouse.request_timeout_ms = 3_000;
+    for (key, value) in [
+        ("max.poll.interval.ms", "15000"),
+        ("session.timeout.ms", "10000"),
+        ("heartbeat.interval.ms", "1000"),
+    ] {
+        let overrides = &mut config.kafka.librdkafka_overrides;
+        overrides.insert(key.to_string(), value.to_string());
+    }
+    let loader = start_loader(config);
+    pod.landed(1).await;
+
+    let first = pod.members().await;
+    hang.send_replace(true);
+    let message = format!("{{\"f1\":\"{}\"}}\n", "x".repeat(90)).repeat(9_000);
+    for _ in 0..30 {
+        pod.send(&message).await;
+    }
+    let mut seen = Vec::new();
+    for _ in 0..45 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        seen.push(pod.members().await);
+    }
+    hang.send_replace(false);
+    let landed = pod.landed(9_002).await;
+    pod.stop(loader).await;
+
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(
+        seen.iter().all(|members| *members == first),
+        "{first:?} became {seen:?}"
+    );
+    assert!(landed > 9_001, "{landed} landed once it answered");
+}
+
+/// Senders pushing more at once than `ClickHouse` stores inside one hold are
+/// answered to retry, and every one is accepted in the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn senders_behind_a_slow_clickhouse_are_all_answered() {
+    const IDS: u64 = 16;
+    let pod = Pod::new(test_name!()).await;
+    let port = free_port();
+    let slow = slow_proxy(pod.clickhouse.clone(), Duration::from_millis(500)).await;
+    let mut config = grpc_loader(port, slow, &pod.table);
+    pod.fit(&mut config);
+    config.grpc.max_hold_ms = 4_000;
+    let (shutdown, loader, client) = start_grpc_loader(config, port).await;
+
+    let client = std::sync::Arc::new(client);
+    let until = tokio::time::Instant::now() + Duration::from_secs(90);
+    let pushes: Vec<_> = (0..IDS)
+        .map(|id| {
+            let client = std::sync::Arc::clone(&client);
+            let body = bytes::Bytes::from(keyed(id, "labels", 300_000));
+            tokio::spawn(async move { push_until_accepted(&client, body, until).await })
+        })
+        .collect();
+    let mut answered = Vec::new();
+    for push in pushes {
+        answered.push(push.await.expect("push task"));
+    }
+    let by_id = pod.landed_by_id(IDS).await;
+    let resources = pod.resources.clone();
+    pod.stop((shutdown, loader)).await;
+
+    assert!(
+        answered.iter().all(|(accepted, _)| *accepted),
+        "{answered:?}"
+    );
+    assert!(
+        answered.iter().any(|(_, retries)| *retries > 0),
+        "no hold expired"
+    );
+    assert!(by_id.iter().all(|rows| *rows > 0), "{by_id:?}");
+    assert_peak_memory(test_name!(), &resources);
+}
+
+/// A record holding `n` different numbers, which compresses little.
+fn varied(id: u64, n: u64) -> String {
+    let mut seed = id + 1;
+    let list: Vec<String> = (0..n)
+        .map(|_| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            format!("[{}]", seed >> 40)
+        })
+        .collect();
+    format!(r#"{{"id":{id},"labels":{{"list":[{}]}}}}"#, list.join(","))
+}
+
+/// A proxy to `ClickHouse` that stops answering, with every connection left
+/// open, while the sender it returns holds `true`.
+async fn hanging_proxy(upstream: String) -> (String, tokio::sync::watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let address = listener.local_addr().expect("proxy addr").to_string();
+    let (hang, seen) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            let mut hung = seen.clone();
+            tokio::spawn(async move {
+                if !*hung.borrow() {
+                    let Ok(mut server) = TcpStream::connect(&upstream).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+                        _ = async { hung.wait_for(|hung| *hung).await.map(drop) } => {}
+                    }
+                }
+                let _ = hung.wait_for(|hung| !hung).await;
+            });
+        }
+    });
+    (address, hang)
+}
+
+/// A proxy to `ClickHouse` that hands each answer back `late`.
+async fn slow_proxy(upstream: String, late: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let address = listener.local_addr().expect("proxy addr").to_string();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let (mut asks, mut takes) = client.into_split();
+                let (mut answers, mut asked) = server.into_split();
+                tokio::spawn(async move { tokio::io::copy(&mut asks, &mut asked).await });
+                let mut buffer = vec![0_u8; 65_536];
+                while let Ok(read @ 1..) = answers.read(&mut buffer).await {
+                    tokio::time::sleep(late).await;
+                    if takes.write_all(&buffer[..read]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    address
 }

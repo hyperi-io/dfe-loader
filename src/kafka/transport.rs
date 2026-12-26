@@ -18,19 +18,21 @@
 //! The orchestrator uses this to be transport-agnostic.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::Result;
 use crate::buffer::KafkaOffset;
 use crate::config::{KafkaConfig, RoutingConfig};
 use scalo::SelfRegulationGovernor;
+use scalo::governor::GateActuator;
 use scalo::memory::MemoryGuard;
 use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::kafka::PartitionLease;
 use scalo::transport::{
     AckControl, DeliveryStatus, GrpcConfig as TransportGrpcConfig, GrpcToken, GrpcTransport,
-    KafkaConfig as TransportKafkaConfig, KafkaToken, KafkaTransport, TransportBase, TransportError,
-    TransportReceiver,
+    KafkaConfig as TransportKafkaConfig, KafkaToken, KafkaTransport, RecvLimits, TransportBase,
+    TransportError, TransportReceiver,
 };
 use tracing::{debug, trace};
 
@@ -204,6 +206,56 @@ pub struct PartitionRead {
 /// underneath. This allows swapping to Memory transports for dev/test.
 pub struct TransportAdapter {
     transport: KafkaTransport,
+    pause: Arc<IntakePause>,
+}
+
+/// Pauses the assigned partitions while the memory brake or the loader holds
+/// intake, so neither resumes them under the other.
+///
+/// Only the task that calls `recv` changes either hold.
+struct IntakePause {
+    partitions: Box<dyn GateActuator>,
+    braked: AtomicBool,
+    held: AtomicBool,
+}
+
+impl IntakePause {
+    fn new(partitions: Box<dyn GateActuator>) -> Self {
+        Self {
+            partitions,
+            braked: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.braked.load(Ordering::Relaxed) || self.held.load(Ordering::Relaxed)
+    }
+
+    /// Set `hold`, one of the two. A hold already set pauses again, which
+    /// reaches a client scalo has rebuilt since.
+    fn set(&self, hold: &AtomicBool, on: bool) {
+        let was_paused = self.paused();
+        hold.store(on, Ordering::Relaxed);
+        if on {
+            self.partitions.pause();
+        } else if was_paused && !self.paused() {
+            self.partitions.resume();
+        }
+    }
+}
+
+/// The memory brake's end of an [`IntakePause`].
+struct MemoryBrake(Arc<IntakePause>);
+
+impl GateActuator for MemoryBrake {
+    fn pause(&self) {
+        self.0.set(&self.0.braked, true);
+    }
+
+    fn resume(&self) {
+        self.0.set(&self.0.braked, false);
+    }
 }
 
 impl TransportAdapter {
@@ -220,8 +272,8 @@ impl TransportAdapter {
     /// partitions are paused (the member stays in the group — no rebalance) and
     /// resumed once pressure clears. This is the pause-partitions gate for a
     /// Kafka-source stage; nothing on the outbound ClickHouse insert drain is
-    /// gated (gating the drain would deadlock the pipeline). When `governor` is
-    /// `None` (self-regulation disabled) construction is byte-identical to before.
+    /// gated (gating the drain would deadlock the pipeline). With no
+    /// governor only [`Self::hold_intake`] pauses them.
     pub async fn new(
         config: &KafkaConfig,
         routing: &RoutingConfig,
@@ -237,12 +289,22 @@ impl TransportAdapter {
 
         // Attach the self-regulation pause-partitions gate over the runtime's
         // shared pressure (the gate is evaluated automatically inside `recv`).
+        let pause = Arc::new(IntakePause::new(transport.gate_actuator()));
         let transport = match governor {
-            Some(gov) => gov.attach_kafka_gate(transport),
+            Some(gov) => {
+                let brake = Box::new(MemoryBrake(Arc::clone(&pause)));
+                transport.with_inbound_gate(gov.inbound_gate("kafka", brake))
+            }
             None => transport,
         };
 
-        Ok(Self { transport })
+        Ok(Self { transport, pause })
+    }
+
+    /// Hold intake or let it go. A held `recv` returns nothing and still polls,
+    /// so the consumer stays in its group.
+    pub fn hold_intake(&self, held: bool) {
+        self.pause.set(&self.pause.held, held);
     }
 
     /// Convert local `KafkaConfig` to scalo `TransportKafkaConfig`.
@@ -350,7 +412,8 @@ impl TransportAdapter {
         transport_config
     }
 
-    /// Receive a batch from Kafka as a `WorkBatch`, reshaped into the loader's
+    /// Receive up to `max` messages from Kafka, reading no more once they pass
+    /// `max_bytes`, as a `WorkBatch` reshaped into the loader's
     /// per-message `KafkaMessage` model plus any inbound-filter DLQ entries.
     ///
     /// The transport yields a `WorkBatch<KafkaToken>` whose `records` and
@@ -364,10 +427,14 @@ impl TransportAdapter {
     /// Each partition's lease is taken here, before the next receive can serve
     /// a rebalance: every record of a partition in the batch was read under the
     /// lease the partition has when the batch arrives.
-    pub async fn recv(&self, max: usize) -> Result<ReceivedBatch> {
+    pub async fn recv(&self, max: usize, max_bytes: u64) -> Result<ReceivedBatch> {
+        let limits = RecvLimits {
+            max_records: max,
+            max_bytes,
+        };
         let batch = self
             .transport
-            .recv(max)
+            .recv_limited(limits)
             .await
             .map_err(|e| crate::Error::Kafka(format!("Recv error: {e}")))?;
 
@@ -763,11 +830,20 @@ impl TransportBackend {
         }
     }
 
-    /// Receive a batch (messages + inbound-filter DLQ entries).
-    pub async fn recv(&self, max: usize) -> Result<ReceivedBatch> {
+    /// Receive a batch (messages + inbound-filter DLQ entries). Kafka reads no
+    /// more once it passes `max_bytes`, which the gRPC listener's held-byte
+    /// ceiling already bounds.
+    pub async fn recv(&self, max: usize, max_bytes: u64) -> Result<ReceivedBatch> {
         match self {
-            Self::Kafka(a) => a.recv(max).await,
+            Self::Kafka(a) => a.recv(max, max_bytes).await,
             Self::Grpc(a) => a.recv(max).await,
+        }
+    }
+
+    /// Hold a Kafka source's intake or let it go. A held `recv` still polls.
+    pub fn hold_intake(&self, held: bool) {
+        if let Self::Kafka(a) = self {
+            a.hold_intake(held);
         }
     }
 
@@ -898,6 +974,44 @@ impl TransportBackend {
 #[cfg(test)]
 mod backend_tests {
     use super::*;
+
+    /// The partitions resume only once neither the memory brake nor the loader
+    /// holds them, whichever let go first.
+    #[test]
+    fn neither_hold_resumes_the_partitions_under_the_other() {
+        #[derive(Clone, Default)]
+        struct Calls(Arc<std::sync::Mutex<Vec<&'static str>>>);
+        impl GateActuator for Calls {
+            fn pause(&self) {
+                self.0.lock().expect("calls").push("pause");
+            }
+            fn resume(&self) {
+                self.0.lock().expect("calls").push("resume");
+            }
+        }
+        for brake_first in [true, false] {
+            let calls = Calls::default();
+            let pause = Arc::new(IntakePause::new(Box::new(calls.clone())));
+            let brake = MemoryBrake(Arc::clone(&pause));
+            let taken = || std::mem::take(&mut *calls.0.lock().expect("calls"));
+
+            pause.set(&pause.held, false);
+            assert_eq!(taken(), [""; 0], "nothing was paused");
+            brake.pause();
+            pause.set(&pause.held, true);
+            assert_eq!(taken(), ["pause", "pause"]);
+            if brake_first {
+                brake.resume();
+                assert_eq!(taken(), [""; 0], "the loader still holds them");
+                pause.set(&pause.held, false);
+            } else {
+                pause.set(&pause.held, false);
+                assert_eq!(taken(), [""; 0], "the brake still holds them");
+                brake.resume();
+            }
+            assert_eq!(taken(), ["resume"]);
+        }
+    }
 
     /// gRPC listens on an ephemeral loopback port, so the bind is real and the
     /// test needs no fixed port.
@@ -1054,7 +1168,7 @@ mod backend_tests {
         pushed: &tokio::task::JoinHandle<scalo::transport::SendResult>,
     ) -> Vec<u64> {
         for _ in 0..50 {
-            let received = backend.recv(100).await.expect("recv");
+            let received = backend.recv(100, u64::MAX).await.expect("recv");
             let seqs: Vec<u64> = received.messages.iter().map(|m| m.offset as u64).collect();
             if !seqs.is_empty() || pushed.is_finished() {
                 return seqs;
@@ -1174,7 +1288,7 @@ mod backend_tests {
             matches!(result, scalo::transport::SendResult::Ok),
             "the listener refused the record: {result:?}"
         );
-        let received = backend.recv(100).await.expect("recv");
+        let received = backend.recv(100, u64::MAX).await.expect("recv");
         assert_eq!(received.messages.len(), 1, "answered before any recv");
         backend.close().await.expect("close the gRPC server");
     }
@@ -1195,8 +1309,8 @@ mod backend_tests {
         assert_eq!(backend.held_records(), 1, "the Push was never held");
 
         backend.close().await.expect("close the gRPC server");
-        let received = backend.recv(100).await;
-        let drained = backend.recv(100).await;
+        let received = backend.recv(100, u64::MAX).await;
+        let drained = backend.recv(100, u64::MAX).await;
 
         let received = received.expect("the queued record after close()");
         assert_eq!(
@@ -1271,7 +1385,7 @@ mod backend_tests {
         }
         let mut topics: Vec<String> = Vec::new();
         for _ in 0..50 {
-            let received = backend.recv(100).await.expect("recv");
+            let received = backend.recv(100, u64::MAX).await.expect("recv");
             topics.extend(received.messages.iter().map(|m| m.topic.to_string()));
             if topics.len() == cases.len() {
                 break;

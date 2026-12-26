@@ -77,11 +77,12 @@ pub mod bench_internals {
     /// What one record may take parsed in a pod with a 512 MiB limit.
     const PARSE_BOUND: u64 = 152_000_000;
 
-    /// The intake's split, depth guard, memory bound and header-key check on a received batch,
-    /// then the first slice of it to parse.
+    /// The first slice of a received batch through the intake's split, depth guard, memory
+    /// bound and header-key check, then the first slice of its records to parse.
     #[inline]
-    pub fn fan_out(batch: Vec<KafkaMessage>) -> Intake {
-        let mut fan = orchestrator::fan_out_batched_records(batch, usize::MAX, PARSE_BOUND);
+    pub fn fan_out(mut batch: Vec<KafkaMessage>) -> Intake {
+        let next = orchestrator::take_slice(&mut batch, PARSE_BOUND);
+        let mut fan = orchestrator::fan_out_batched_records(next, usize::MAX, PARSE_BOUND);
         fan.messages = orchestrator::take_slice(&mut fan.messages, PARSE_BOUND);
         fan.into()
     }

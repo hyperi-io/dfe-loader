@@ -79,7 +79,7 @@ Readiness ignores an outage, since flipping it would pull every loader out of it
 
 A roll starts the incoming pod as the old one still buffers rows, and the rebalance hands some of the old pod's partitions to the incoming one, which reads them again from the committed offset. Before every write the loader checks the lease each partition's rows were read under. A partition with an ended lease has its rows discarded -- from the buffers, the pending-schema buffer, the holds and the dead letters -- so the next owner alone writes them. Each discarded record counts in `transport_revoke_discarded_total{stage="buffer"}`.
 
-With `kafka.acknowledgements.enabled: false` offsets commit at receipt, so the buffered rows are their only copy and nothing is discarded. The loader stops polling while a batch waits for another attempt.
+With `kafka.acknowledgements.enabled: false` offsets commit at receipt, so the buffered rows are their only copy and nothing is discarded. The loader reads no more while a batch waits for another attempt. Its partitions are paused and it goes on polling, so it stays in its group.
 
 ## DLQ
 
@@ -107,7 +107,7 @@ The figure it checks is what the kernel charges the loader. That is the cgroup's
 
 `memory.current` counts reclaimable page cache as well, such as a file DLQ, so the brake can engage a little early. That is the safe direction.
 
-Rows in memory hold their parsed values until ClickHouse takes them. Once those values take a third of the guard's limit, every buffer is flushed and the loader parses no more until they are stored, so records received together can land in several inserts. Offsets are still committed and gRPC senders still answered only once their records are stored or dead-lettered.
+Rows in memory hold their columns until ClickHouse takes them. Once the rows take a third of the guard's limit, every buffer is flushed and the loader parses and reads no more until they are stored, so records received together can land in several inserts. A paused Kafka consumer goes on polling, so it stays in its group. A gRPC message whose sender is told to retry before the message is parsed is dropped, and the retry brings it again. Offsets are still committed and gRPC senders still answered only once their records are stored or dead-lettered.
 
 ## Scaling
 

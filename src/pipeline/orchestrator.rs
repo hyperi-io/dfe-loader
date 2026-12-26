@@ -101,8 +101,11 @@ pub struct Orchestrator {
     /// Never used while the transport holds its answers: the sender keeps that
     /// copy.
     unsettled: Unsettled,
-    /// Received records not yet parsed, waiting for the rows ahead of them to
-    /// leave memory. A commit stops below each.
+    /// Messages as they were received, waiting to be split into records. A
+    /// commit stops below each.
+    received: Vec<crate::kafka::KafkaMessage>,
+    /// Records not yet parsed, waiting for the rows ahead of them to leave
+    /// memory. A commit stops below each.
     waiting: Vec<crate::kafka::KafkaMessage>,
     /// Dead letters not yet offered to the DLQ. The next flush hands them over
     /// before it commits, so no offset is committed past one.
@@ -192,6 +195,7 @@ impl Orchestrator {
             governor: None,
             batch_engine: None,
             sink_circuit_open: false,
+            received: Vec::new(),
             waiting: Vec::new(),
             dead_letters: Vec::new(),
             dlq_placed: Vec::new(),
@@ -594,6 +598,11 @@ impl Orchestrator {
         // already accepted until it reports closed.
         let mut draining = false;
 
+        // A Kafka consumer has to poll to stay in its group.
+        let polls = transport.commits_offsets();
+        let mut last_poll = std::time::Instant::now();
+        let receive_bytes = value_share(self.memory_guard.limit_bytes()) / 4;
+
         let mut early_flush = interval(EARLY_FLUSH_AGE);
         early_flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -604,34 +613,43 @@ impl Orchestrator {
             tokio::task::yield_now().await;
             self.release_settled(&transport).await;
 
-            // Where nothing re-delivers, intake stops while anything is held
-            // and while the pending-schema buffer is full. Kafka keeps reading:
-            // a held row keeps the commit below it instead.
             let schema_full = on_full == OnFull::Backpressure && pending_schema_buffer.is_full();
             // A drain that re-delivers leaves what has no room to be read again.
             let only_copy = draining && !redelivers;
-            let waiting = !self.waiting.is_empty();
-            let slice_next = waiting && (only_copy || self.has_room(&buffer_manager));
+            let room = only_copy || self.has_room(&buffer_manager);
+            let slice_next = room && self.has_unparsed();
             if let Some(ref hold) = schema_hold {
-                hold.set(schema_full || (waiting && !slice_next));
+                hold.set(schema_full);
             }
             log_schema_pause_edge(
                 &mut schema_pause_logged,
                 schema_full,
                 &pending_schema_buffer,
             );
+            // Intake stops while the rows held or the pending-schema buffer have
+            // no room and, where nothing re-delivers, while anything is held.
             // Everything a draining transport still holds was acknowledged, so
-            // it is read even while the loader holds work of its own.
+            // it is read even then.
             let intake_open = draining
-                || redelivers
-                || (self.unsettled.is_empty()
-                    && !waiting
-                    && (schema_hold.is_some() || !schema_full));
-            let intake = match (slice_next, intake_open) {
-                (true, _) => Intake::Skip,
-                (false, true) => Intake::Receive,
-                (false, false) => Intake::Idle,
+                || (room
+                    && !schema_full
+                    && (redelivers || (self.unsettled.is_empty() && !self.has_unparsed())));
+            let intake = if slice_next {
+                if polls && !draining && last_poll.elapsed() >= SLICE_POLL_GAP {
+                    Intake::Receive(1)
+                } else {
+                    Intake::Skip
+                }
+            } else if intake_open {
+                Intake::Receive(RECV_BATCH_SIZE)
+            } else if polls {
+                Intake::Receive(1)
+            } else {
+                Intake::Idle
             };
+            if matches!(intake, Intake::Receive(_)) {
+                transport.hold_intake(!intake_open);
+            }
 
             tokio::select! {
                 biased; // Prioritize shutdown check
@@ -749,7 +767,7 @@ impl Orchestrator {
                     // Check for buffers ready to flush
                     let batches = buffer_manager.get_ready_for_flush();
                     // Read after the take, so it names only what stayed behind.
-                    let still_held = unplaced_offsets(&self.waiting, &buffer_manager, &pending_schema_buffer);
+                    let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
                     self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
                     self.recheck_retired_held(&absent_tables, &stages.default_table, &resolve_tx);
                     // A flush blocked on a failing commit leaves the next tick
@@ -761,7 +779,7 @@ impl Orchestrator {
                 () = self.unsettled.due(), if !self.unsettled.is_empty() => {
                     let held = self.take_unsettled_for(&absent_tables, &stages.default_table);
                     self.queue_dead_letters(held.dead_letters);
-                    let still_held = unplaced_offsets(&self.waiting, &buffer_manager, &pending_schema_buffer);
+                    let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
                     self.flush_or_settle(&inserter, &transport, dlq.as_ref(), held.batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
                 }
 
@@ -900,7 +918,7 @@ impl Orchestrator {
                 _ = early_flush.tick(), if self.holds_answers => {
                     if transport.held_records() > 0 {
                         let batches = buffer_manager.take_older_than(EARLY_FLUSH_AGE);
-                        let still_held = unplaced_offsets(&self.waiting, &buffer_manager, &pending_schema_buffer);
+                        let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
                         self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
                     }
                 }
@@ -921,7 +939,10 @@ impl Orchestrator {
                 // Paused intake pulls nothing, so the gRPC listener's queue
                 // fills and Push answers RESOURCE_EXHAUSTED. The arm still
                 // fires on a short idle so pending-schema upkeep keeps running.
-                received = next_intake(&transport, intake, RECV_BATCH_SIZE) => {
+                received = next_intake(&transport, intake, receive_bytes) => {
+                    if matches!(intake, Intake::Receive(_)) {
+                        last_poll = std::time::Instant::now();
+                    }
                     // Surface any inbound-filter DLQ entries (no silent drop). The
                     // loader configures no inbound scalo filters, so this is
                     // normally empty, but the contract is honoured regardless.
@@ -999,83 +1020,31 @@ impl Orchestrator {
                     // resolved messages are never dropped on a transport error.
                     let combined: crate::Result<Vec<crate::kafka::KafkaMessage>> = match messages {
                         Ok(fresh) => {
-                            // Every stage below takes one message to be one
-                            // record, so a batched message is split first
-                            // (#128, #184). Splitting ahead of the guard keeps
-                            // the bytes admitted equal to the bytes later
-                            // released.
-                            let cap = record_cap(self.memory_guard.limit_bytes());
-                            let pool = self.batch_engine.as_ref().map(|e| e.pool());
-                            let bound = parse_bound(
-                                self.memory_guard.limit_bytes(),
-                                pool.map_or(1, |pool| pool.max_threads()),
-                            );
-                            let mut fan = fan_out_batched_records(fresh, cap, bound);
-                            if let Some(ref m) = self.metrics {
-                                if fan.arrays > 0 {
-                                    m.record_batched_array_fanout(fan.arrays, fan.array_records);
-                                }
-                                if fan.ndjson > 0 {
-                                    m.record_batched_ndjson_fanout(fan.ndjson, fan.ndjson_records);
-                                }
-                            }
-                            let mut fresh = fan.messages;
-                            // Before the guard, so the bytes admitted are the
-                            // bytes a parsed record later releases.
-                            let parsed = stages.autoparsers.apply(&mut fresh, pool.map(Arc::as_ref));
-                            if !parsed.is_empty() {
-                                fan.too_costly.extend(take_too_costly(&mut fresh, bound));
-                            }
-                            if let Some(ref m) = self.metrics
-                                && !parsed.is_empty()
-                            {
-                                m.record_autoparse(&parsed.hits, parsed.misses);
-                            }
-                            for msg in &fresh {
-                                self.memory_guard.add_bytes(msg.admitted_bytes());
-                                if self.holds_answers {
-                                    self.acks.admit(seq_of(msg.offset));
-                                }
-                            }
                             if self.commits_at_receipt {
                                 // Bounded, so an owed offset leaves with the higher
                                 // one and never after it, which would rewind.
                                 self.forget_ended_ahead(&transport);
-                                let received = received_offsets(
-                                    fresh
-                                        .iter()
-                                        .chain(&fan.too_deep)
-                                        .chain(&fan.too_costly)
-                                        .chain(fan.duplicated.iter().map(|(msg, _)| msg))
-                                        .chain(fan.over_cap.iter().map(|over| &over.msg)),
-                                );
-                                let to_commit = self.bounded_commit(received, &[]);
+                                let to_commit =
+                                    self.bounded_commit(received_offsets(fresh.iter()), &[]);
                                 self.commit(&transport, to_commit).await;
                             }
-                            let received = fresh.len()
-                                + fan.too_deep.len()
-                                + fan.too_costly.len()
-                                + fan.duplicated.len()
-                                + fan.over_cap.len();
-                            self.stats.messages_received += received as u64;
-                            if let Some(ref m) = self.metrics {
-                                for _ in 0..received {
-                                    m.record_received();
-                                }
+                            if room && self.holds_answers {
+                                self.drop_expired(&transport);
                             }
-                            self.dead_letter_too_deep(fan.too_deep);
-                            self.dead_letter_too_costly(fan.too_costly, bound);
-                            self.dead_letter_duplicate_header(fan.duplicated);
-                            self.dead_letter_over_cap(fan.over_cap, cap);
-                            let ready = pending_schema_buffer
-                                .take_ready(&schema_cache, &absent_tables);
-                            self.waiting.extend(ready);
-                            if self.waiting.is_empty() {
-                                self.waiting = fresh;
+                            self.memory_guard.add_bytes(admitted_bytes(&fresh));
+                            if self.received.is_empty() {
+                                self.received = fresh;
                             } else {
-                                self.waiting.append(&mut fresh);
+                                self.received.extend(fresh);
                             }
-                            if only_copy || self.has_room(&buffer_manager) {
+                            let split_next = self.waiting.is_empty();
+                            self.waiting.extend(
+                                pending_schema_buffer.take_ready(&schema_cache, &absent_tables),
+                            );
+                            if room {
+                                if split_next {
+                                    self.split_received(&stages.autoparsers);
+                                }
                                 let share = value_share(self.memory_guard.limit_bytes());
                                 Ok(take_slice(&mut self.waiting, share))
                             } else {
@@ -1328,12 +1297,12 @@ impl Orchestrator {
                             }
                             if !batches.is_empty() {
                                 // Read after the take, so it names only what stayed behind.
-                                let still_held = unplaced_offsets(&self.waiting, &buffer_manager, &pending_schema_buffer);
+                                let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
                                 self.flush_batches_transport(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
                             }
                             let share = value_share(self.memory_guard.limit_bytes());
                             if crowded
-                                || (!self.waiting.is_empty()
+                                || (self.has_unparsed()
                                     && self.memory_guard.current_bytes() > 2 * share)
                             {
                                 crate::heap::give_back_freed_pages();
@@ -1347,7 +1316,8 @@ impl Orchestrator {
                         Err(e) => {
                             // A closed transport reports an error once it holds
                             // nothing more, which is what ends a drain.
-                            if !transport.is_healthy() {
+                            // Where nothing re-delivers, what is unparsed goes on first.
+                            if !transport.is_healthy() && (redelivers || !self.has_unparsed()) {
                                 if draining {
                                     info!("Transport drained");
                                 } else {
@@ -1383,7 +1353,7 @@ impl Orchestrator {
             &transport,
             dlq.as_ref(),
             final_batches,
-            received_offsets(self.waiting.iter()),
+            received_offsets(self.unparsed()),
             &mut buffer_manager,
             &mut pending_schema_buffer,
         )
@@ -1391,7 +1361,7 @@ impl Orchestrator {
         // A last try for a commit the broker refused.
         self.forget_ended_ahead(&transport);
         let mut held = self.unsettled.offsets();
-        held.extend(received_offsets(self.waiting.iter()));
+        held.extend(received_offsets(self.unparsed()));
         let owed = self.bounded_commit(Vec::new(), &held);
         self.commit(&transport, owed).await;
         self.release_settled(&transport).await;
@@ -2187,8 +2157,116 @@ impl Orchestrator {
         purged.records()
     }
 
-    /// Whether the rows still in memory leave room to parse more: their values
-    /// take no more than one share of the memory guard's limit.
+    /// Records received and not yet parsed, split or not.
+    fn unparsed(&self) -> impl Iterator<Item = &crate::kafka::KafkaMessage> {
+        self.waiting.iter().chain(&self.received)
+    }
+
+    /// Whether any record received is not yet parsed.
+    fn has_unparsed(&self) -> bool {
+        self.unparsed().next().is_some()
+    }
+
+    /// Split the next received messages into one message per record, dead-letter
+    /// each record no parse may read, and leave the rest waiting to be parsed.
+    ///
+    /// Every later stage takes one message to be one record (#128, #184), and
+    /// the memory guard counts what each record later releases.
+    fn split_received(&mut self, autoparsers: &super::autoparse::Autoparsers) {
+        let limit = self.memory_guard.limit_bytes();
+        let next = take_slice(&mut self.received, value_share(limit));
+        self.memory_guard.release(admitted_bytes(&next));
+        let cap = record_cap(limit);
+        let pool = self.batch_engine.as_ref().map(|engine| engine.pool());
+        let bound = parse_bound(limit, pool.map_or(1, |pool| pool.max_threads()));
+        let mut fan = fan_out_batched_records(next, cap, bound);
+        if let Some(ref m) = self.metrics {
+            if fan.arrays > 0 {
+                m.record_batched_array_fanout(fan.arrays, fan.array_records);
+            }
+            if fan.ndjson > 0 {
+                m.record_batched_ndjson_fanout(fan.ndjson, fan.ndjson_records);
+            }
+        }
+        let mut records = fan.messages;
+        let parsed = autoparsers.apply(&mut records, pool.map(Arc::as_ref));
+        if !parsed.is_empty() {
+            fan.too_costly.extend(take_too_costly(&mut records, bound));
+            if let Some(ref m) = self.metrics {
+                m.record_autoparse(&parsed.hits, parsed.misses);
+            }
+        }
+        for msg in &records {
+            self.memory_guard.add_bytes(msg.admitted_bytes());
+            if self.holds_answers {
+                self.acks.admit(seq_of(msg.offset));
+            }
+        }
+        let received = records.len()
+            + fan.too_deep.len()
+            + fan.too_costly.len()
+            + fan.duplicated.len()
+            + fan.over_cap.len();
+        self.stats.messages_received += received as u64;
+        if let Some(ref m) = self.metrics {
+            for _ in 0..received {
+                m.record_received();
+            }
+        }
+        self.dead_letter_too_deep(fan.too_deep);
+        self.dead_letter_too_costly(fan.too_costly, bound);
+        self.dead_letter_duplicate_header(fan.duplicated);
+        self.dead_letter_over_cap(fan.over_cap, cap);
+        if self.waiting.is_empty() {
+            self.waiting = records;
+        } else {
+            self.waiting.append(&mut records);
+        }
+    }
+
+    /// Drop every record not yet parsed whose sender has been answered to
+    /// retry: the retry brings it again, and storing this copy only delays a
+    /// sender that can still be answered.
+    fn drop_expired(&mut self, transport: &TransportBackend) {
+        let now = tokio::time::Instant::now();
+        let mut last = None;
+        let mut expired = |msg: &mut crate::kafka::KafkaMessage| {
+            let seq = seq_of(msg.offset);
+            match last {
+                Some((asked, answer)) if asked == seq => answer,
+                _ => {
+                    let deadline = transport.hold_deadline(&[seq]);
+                    let answer = deadline.is_some_and(|deadline| deadline <= now);
+                    last = Some((seq, answer));
+                    answer
+                }
+            }
+        };
+        let whole: Vec<_> = self.received.extract_if(.., &mut expired).collect();
+        let split: Vec<_> = self.waiting.extract_if(.., &mut expired).collect();
+        if whole.is_empty() && split.is_empty() {
+            return;
+        }
+        for msg in &whole {
+            self.acks.admit(seq_of(msg.offset));
+        }
+        for msg in whole.iter().chain(&split) {
+            self.memory_guard.release(msg.admitted_bytes());
+            self.acks
+                .settle(seq_of(msg.offset), DeliveryStatus::Errored);
+        }
+        static EXPIRED_TS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if scalo::logger::log_debounced(&EXPIRED_TS, 60_000) {
+            warn!(
+                messages = whole.len(),
+                records = split.len(),
+                "Dropped unparsed records whose senders were answered to retry (max 1 per 60s)"
+            );
+        }
+    }
+
+    /// Whether the rows still in memory leave room to parse more: they take no
+    /// more than one share of the memory guard's limit.
     fn has_room(&self, buffers: &BufferManager) -> bool {
         buffers.pending_cost() + self.unsettled.cost()
             <= value_share(self.memory_guard.limit_bytes())
@@ -2210,13 +2288,15 @@ impl Orchestrator {
         for batch in batches.iter_mut() {
             batch.purge_partition(topic, partition, &mut purged);
         }
-        self.waiting.retain(|msg| {
-            let ended = msg.partition == partition && &*msg.topic == topic;
-            if ended {
-                purged.record(msg.offset, msg.admitted_bytes());
-            }
-            !ended
-        });
+        for unparsed in [&mut self.received, &mut self.waiting] {
+            unparsed.retain(|msg| {
+                let ended = msg.partition == partition && &*msg.topic == topic;
+                if ended {
+                    purged.record(msg.offset, msg.admitted_bytes());
+                }
+                !ended
+            });
+        }
         buffers.purge_partition(topic, partition, &mut purged);
         pending.purge_partition(topic, partition, &mut purged);
         self.unsettled
@@ -3317,6 +3397,14 @@ fn seq_of(offset: i64) -> u64 {
     offset as u64
 }
 
+/// The bytes the memory guard counts for `messages`.
+fn admitted_bytes(messages: &[crate::kafka::KafkaMessage]) -> u64 {
+    messages
+        .iter()
+        .map(crate::kafka::KafkaMessage::admitted_bytes)
+        .sum()
+}
+
 /// The offsets of `messages`, for a commit at receipt.
 fn received_offsets<'a>(
     messages: impl Iterator<Item = &'a crate::kafka::KafkaMessage>,
@@ -3329,14 +3417,14 @@ fn received_offsets<'a>(
 /// Offsets whose only copy is in memory: records waiting to be parsed, rows in
 /// a buffer not yet flushed, and messages waiting on their table schema. A
 /// Kafka commit must stop below each.
-fn unplaced_offsets(
-    waiting: &[crate::kafka::KafkaMessage],
+fn unplaced_offsets<'a>(
+    unparsed: impl Iterator<Item = &'a crate::kafka::KafkaMessage>,
     buffers: &BufferManager,
     pending: &super::pending_schema::PendingSchemaBuffer,
 ) -> Vec<KafkaOffset> {
     let mut offsets = buffers.lowest_pending_offsets();
     offsets.extend(pending.lowest_offsets());
-    offsets.extend(waiting.iter().map(crate::kafka::KafkaMessage::kafka_offset));
+    offsets.extend(unparsed.map(crate::kafka::KafkaMessage::kafka_offset));
     offsets
 }
 
@@ -3795,11 +3883,15 @@ const TRANSPORT_START_STAGE: &str = "transport_start";
 /// waiting on a schema drains once it resolves.
 const PAUSED_INTAKE_POLL: Duration = Duration::from_millis(100);
 
+/// The longest the loop goes on parsing what it has received without polling a
+/// Kafka source, a small part of any `max.poll.interval.ms`.
+const SLICE_POLL_GAP: Duration = Duration::from_secs(5);
+
 /// What the loop does for its next records.
 #[derive(Clone, Copy)]
 enum Intake {
-    /// Receive from the transport.
-    Receive,
+    /// Receive up to this many messages from the transport.
+    Receive(usize),
     /// Wait, with intake paused.
     Idle,
     /// Go straight on with records already received.
@@ -3810,10 +3902,10 @@ enum Intake {
 async fn next_intake(
     transport: &TransportBackend,
     intake: Intake,
-    max: usize,
+    max_bytes: u64,
 ) -> Result<ReceivedBatch> {
     match intake {
-        Intake::Receive => return transport.recv(max).await,
+        Intake::Receive(max) => return transport.recv(max, max_bytes).await,
         Intake::Idle => tokio::time::sleep(PAUSED_INTAKE_POLL).await,
         Intake::Skip => {}
     }
@@ -3892,16 +3984,11 @@ fn element_bytes(payload: &Bytes, element: &[u8]) -> Bytes {
 /// the pod.
 const MIN_RECORD_CAP: usize = 200_000;
 
-/// Bytes one record costs between the split and its insert, for a record with
-/// no fields: the message, its row and the columns the loader fills itself.
-/// Measured as resident memory, and a record's own fields come on top.
-const RECORD_COST: u64 = 1_300;
-
 /// The most records one message may split into, for a memory guard of
 /// `limit_bytes`: above the floor, records with no fields and their rows take
 /// at most a quarter of it.
 fn record_cap(limit_bytes: u64) -> usize {
-    usize::try_from(limit_bytes / 4 / RECORD_COST)
+    usize::try_from(limit_bytes / 4 / crate::payload::cost::RECORD)
         .unwrap_or(usize::MAX)
         .max(MIN_RECORD_CAP)
 }
@@ -3920,20 +4007,19 @@ const fn value_share(limit_bytes: u64) -> u64 {
     limit_bytes / 3
 }
 
-/// Take the next records to parse together: as many as fit `share` whatever
-/// they hold, and at least one. The records of one message stay together.
+/// Take the next of `waiting`, as many as fit `share` whatever they hold, and
+/// at least one. The rest of a message cut here holds its offset, and its
+/// sender's answer, until it is placed too.
 pub(crate) fn take_slice(
     waiting: &mut Vec<crate::kafka::KafkaMessage>,
     share: u64,
 ) -> Vec<crate::kafka::KafkaMessage> {
     let mut most = 0_u64;
-    let mut last: Option<&crate::kafka::KafkaMessage> = None;
     let end = waiting.iter().position(|msg| {
-        most = most.saturating_add(crate::payload::cost::at_most(&msg.payload));
-        let begins = last.replace(msg).is_some_and(|last| {
-            (last.offset, last.partition) != (msg.offset, msg.partition)
-                || !Arc::ptr_eq(&last.topic, &msg.topic)
-        });
+        let begins = most > 0;
+        most = most
+            .saturating_add(crate::payload::cost::at_most(&msg.payload))
+            .saturating_add(crate::payload::cost::RECORD);
         begins && most > share
     });
     let rest = end.map_or_else(Vec::new, |end| waiting.split_off(end));
@@ -4117,7 +4203,10 @@ mod tests {
     #[test]
     fn the_record_cap_follows_the_memory_limit_and_never_drops_under_its_floor() {
         assert_eq!(record_cap(0), MIN_RECORD_CAP);
-        assert_eq!(record_cap(1_000_000 * 4 * RECORD_COST), 1_000_000);
+        assert_eq!(
+            record_cap(1_000_000 * 4 * crate::payload::cost::RECORD),
+            1_000_000
+        );
         // The figures docs/operations.md gives for a 512 MiB and a 4 GiB pod.
         let guard = |pod_mib: u64| pod_mib * 1024 * 1024 * 85 / 100;
         assert_eq!(record_cap(guard(512)), MIN_RECORD_CAP);
@@ -4158,12 +4247,12 @@ mod tests {
         }
     }
 
-    /// A slice closes before the message that could take it past the share, and
-    /// never between the records of one message.
+    /// A slice closes before the record that could take it past the share.
     #[test]
-    fn a_slice_holds_whole_messages_that_fit_the_share_and_at_least_one() {
+    fn a_slice_holds_the_records_that_fit_the_share_and_at_least_one() {
         let topic: Arc<str> = Arc::from("dfe.events");
-        let share = 10 * crate::payload::cost::at_most(&[0; 10]);
+        // Room for 100 bytes in three records.
+        let share = 10 * crate::payload::cost::at_most(&[0; 10]) + 3 * crate::payload::cost::RECORD;
         for (case, sizes, slices) in [
             (
                 "all fit",
@@ -4177,9 +4266,14 @@ mod tests {
                 &[&[1], &[2], &[3]],
             ),
             (
+                "small records, which cost more than their bytes",
+                &[(1, 1), (2, 1), (3, 1), (4, 70), (5, 10), (6, 1)],
+                &[&[1, 2, 3, 4, 5], &[6]],
+            ),
+            (
                 "one message of many records",
                 &[(1, 10), (2, 60), (2, 60), (2, 60), (3, 10)],
-                &[&[1, 2, 2, 2], &[3]],
+                &[&[1, 2], &[2], &[2, 3]],
             ),
         ] {
             let mut waiting: Vec<_> = sizes
@@ -6795,8 +6889,10 @@ mod tests {
 
         let flushed = buffers.get_ready_for_flush();
         let committable: Vec<KafkaOffset> = flushed.into_iter().flat_map(|b| b.offsets).collect();
-        let to_commit =
-            committable_offsets(committable, &unplaced_offsets(&[], &buffers, &pending));
+        let to_commit = committable_offsets(
+            committable,
+            &unplaced_offsets(std::iter::empty(), &buffers, &pending),
+        );
 
         assert!(
             to_commit.is_empty(),
@@ -6814,8 +6910,10 @@ mod tests {
 
         let flushed = buffers.get_ready_for_flush();
         let committable: Vec<KafkaOffset> = flushed.into_iter().flat_map(|b| b.offsets).collect();
-        let to_commit =
-            committable_offsets(committable, &unplaced_offsets(&[], &buffers, &pending));
+        let to_commit = committable_offsets(
+            committable,
+            &unplaced_offsets(std::iter::empty(), &buffers, &pending),
+        );
 
         assert_eq!(to_commit.iter().map(|o| o.offset).max(), Some(105));
     }
@@ -7034,20 +7132,20 @@ mod tests {
         for batch in failed.flush_all() {
             orchestrator.unsettled.hold(batch);
         }
-        // Received and not yet parsed: partition 0 at 12, 1 at 13.
-        for (partition, offset) in [(0, 12), (1, 13)] {
-            orchestrator.waiting.push(crate::kafka::KafkaMessage {
-                topic: Arc::from("dfe-events"),
-                partition,
-                key: None,
-                ..msg_at(offset, b"{}")
-            });
-        }
-        // Rows counted on receipt: 4 in this flush, 2 buffered, 1 pending, 2 held, 2 waiting.
+        // Split and not yet parsed: partition 0 at 12, 1 at 13. Not yet split: 14 and 15.
+        let unparsed = |partition, offset| crate::kafka::KafkaMessage {
+            topic: Arc::from("dfe-events"),
+            partition,
+            key: None,
+            ..msg_at(offset, b"{}")
+        };
+        orchestrator.waiting = vec![unparsed(0, 12), unparsed(1, 13)];
+        orchestrator.received = vec![unparsed(0, 14), unparsed(1, 15)];
+        // Rows counted on receipt: 4 in this flush, 2 buffered, 1 pending, 2 held, 4 unparsed.
         let record = size_of::<crate::kafka::KafkaMessage>() as u64;
         orchestrator
             .memory_guard
-            .add_bytes(4 * 3 + 4 * 2 + (2 + record) + 4 * 2 + 2 * (2 + record));
+            .add_bytes(4 * 3 + 4 * 2 + (2 + record) + 4 * 2 + 4 * (2 + record));
         // A dead letter the DLQ refused, and two still queued.
         orchestrator.strand_dead_letters(vec![read_dead_letter(0, 8)]);
         orchestrator.queue_dead_letters(vec![read_dead_letter(0, 9), read_dead_letter(1, 10)]);
@@ -7060,8 +7158,9 @@ mod tests {
             &mut pending,
         );
 
-        assert_eq!(records, 8, "offsets 1, 11, 3, 5, 6, 8, 9 and 12");
+        assert_eq!(records, 9, "offsets 1, 11, 3, 5, 6, 8, 9, 12 and 14");
         assert_eq!(offsets(&orchestrator.waiting), [13]);
+        assert_eq!(offsets(&orchestrator.received), [15]);
         assert_eq!(
             offsets_of(&batches),
             [(1, 2)],
@@ -7087,7 +7186,7 @@ mod tests {
         assert_eq!(queued[0].source.as_ref().and_then(|s| s.offset), Some(10));
         assert_eq!(
             orchestrator.memory_guard().reserved_bytes(),
-            before + 4 * 3 + 2 + record,
+            before + 4 * 3 + 2 * (2 + record),
             "only the other partition's rows in the flush, the buffer, the hold and the wait are still tracked"
         );
     }
@@ -7112,6 +7211,87 @@ mod tests {
         assert_eq!(records, 0);
         assert_eq!(offsets_of(&batches), [(1, 2)]);
         assert_eq!(pending.len(), 1);
+    }
+
+    /// Only a record whose sender has been told to retry is dropped unparsed.
+    /// One whose sender still waits is kept, and answered on its own outcome.
+    #[tokio::test]
+    async fn a_record_is_dropped_unparsed_only_once_its_sender_was_told_to_retry() {
+        use scalo::transport::{GrpcConfig, GrpcTransport, SendResult, TransportSender};
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let config = Config {
+            transport: "grpc".to_string(),
+            grpc: crate::config::GrpcConfig {
+                listen: Some(format!("127.0.0.1:{port}")),
+                max_hold_ms: 2_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let transport = TransportBackend::from_config(&config, None, None)
+            .await
+            .expect("gRPC backend");
+        let push = || {
+            tokio::spawn(async move {
+                let client =
+                    GrpcTransport::new(&GrpcConfig::client(&format!("http://127.0.0.1:{port}")))
+                        .await
+                        .expect("gRPC client");
+                client.send("", Bytes::from_static(READ_PAYLOAD)).await
+            })
+        };
+        let receive = async || loop {
+            let batch = transport.recv(1, u64::MAX).await.expect("recv");
+            if let Some(msg) = batch.messages.into_iter().next() {
+                return msg;
+            }
+        };
+        let mut orchestrator = Orchestrator::new(config);
+        orchestrator.holds_answers = true;
+        let before = orchestrator.memory_guard().reserved_bytes();
+
+        // One not split yet, and one split into two records.
+        let first = push();
+        let whole = receive().await;
+        let second = push();
+        let split = receive().await;
+        let told = [first.await.expect("push"), second.await.expect("push")];
+        let waits = push();
+        let kept = receive().await;
+        let (dropped, still) = ([seq_of(whole.offset), seq_of(split.offset)], kept.offset);
+        orchestrator.waiting = vec![msg_at(split.offset, READ_PAYLOAD), split];
+        orchestrator.received = vec![whole, kept];
+        for msg in &orchestrator.waiting {
+            orchestrator.acks.admit(seq_of(msg.offset));
+        }
+        let bytes = admitted_bytes(&orchestrator.waiting) + admitted_bytes(&orchestrator.received);
+        orchestrator.memory_guard.add_bytes(bytes);
+
+        orchestrator.drop_expired(&transport);
+
+        assert!(
+            told.iter()
+                .all(|answer| matches!(answer, SendResult::Backpressured)),
+            "{told:?}"
+        );
+        assert!(orchestrator.waiting.is_empty());
+        assert_eq!(offsets(&orchestrator.received), [still]);
+        assert_eq!(
+            orchestrator.memory_guard().reserved_bytes(),
+            before + admitted_bytes(&orchestrator.received)
+        );
+        let mut settled = orchestrator.acks.take_settled();
+        settled[0].1.sort_unstable();
+        assert_eq!(settled, [(DeliveryStatus::Errored, dropped.to_vec())]);
+        assert_eq!(orchestrator.acks.open(), 0);
+        let seqs = [seq_of(still)];
+        transport.release(&seqs, DeliveryStatus::Delivered).await;
+        let answer = waits.await.expect("push");
+        assert!(matches!(answer, SendResult::Ok), "{answer:?}");
     }
 
     #[tokio::test]
