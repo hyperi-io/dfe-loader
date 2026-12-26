@@ -215,7 +215,7 @@ scaling:
   saturation_kafka_lag: 100000
   saturation_buffer_depth: 10000    # rows
   saturation_insert_latency: 5.0    # seconds
-  saturation_errors: 100
+  saturation_errors: 100            # failed inserts in the last minute
 
 logging:
   level: info    # trace, debug, info, warn, error

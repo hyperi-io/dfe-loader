@@ -11,6 +11,7 @@
 //! Accumulates rows as `Map<String, Value>` per table, then flushes via
 //! `JSONEachRow` HTTP inserts to `ClickHouse`.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -91,6 +92,8 @@ pub struct Orchestrator {
     /// insert outcomes. Set when a whole flush cycle fails with zero successful
     /// inserts (sink unreachable); cleared the moment any insert succeeds.
     sink_circuit_open: bool,
+    /// When each failed insert of the last [`ERROR_WINDOW`] failed, oldest first.
+    recent_errors: VecDeque<tokio::time::Instant>,
     /// Batches a failed insert handed back, and dead letters the DLQ did not
     /// take. On a transport with no re-delivery intake stays paused while any
     /// are held, and on Kafka each keeps the commit below it until it lands.
@@ -194,6 +197,7 @@ impl Orchestrator {
             governor: None,
             batch_engine: None,
             sink_circuit_open: false,
+            recent_errors: VecDeque::new(),
             received: Vec::new(),
             waiting: Vec::new(),
             dead_letters: Vec::new(),
@@ -499,7 +503,7 @@ impl Orchestrator {
         absent_tables.set_live(collect_pre_warm_tables(&self.config.routing));
 
         // Listed tables' columns, applied before the first receive.
-        let mut configured: std::collections::VecDeque<TableResolutionResult> = read_listed(
+        let mut configured: VecDeque<TableResolutionResult> = read_listed(
             &http_client,
             listed_to_read(&self.config.routing, |_, _| true),
             &self.shutdown,
@@ -743,6 +747,9 @@ impl Orchestrator {
                             }
                         }
                     }
+
+                    // An idle loader has no flush to age its errors out.
+                    self.feed_error_pressure();
 
                     // Push the per-pod Kafka inbound scaling signal into the
                     // ScalingPressure engine served to KEDA at /scaling/pressure. assigned_lag() sums lag over
@@ -1235,7 +1242,6 @@ impl Orchestrator {
                             // Update scaling pressure components
                             if let Some(ref scaling) = self.scaling {
                                 scaling.set_component("buffer_depth", buf_stats.pending_rows as f64);
-                                scaling.set_component("errors", self.stats.errors as f64);
                             }
 
                             // Ask for the tables newly buffered, then once for each table
@@ -1547,12 +1553,7 @@ impl Orchestrator {
             match result.disposition {
                 BatchDisposition::Retry(reason) => {
                     cycle_err += 1;
-                    self.stats.errors += 1;
-                    if let Some(ref m) = self.metrics {
-                        m.record_error();
-                        // ClickHouse-specific terminal insert error.
-                        m.record_clickhouse_insert_error();
-                    }
+                    self.note_insert_error();
                     if self.holds_answers {
                         warn!(
                             table = %table,
@@ -1612,11 +1613,7 @@ impl Orchestrator {
                     // The sink answered, so the circuit gate must not read this
                     // cycle as a dead sink.
                     cycle_ok += 1;
-                    self.stats.errors += 1;
-                    if let Some(ref m) = self.metrics {
-                        m.record_error();
-                        m.record_clickhouse_insert_error();
-                    }
+                    self.note_insert_error();
                     attach_row_offsets(&mut result.failed, &offsets);
                     self.settle_inserted(&offsets, &result.failed);
                     note_permanent_rejects(&self.metrics, &table, &result.failed);
@@ -1675,9 +1672,36 @@ impl Orchestrator {
         if let Some(ref scaling) = self.scaling {
             scaling.set_circuit_open(self.sink_circuit_open);
         }
+        self.feed_error_pressure();
 
         self.unsettled.rearm();
         self.stats.batches_flushed += batch_count as u64;
+    }
+
+    /// Count one failed or rejected insert.
+    fn note_insert_error(&mut self) {
+        self.stats.errors += 1;
+        self.recent_errors.push_back(tokio::time::Instant::now());
+        if let Some(ref m) = self.metrics {
+            m.record_error();
+            // ClickHouse-specific terminal insert error.
+            m.record_clickhouse_insert_error();
+        }
+    }
+
+    /// Set the `errors` scaling signal to the failed inserts of the last
+    /// [`ERROR_WINDOW`], so a loader that has recovered stops asking for pods.
+    fn feed_error_pressure(&mut self) {
+        while self
+            .recent_errors
+            .front()
+            .is_some_and(|at| at.elapsed() >= ERROR_WINDOW)
+        {
+            self.recent_errors.pop_front();
+        }
+        if let Some(ref scaling) = self.scaling {
+            scaling.set_component("errors", self.recent_errors.len() as f64);
+        }
     }
 
     /// Hand the DLQ rows only it can take, holding any it does not prove
@@ -2875,14 +2899,16 @@ fn listed_to_reread(
 }
 
 /// `tables` without each one `read` already holds an answer for.
-fn not_read(
-    mut tables: Vec<String>,
-    read: &std::collections::VecDeque<TableResolutionResult>,
-) -> Vec<String> {
+fn not_read(mut tables: Vec<String>, read: &VecDeque<TableResolutionResult>) -> Vec<String> {
     let read: FxHashSet<&str> = read.iter().map(|result| result.table.as_str()).collect();
     tables.retain(|table| !read.contains(table.as_str()));
     tables
 }
+
+/// How far back the `errors` scaling signal counts. Four of the contract's 15 s
+/// KEDA polls, and a batch held for retry fails up to 12 times in it, so
+/// `saturation_errors` is about 8 batches failing throughout.
+const ERROR_WINDOW: Duration = Duration::from_mins(1);
 
 /// How long the start, or a reload, waits on the listed tables' columns before
 /// receiving without them.
@@ -2968,7 +2994,7 @@ impl PressureSource for SchemaBufferFull {
 /// The next resolution to apply: a listed table's first, else the next read
 /// from `ClickHouse`. Cancel-safe, as `recv` is.
 async fn next_resolution(
-    configured: &mut std::collections::VecDeque<TableResolutionResult>,
+    configured: &mut VecDeque<TableResolutionResult>,
     reads: &mut mpsc::Receiver<TableResolutionResult>,
 ) -> Option<TableResolutionResult> {
     if let Some(result) = configured.pop_front() {
@@ -4486,6 +4512,46 @@ mod tests {
             vec![],
         ));
         ServerState::new(Metrics::new(&manager), scaling)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_errors_signal_counts_the_last_minute_and_falls_back_to_zero() {
+        let config = Config::default();
+        let scaling = Arc::new(ScalingPressure::new(
+            scalo::scaling::ScalingPressureConfig::default(),
+            config.scaling.components(),
+        ));
+        let mut orchestrator = Orchestrator::new(config).with_scaling(Arc::clone(&scaling));
+
+        // Each step: seconds since the last, inserts failing then, the count read.
+        for (step, (wait, failed, counted)) in [
+            (0, 0, 0.0),
+            (0, 3, 3.0),
+            (30, 2, 5.0),
+            (29, 0, 5.0),
+            (1, 0, 2.0),
+            (30, 0, 0.0),
+            (600, 1, 1.0),
+            (60, 0, 0.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            for _ in 0..failed {
+                orchestrator.note_insert_error();
+            }
+            orchestrator.feed_error_pressure();
+            let errors = scaling
+                .snapshot()
+                .components
+                .into_iter()
+                .find(|c| c.name == "errors")
+                .expect("the errors component is registered");
+            assert_eq!(errors.raw_value, counted, "step {step}");
+        }
+        assert_eq!(scaling.calculate(), 0.0, "a recovered loader asks for pods");
+        assert_eq!(orchestrator.stats.errors, 6, "the total still counts each");
     }
 
     /// A port bound then released, so nothing answers on it.

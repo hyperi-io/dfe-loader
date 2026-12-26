@@ -1169,6 +1169,7 @@ pub struct ScalingConfig {
     pub saturation_kafka_lag: f64,
     pub saturation_buffer_depth: f64,
     pub saturation_insert_latency: f64,
+    /// Failed inserts in the last minute that count in full.
     pub saturation_errors: f64,
 }
 

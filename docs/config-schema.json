@@ -1583,6 +1583,7 @@
           "default": 5.0
         },
         "saturation_errors": {
+          "description": "Failed inserts in the last minute that count in full.",
           "type": "number",
           "format": "double",
           "default": 100.0
