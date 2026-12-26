@@ -424,10 +424,8 @@ impl Orchestrator {
         // Background schema resolver — moves all schema fetching off the event loop.
         //
         // Channel pair:
-        //   resolve_tx  → send table names that need resolution (from take_pending())
+        //   resolve_tx  → send table names that need resolution
         //   result_rx   → receive TableResolutionResult back (applied in select!)
-        //
-        // Capacity 256: enough to buffer a burst of new tables without backpressure on hot path.
         const SCHEMA_RESOLVE_CAPACITY: usize = 256;
         let (resolve_tx, resolve_rx) = mpsc::channel::<String>(SCHEMA_RESOLVE_CAPACITY);
         let (schema_result_tx, mut schema_result_rx) =
@@ -469,12 +467,8 @@ impl Orchestrator {
 
         let mut buffer_manager = BufferManager::new(&self.config.buffer);
 
-        // Pending-schema buffer — holds messages whose table schema is not yet cached.
-        // Drained when the background resolver populates the schema. Where
-        // nothing re-delivers, a full buffer stops intake instead of shedding
-        // its overflow to the DLQ.
-        // Kafka stops intake through the governor's gate, which keeps polling:
-        // without one, a pause would be a consumer that stops polling.
+        // Messages with no table schema yet. A full buffer stops Kafka's intake
+        // through the governor's gate, which keeps the consumer polling.
         let schema_hold = match &self.governor {
             Some(governor) if transport.commits_offsets() => {
                 let full = Arc::new(SchemaBufferFull::default());
@@ -629,10 +623,8 @@ impl Orchestrator {
                 schema_full,
                 &pending_schema_buffer,
             );
-            // Intake stops while the rows held or the pending-schema buffer have
-            // no room and, where nothing re-delivers, while anything is held.
-            // Everything a draining transport still holds was acknowledged, so
-            // it is read even then.
+            // With no re-delivery, intake also stops while anything is held. A
+            // draining transport holds acknowledged records, so it is still read.
             let intake_open = draining
                 || (room && (redelivers || (self.unsettled.is_empty() && !self.has_unparsed())));
             let intake = if slice_next {
@@ -784,14 +776,7 @@ impl Orchestrator {
                     self.flush_or_settle(&inserter, &transport, dlq.as_ref(), held.batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
                 }
 
-                // Apply schema resolution results: the listed tables' columns
-                // first, then each read from the background resolver.
-                //
-                // Receives TableResolutionResult and applies to all three per-table caches:
-                //   - CaptureOverrides: DDL comment tags (_json/_raw disable)
-                //   - FieldMappingCache: rename/copy rules from schema + column comments
-                //   - ComputedColumnCache: CEL expressions from column comments
-                //   - SchemaCache: full schema for HeaderExtractor (Change A)
+                // The listed tables' columns first, then each table the resolver read.
                 Some(result) = next_resolution(&mut configured, &mut schema_result_rx) => {
                     let table = &result.table;
                     // Any answer, a failure included, starts the table's per-table cap.
@@ -1003,11 +988,11 @@ impl Orchestrator {
                             Vec::new()
                         };
                         self.retire_pending(expired);
-                        for table in pending_schema_buffer
-                            .tables_needing_rerequest(now_pending, PENDING_REREQUEST_INTERVAL)
-                        {
-                            let _ = resolve_tx.try_send(table);
-                        }
+                        pending_schema_buffer.request_due(
+                            &resolve_tx,
+                            now_pending,
+                            PENDING_REREQUEST_INTERVAL,
+                        );
                         // Re-resolve tables whose "does not exist" answer has
                         // aged out. Their messages buffer again until the
                         // answer arrives, so a table created in the meantime
@@ -1018,11 +1003,9 @@ impl Orchestrator {
                         }
                     }
 
-                    // Merge messages whose schema just resolved (re-processed via
-                    // the extractor path) ahead of the freshly received batch.
-                    // Their memory was counted on first receipt and is NOT
-                    // re-counted. A transport error takes them too, so a closed
-                    // transport never leaves the buffer full.
+                    // Messages with a schema just resolved go ahead of the batch, and
+                    // after a transport error too, or the buffer would stay full.
+                    // Their memory was counted at receipt.
                     let combined: crate::Result<Vec<crate::kafka::KafkaMessage>> = match messages {
                         Ok(fresh) => {
                             if self.commits_at_receipt {
@@ -1260,40 +1243,33 @@ impl Orchestrator {
                                 scaling.set_component("errors", self.stats.errors as f64);
                             }
 
-                            // Dispatch pending schema resolution tasks off the event loop.
-                            //
-                            // Collect tables needing resolution from all three caches,
-                            // deduplicate (a new table appears in all three), then send
-                            // each unique table to the background resolver via resolve_tx.
-                            // Results arrive in schema_result_rx (handled in select! arm below).
+                            // Ask for the tables newly buffered, then once for each table
+                            // the three caches lack.
                             {
+                                pending_schema_buffer.request_due(
+                                    &resolve_tx,
+                                    std::time::Instant::now(),
+                                    PENDING_REREQUEST_INTERVAL,
+                                );
                                 let mut seen = FxHashSet::default();
-                                // Tables newly buffered for schema resolution (#36) —
-                                // kick off their first resolution request.
-                                for table in outcome.needs_resolution {
-                                    if seen.insert(table.clone())
-                                        && resolve_tx.try_send(table).is_err() {
-                                            debug!("Schema resolve channel full, will retry next tick");
-                                        }
-                                }
                                 for table in capture_overrides.take_pending() {
                                     if seen.insert(table.clone())
                                         && resolve_tx.try_send(table).is_err() {
-                                            debug!("Schema resolve channel full, will retry next tick");
+                                            debug!("Schema resolve channel full, request dropped");
                                         }
                                 }
                                 if let Some(ref mut fm) = field_mapping_cache {
                                     for table in fm.take_pending() {
                                         if seen.insert(table.clone())
                                             && resolve_tx.try_send(table).is_err() {
-                                                debug!("Schema resolve channel full, will retry next tick");
+                                                debug!("Schema resolve channel full, request dropped");
                                             }
                                     }
                                 }
                                 for table in computed_column_cache.take_pending() {
                                     if seen.insert(table.clone())
                                         && resolve_tx.try_send(table).is_err() {
-                                            debug!("Schema resolve channel full, will retry next tick");
+                                            debug!("Schema resolve channel full, request dropped");
                                         }
                                 }
                             }
@@ -1678,12 +1654,9 @@ impl Orchestrator {
         // held for another attempt keeps the commit below it until it lands.
         withheld.extend(self.unsettled.offsets());
         committable.append(&mut self.dlq_placed);
-        // ONE commit for the cycle, bounded by the lowest withheld offset on
-        // each partition. Doing it per batch buries a sibling table's withheld
-        // offset, and `get_ready_for_flush` iterates an FxHashMap, so batch
-        // order is not even deterministic.
-        // Committed at receipt, only a commit that failed there is left to
-        // send: a lower offset committed now would rewind the watermark.
+        // One commit for the cycle: one a batch would pass a sibling table's
+        // withheld offset. Committed at receipt, only a commit that failed there
+        // is left, because a lower offset would rewind the watermark.
         if self.commits_at_receipt {
             committable.clear();
             withheld.clear();

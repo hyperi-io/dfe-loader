@@ -131,9 +131,6 @@ pub struct BatchOutcome {
     pub errors: u64,
     /// Messages routed into the pending-schema buffer (awaiting resolution).
     pub pending: u64,
-    /// Tables seen for the first time that need a resolution request kicked
-    /// off by the orchestrator.
-    pub needs_resolution: Vec<String>,
     /// Messages only the DLQ can take, for the orchestrator to hand over and
     /// hold until it does.
     pub(crate) dead_letters: Vec<DeadLetter>,
@@ -243,13 +240,12 @@ impl BatchCoordinator<'_> {
                         Ok(EnqueueOutcome::Enqueued) => {
                             outcome.pending += 1;
                         }
-                        Ok(EnqueueOutcome::NeedsResolution) => {
+                        Ok(EnqueueOutcome::FirstForTable) => {
                             if self.absent_tables.answered_absent(&table) {
                                 let now = std::time::Instant::now();
                                 self.pending_schema.record_answer(&table, true, now);
                             }
                             outcome.pending += 1;
-                            outcome.needs_resolution.push(table);
                         }
                         Err(PendingOverflow::PerTable(t)) => {
                             // Per-table cap hit: this message overflows to the
@@ -625,7 +621,6 @@ mod tests {
         assert_eq!(outcome.processed, 0);
         assert_eq!(outcome.errors, 0);
         assert_eq!(outcome.pending, 0);
-        assert_eq!(outcome.needs_resolution, [] as [std::string::String; 0]);
         assert!(outcome.dead_letters.is_empty());
     }
 
@@ -1069,7 +1064,6 @@ mod tests {
 
         assert_eq!(outcome.pending, 1);
         assert_eq!(outcome.errors, 0);
-        assert_eq!(outcome.needs_resolution, vec!["dfe.t1".to_string()]);
         assert_eq!(pending.len(), 1);
         assert!(outcome.dead_letters.is_empty(), "nothing should go to DLQ");
     }

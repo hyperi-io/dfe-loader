@@ -252,10 +252,8 @@ impl MessageProcessor<'_> {
             });
         }
 
-        // An external pipeline writes this topic with no receiver in front, so
-        // the record is held to its source's own tenant and source before
-        // anything reads them to route or fill a column. So is a dead letter
-        // from such a topic, whichever app wrote it.
+        // A topic with no receiver in front, or a dead letter from one, takes its
+        // source's tenant before anything reads the record's to route.
         let replaced = self.router.enforce_external_tenant(&msg.topic, &mut value);
         if replaced.any() {
             count_external_replaced(replaced);

@@ -13,17 +13,17 @@
 //! message ages only while reads get answers -- see
 //! [`PendingSchemaBuffer::hold_unread`].
 //!
-//! `last_requested_at` drives three things: the first-request signal
-//! (`EnqueueOutcome::NeedsResolution`) so the caller kicks off resolution,
-//! periodic re-requests so a table whose resolution failed — e.g. a transient
-//! ClickHouse outage — is retried instead of silently ageing out to the DLQ,
-//! and the per-table cap, which overflows to the DLQ only once a resolution
-//! has answered, so a new table's first poll batch waits for its schema.
+//! `requests` holds each table's request to the resolver. A table is asked for
+//! at once, and again while its messages wait. One the resolver's full queue
+//! refuses stays due, ahead of any repeat. The per-table cap overflows to the
+//! DLQ only once a resolution has answered, so a new table's first poll batch
+//! waits for its schema.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
+use tokio::sync::mpsc;
 
 use crate::buffer::{KafkaOffset, Purged};
 use crate::clickhouse::SchemaCache;
@@ -68,10 +68,10 @@ pub(crate) enum OnFull {
 /// Outcome of a successful `enqueue` call.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EnqueueOutcome {
-    /// Enqueued; resolution has already been requested for this table.
+    /// Enqueued beside messages already held for this table.
     Enqueued,
-    /// Enqueued; caller must push the table to the resolver channel.
-    NeedsResolution,
+    /// Enqueued, the first message held for this table.
+    FirstForTable,
 }
 
 /// Error returned by `enqueue` when caps are hit.
@@ -97,7 +97,8 @@ struct PendingMsg {
 
 /// A table's resolution request, and what has come back for it.
 struct Request {
-    at: Instant,
+    /// When the resolver is next asked. A request its queue refuses stays due.
+    due: Instant,
     /// Whether any resolution has finished, a failed one included.
     answered: bool,
     /// Since when every read has got an answer from `ClickHouse`, `None` while
@@ -107,10 +108,8 @@ struct Request {
 
 pub(crate) struct PendingSchemaBuffer {
     per_table: FxHashMap<String, VecDeque<PendingMsg>>,
-    /// Each held table's resolution request. Drives the first-request signal,
-    /// periodic re-requests and the per-table cap. Cleared for a table when
-    /// `take_ready` drains it.
-    last_requested_at: FxHashMap<String, Request>,
+    /// Each held table's resolution request, removed with its last message.
+    requests: FxHashMap<String, Request>,
     total_count: usize,
     /// Messages evicted by global-cap overflow, drained on the next
     /// `expire()` call.
@@ -127,7 +126,7 @@ impl PendingSchemaBuffer {
     pub fn new(config: PendingSchemaConfig) -> Self {
         Self {
             per_table: FxHashMap::default(),
-            last_requested_at: FxHashMap::default(),
+            requests: FxHashMap::default(),
             total_count: 0,
             evicted: VecDeque::new(),
             config,
@@ -221,8 +220,8 @@ impl PendingSchemaBuffer {
 
     /// Enqueue a message awaiting schema resolution.
     ///
-    /// Returns `NeedsResolution` the first time a table is seen (caller must
-    /// push the table to the resolver channel); `Enqueued` otherwise.
+    /// Returns `FirstForTable` when nothing else is held for the table, and
+    /// `Enqueued` otherwise. [`Self::request_due`] asks the resolver for it.
     ///
     /// Under [`OnFull::DeadLetter`], once [`Self::record_answer`] has run for
     /// the table, the per-table cap returns `Err(PerTable)` and does NOT
@@ -242,10 +241,7 @@ impl PendingSchemaBuffer {
         if (sheds || self.holds_dead_letters(&table))
             && self.len_per_table(&table) >= self.config.max_per_table
             && (self.total_count >= self.config.max_total
-                || self
-                    .last_requested_at
-                    .get(&table)
-                    .is_some_and(|r| r.answered))
+                || self.requests.get(&table).is_some_and(|r| r.answered))
         {
             return Err(PendingOverflow::PerTable(table));
         }
@@ -261,16 +257,15 @@ impl PendingSchemaBuffer {
         });
         self.total_count += 1;
 
-        // First time we see this table -> caller must request resolution.
-        match self.last_requested_at.entry(table) {
+        match self.requests.entry(table) {
             std::collections::hash_map::Entry::Occupied(_) => Ok(EnqueueOutcome::Enqueued),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(Request {
-                    at: Instant::now(),
+                    due: Instant::now(),
                     answered: false,
                     told_since: None,
                 });
-                Ok(EnqueueOutcome::NeedsResolution)
+                Ok(EnqueueOutcome::FirstForTable)
             }
         }
     }
@@ -279,7 +274,7 @@ impl PendingSchemaBuffer {
     /// found, so the per-table cap applies to it from here on. `told` is
     /// whether `ClickHouse` answered the read.
     pub fn record_answer(&mut self, table: &str, told: bool, now: Instant) {
-        if let Some(request) = self.last_requested_at.get_mut(table) {
+        if let Some(request) = self.requests.get_mut(table) {
             request.answered = true;
             request.told_since = told.then(|| request.told_since.unwrap_or(now));
         }
@@ -310,7 +305,7 @@ impl PendingSchemaBuffer {
         for table in ready_tables {
             if let Some(queue) = self.per_table.remove(&table) {
                 self.total_count -= queue.len();
-                self.last_requested_at.remove(&table);
+                self.requests.remove(&table);
                 out.extend(queue.into_iter().map(|p| p.msg));
             }
         }
@@ -327,7 +322,7 @@ impl PendingSchemaBuffer {
         let mut empty_tables = Vec::new();
         for (table, queue) in &mut self.per_table {
             let told_since = self
-                .last_requested_at
+                .requests
                 .get(table)
                 .and_then(|request| request.told_since);
             if self.hold_unread && told_since.is_none() {
@@ -358,7 +353,7 @@ impl PendingSchemaBuffer {
         }
         for t in empty_tables {
             self.per_table.remove(&t);
-            self.last_requested_at.remove(&t);
+            self.requests.remove(&t);
         }
         out
     }
@@ -377,7 +372,7 @@ impl PendingSchemaBuffer {
             }
         }
         self.total_count = 0;
-        self.last_requested_at.clear();
+        self.requests.clear();
         out
     }
 
@@ -402,7 +397,7 @@ impl PendingSchemaBuffer {
         }
         for table in emptied {
             self.per_table.remove(&table);
-            self.last_requested_at.remove(&table);
+            self.requests.remove(&table);
         }
         self.evicted.retain(|(msg, _)| {
             if from(msg) {
@@ -413,23 +408,28 @@ impl PendingSchemaBuffer {
         });
     }
 
-    /// Tables still pending whose last resolution request is older than
-    /// `interval`. Re-stamps them to `now`. The caller re-sends each to the
-    /// resolver — so a table whose resolution failed (e.g. a transient
-    /// ClickHouse outage) is retried instead of silently ageing out to DLQ.
-    pub fn tables_needing_rerequest(&mut self, now: Instant, interval: Duration) -> Vec<String> {
-        let due: Vec<String> = self
-            .last_requested_at
-            .iter()
-            .filter(|&(_, r)| now.saturating_duration_since(r.at) >= interval)
-            .map(|(t, _)| t.clone())
+    /// Ask the resolver for each held table that is due, the longest due
+    /// first, and again `interval` after it takes one.
+    ///
+    /// A full queue leaves the rest due, ahead of any repeat.
+    pub fn request_due(
+        &mut self,
+        resolve_tx: &mpsc::Sender<String>,
+        now: Instant,
+        interval: Duration,
+    ) {
+        let mut due: Vec<(&String, &mut Request)> = self
+            .requests
+            .iter_mut()
+            .filter(|(_, request)| request.due <= now)
             .collect();
-        for t in &due {
-            if let Some(request) = self.last_requested_at.get_mut(t) {
-                request.at = now;
+        due.sort_unstable_by_key(|(_, request)| request.due);
+        for (table, request) in due {
+            if resolve_tx.try_send(table.clone()).is_err() {
+                break;
             }
+            request.due = now + interval;
         }
-        due
     }
 
     /// Evict the oldest message across all tables into the eviction queue.
@@ -451,7 +451,7 @@ impl PendingSchemaBuffer {
                 .push_back((p.msg, ExpireReason::GlobalCapEviction { table: p.table }));
             if queue.is_empty() {
                 self.per_table.remove(&table);
-                self.last_requested_at.remove(&table);
+                self.requests.remove(&table);
             }
         }
     }
@@ -520,10 +520,10 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_first_time_needs_resolution() {
+    fn only_a_tables_first_message_is_reported_as_first() {
         let mut buf = PendingSchemaBuffer::new(small_cfg());
         let out = buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
-        assert_eq!(out, EnqueueOutcome::NeedsResolution);
+        assert_eq!(out, EnqueueOutcome::FirstForTable);
         assert_eq!(buf.len(), 1);
         assert_eq!(buf.len_per_table("dfe.t1"), 1);
     }
@@ -554,7 +554,7 @@ mod tests {
 
         // Re-enqueue t1 -> resolution must be requested again.
         let out = buf.enqueue("dfe.t1".into(), make_msg(b"d")).unwrap();
-        assert_eq!(out, EnqueueOutcome::NeedsResolution);
+        assert_eq!(out, EnqueueOutcome::FirstForTable);
     }
 
     #[test]
@@ -598,12 +598,9 @@ mod tests {
         assert_eq!(released.len(), 1);
         assert_eq!(&released[0].payload[..], b"routed");
         assert_eq!(buf.len_per_table("dfe.dlq"), 1);
-        assert!(
-            !buf.tables_needing_rerequest(
-                Instant::now() + Duration::from_secs(3),
-                Duration::from_secs(2)
-            )
-            .is_empty(),
+        assert_eq!(
+            requested(&mut buf, 4, Instant::now()),
+            ["dfe.dlq"],
             "the table the dead letter waits for is still asked about"
         );
 
@@ -639,11 +636,10 @@ mod tests {
         assert_eq!(buf.len(), 1);
 
         // The re-request loop keeps asking while the buffer holds the message.
-        let later = Instant::now() + Duration::from_secs(3);
-        assert_eq!(
-            buf.tables_needing_rerequest(later, Duration::from_secs(2)),
-            vec!["dfe.unreachable".to_string()]
-        );
+        for later in [0, 3] {
+            let now = Instant::now() + Duration::from_secs(later);
+            assert_eq!(requested(&mut buf, 4, now), ["dfe.unreachable"]);
+        }
 
         std::thread::sleep(Duration::from_millis(40));
         let expired = buf.expire(Instant::now());
@@ -1031,7 +1027,7 @@ mod tests {
         assert!(!buf.is_full());
         assert_eq!(
             buf.enqueue("dfe.a".into(), msg_at("t", 1, 6)).unwrap(),
-            EnqueueOutcome::NeedsResolution
+            EnqueueOutcome::FirstForTable
         );
     }
 
@@ -1054,23 +1050,64 @@ mod tests {
         assert_eq!(buf.deepest_tables(0), [] as [(&str, usize); 0]);
     }
 
+    /// The tables a resolver queue with `room` takes at `now`, each asked for
+    /// again after 2 s.
+    fn requested(buf: &mut PendingSchemaBuffer, room: usize, now: Instant) -> Vec<String> {
+        let (tx, mut rx) = mpsc::channel(room);
+        buf.request_due(&tx, now, Duration::from_secs(2));
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
     #[test]
-    fn tables_needing_rerequest_after_interval() {
+    fn a_table_is_asked_for_at_once_and_again_after_the_interval() {
         let mut buf = PendingSchemaBuffer::new(small_cfg());
         buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
-        // Just enqueued -> not yet due.
-        assert_eq!(
-            buf.tables_needing_rerequest(Instant::now(), Duration::from_secs(2)),
-            [] as [std::string::String; 0]
-        );
-        // After the interval -> due, and re-stamped.
-        let later = Instant::now() + Duration::from_secs(3);
-        let due = buf.tables_needing_rerequest(later, Duration::from_secs(2));
-        assert_eq!(due, vec!["dfe.t1".to_string()]);
-        // Immediately asking again at the same instant -> nothing (re-stamped).
-        assert_eq!(
-            buf.tables_needing_rerequest(later, Duration::from_secs(2)),
-            [] as [std::string::String; 0]
-        );
+        let start = Instant::now();
+        // (seconds after the first request, tables asked for)
+        for (after, want) in [(0, 1), (0, 0), (1, 0), (2, 1), (3, 0), (4, 1)] {
+            let now = start + Duration::from_secs(after);
+            assert_eq!(requested(&mut buf, 4, now).len(), want, "after {after} s");
+        }
+    }
+
+    #[test]
+    fn a_request_the_full_queue_refuses_goes_before_any_repeat() {
+        let mut buf = PendingSchemaBuffer::new(small_cfg());
+        let tables: Vec<String> = (0..10).map(|n| format!("dfe.t{n}")).collect();
+        for table in &tables {
+            buf.enqueue(table.clone(), make_msg(b"a")).unwrap();
+        }
+        let start = Instant::now();
+        let mut asked = Vec::new();
+        for (tick, want) in [(0, 4), (1, 4), (2, 2), (3, 0)] {
+            let took = requested(&mut buf, 4, start + Duration::from_millis(tick));
+            assert_eq!(took.len(), want, "tick {tick}");
+            asked.extend(took);
+        }
+        asked.sort_unstable();
+        assert_eq!(asked, tables, "each asked for once before any repeat");
+
+        // Every table falls due again, and a slow queue still reaches each.
+        let mut again = Vec::new();
+        for after in [3, 4, 5] {
+            again.extend(requested(&mut buf, 4, start + Duration::from_secs(after)));
+        }
+        again.sort_unstable();
+        again.dedup();
+        assert_eq!(again, tables, "a table was passed over");
+    }
+
+    #[test]
+    fn a_full_or_closed_queue_leaves_a_table_due() {
+        let mut buf = PendingSchemaBuffer::new(small_cfg());
+        buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
+        let now = Instant::now();
+        let (full, _rx) = mpsc::channel(1);
+        full.try_send("other".to_string()).expect("room for one");
+        buf.request_due(&full, now, Duration::from_secs(2));
+        let (closed, rx) = mpsc::channel(1);
+        drop(rx);
+        buf.request_due(&closed, now, Duration::from_secs(2));
+        assert_eq!(requested(&mut buf, 4, now), ["dfe.t1"]);
     }
 }
