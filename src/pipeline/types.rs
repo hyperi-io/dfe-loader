@@ -85,7 +85,7 @@ pub enum AbsentOutcome {
     /// Already known absent, whether still tracked or just re-resolved.
     Refreshed,
     /// The cap is full. The table is untracked, so its messages keep buffering
-    /// until the pending-schema age cap routes them to the DLQ.
+    /// until a slot frees or the pending-schema age cap retires them.
     Rejected,
 }
 

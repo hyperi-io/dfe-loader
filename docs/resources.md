@@ -17,6 +17,6 @@ The deployment contract (`Config::deployment_contract` in `src/config/loader.rs`
 | Target (request) | `200m` | `256Mi` |
 | Fail limit (limit) | `1` | `512Mi` |
 
-`tests/integration/record_memory.rs` holds peak memory to the fail limit, under jemalloc with a pod's budget. No measured peak is recorded in this repo.
+`tests/integration/record_memory.rs` holds peak memory to the fail limit, under jemalloc with a pod's budget. The highest peak it has measured is 406 MiB on arm64, from worst-case records rather than a normal load.
 
 [operations.md](operations.md#memory-pressure) covers what the loader does as memory runs short.

@@ -128,6 +128,8 @@ scalo's cascade, which builds the scaling engine KEDA reads, takes the named con
 
 `kafka.topics` names the topics the consumer group `kafka.group` (default `dfe-loader`) reads. With the list empty, the loader subscribes to the topics ending in one of `routing.topic_suffixes`, or matching `kafka.topic_regex` when that is set, and `{source}_load` suppresses `{source}_land` where both exist. Its DLQ topics are never discovered, the `dlq_load` ones aside ([loading dead letters](#loading-dead-letters)).
 
+`kafka.acknowledgements.enabled: false` commits offsets as records arrive, not once they are stored. A crash then loses the records still in memory.
+
 ### Pre-route filters
 
 `batch_processing.pre_route_filters` run on a record's bytes before the full parse, and only when `batch_processing.routing_field` is set. The first match wins:

@@ -118,7 +118,7 @@ A row no DLQ backend can ever hold is answered as a drop, since a retry would fa
 
 A message with a table schema not yet cached waits in the pending-schema buffer (`src/pipeline/pending_schema.rs`). On gRPC a full buffer (`schema.pending_max_per_table`, `schema.pending_max_total`) stops intake rather than shedding to the DLQ, and a message past `schema.pending_max_age_secs` is answered `UNAVAILABLE`.
 
-With `grpc.acknowledgements.enabled: false` a Push is answered once queued and the loader holds the only copy. A failed insert or refused DLQ write is retried as intake stops (`src/pipeline/unsettled.rs`), and a loader stopped as it holds a batch loses it.
+With `grpc.acknowledgements.enabled: false` a Push is answered once queued and the loader holds the only copy. A message past `schema.pending_max_age_secs` goes to the DLQ, since its sender no longer waits. A failed insert or refused DLQ write is retried as intake stops (`src/pipeline/unsettled.rs`), and a loader stopped as it holds a batch loses it.
 
 The listener rejects a Push before it reaches the pipeline in three cases (`src/transport/grpc/mod.rs` in scalo-rs):
 

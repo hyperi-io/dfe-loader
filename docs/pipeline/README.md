@@ -128,11 +128,11 @@ flowchart LR
 
 ## Interfaces
 
-In: message bytes from the transport, with their topic, partition and offset. Out: per-table batches of typed rows for the ClickHouse insert layer, and dead letters for the DLQ. A record goes to the DLQ when it isn't JSON, is nested deeper than 64 levels, would take too much memory parsed, has `_org_id` or `_source` twice, comes in a message over the record cap, or waits longer than `schema.pending_max_age_secs` for a table ClickHouse says is missing.
+In: message bytes from the transport, with their topic, partition and offset. Out: per-table batches of typed rows for the ClickHouse insert layer, and dead letters for the DLQ. A record goes to the DLQ when it isn't JSON, is nested deeper than 64 levels, would take too much memory parsed, has `_org_id` or `_source` twice, comes in a message over the record cap, or on Kafka waits longer than `schema.pending_max_age_secs` for a table ClickHouse says is missing.
 
 ## Scaling and failure
 
-The pass scales with the worker pool and with pods. Under memory pressure the loader pauses the consumer before the next Kafka poll rather than risk an OOM kill mid-batch. A routing miss is never a dead letter: it lands in the default table. [operations.md](../operations.md#memory-pressure) has the memory guard.
+The pass scales with the worker pool and with pods. Under memory pressure the loader pauses the consumer before the next Kafka poll rather than risk an OOM kill mid-batch. A routing miss lands in the default table, and is a dead letter only past the [1,024 missing tables](routing.md#records-that-wait-for-a-table) the loader tracks. [operations.md](../operations.md#memory-pressure) has the memory guard.
 
 ## Key metrics
 
