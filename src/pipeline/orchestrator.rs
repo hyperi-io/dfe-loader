@@ -1344,13 +1344,22 @@ impl Orchestrator {
             }
         }
 
-        // Messages that never received a schema cannot be processed (#36), so
-        // the final flush hands them to the DLQ, or to their senders to retry.
-        let drained = pending_schema_buffer.drain_all();
-        self.retire_pending(drained);
+        // Messages that never received a schema cannot be processed (#36). Where
+        // nothing re-delivers them the final flush hands them to the DLQ, or to
+        // their senders to retry. Kafka keeps theirs for the next start.
+        if !redelivers {
+            let drained = pending_schema_buffer.drain_all();
+            self.retire_pending(drained);
+        } else if pending_schema_buffer.len() > 0 {
+            info!(
+                records = pending_schema_buffer.len(),
+                "Stopping with records waiting on their table's schema -- their offsets stay uncommitted, so Kafka re-delivers them"
+            );
+        }
 
-        // Final flush: every buffer is empty after this, so only a row
-        // ClickHouse or the DLQ still refuses holds the watermark down.
+        // Final flush: every buffer is empty after this, so only what waits on
+        // a schema, or a row ClickHouse or the DLQ still refuses, holds the
+        // watermark down.
         let held = self.take_unsettled_for(&absent_tables, &stages.default_table);
         self.queue_dead_letters(held.dead_letters);
         let mut final_batches = buffer_manager.flush_all();
@@ -1358,12 +1367,13 @@ impl Orchestrator {
         if !final_batches.is_empty() {
             info!(batches = final_batches.len(), "Flushing remaining buffers");
         }
+        let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
         self.flush_or_settle(
             &inserter,
             &transport,
             dlq.as_ref(),
             final_batches,
-            received_offsets(self.unparsed()),
+            still_held,
             &mut buffer_manager,
             &mut pending_schema_buffer,
         )
@@ -1371,7 +1381,11 @@ impl Orchestrator {
         // A last try for a commit the broker refused.
         self.forget_ended_ahead(&transport);
         let mut held = self.unsettled.offsets();
-        held.extend(received_offsets(self.unparsed()));
+        held.extend(unplaced_offsets(
+            self.unparsed(),
+            &buffer_manager,
+            &pending_schema_buffer,
+        ));
         let owed = self.bounded_commit(Vec::new(), &held);
         self.commit(&transport, owed).await;
         self.release_settled(&transport).await;

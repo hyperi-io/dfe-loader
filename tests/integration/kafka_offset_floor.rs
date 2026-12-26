@@ -49,8 +49,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use super::grpc_outage::{
-    SIGXFSZ, STOPPED, clickhouse_address, counter_value, dead_lettered_ids, dead_letters,
-    file_size_soft_limit, free_port, landed_ids, query_client, readiness_state,
+    OutageProxy, SIGXFSZ, STOPPED, clickhouse_address, counter_value, dead_lettered_ids,
+    dead_letters, file_size_soft_limit, free_port, landed_ids, query_client, readiness_state,
     set_file_size_soft_limit, start_ready, too_deep_record, wait_dead_lettered, wait_landed,
     wait_metric, watch_readiness, with_file_dlq,
 };
@@ -308,7 +308,14 @@ pub(super) fn start_loader(config: Config) -> (CancellationToken, JoinHandle<()>
 
 /// Produce one record to partition 0 of `topic` and return its offset.
 pub(super) async fn produce(producer: &FutureProducer, topic: &str, payload: &str) -> i64 {
-    let record: FutureRecord<'_, str, str> = FutureRecord::to(topic).payload(payload).partition(0);
+    produce_to(producer, topic, 0, payload).await
+}
+
+/// Produce one record to `partition` of `topic` and return its offset.
+async fn produce_to(producer: &FutureProducer, topic: &str, partition: i32, payload: &str) -> i64 {
+    let record: FutureRecord<'_, str, str> = FutureRecord::to(topic)
+        .payload(payload)
+        .partition(partition);
     let delivery = producer
         .send(record, Duration::from_secs(30))
         .await
@@ -328,6 +335,11 @@ async fn wait_for_loader(producer: &FutureProducer, topic: &str, clickhouse: &st
 /// The group's committed offset on partition 0 of `topic`: the next offset it
 /// reads. `None` before any commit.
 async fn committed_offset(bootstrap: &str, group: &str, topic: &str) -> Option<i64> {
+    committed_on(bootstrap, group, topic, 0).await
+}
+
+/// [`committed_offset`] on `partition`.
+async fn committed_on(bootstrap: &str, group: &str, topic: &str, partition: i32) -> Option<i64> {
     let (bootstrap, group, topic) = (bootstrap.to_string(), group.to_string(), topic.to_string());
     tokio::task::spawn_blocking(move || {
         let reader: BaseConsumer = ClientConfig::new()
@@ -337,11 +349,11 @@ async fn committed_offset(bootstrap: &str, group: &str, topic: &str) -> Option<i
             .create()
             .expect("offset reader");
         let mut partitions = TopicPartitionList::new();
-        partitions.add_partition(&topic, 0);
+        partitions.add_partition(&topic, partition);
         let committed = reader
             .committed_offsets(partitions, Duration::from_secs(10))
             .ok()?;
-        match committed.find_partition(&topic, 0)?.offset() {
+        match committed.find_partition(&topic, partition)?.offset() {
             Offset::Offset(next) => Some(next),
             _ => None,
         }
@@ -520,70 +532,129 @@ async fn a_dead_letter_the_dlq_refuses_holds_the_commit_below_it() {
     );
 }
 
+/// A stop with `ClickHouse` away leaves the records waiting on a table's columns
+/// for the next start, which lands each in its table and none in the DLQ. The
+/// partitions with nothing waiting stay committed. Offsets committed at receipt
+/// leave the loader the only copy, so there the stop hands them to the DLQ.
+#[test_case::test_case(true, false ; "one partition in use")]
+#[test_case::test_case(true, true ; "beside partitions that landed")]
+#[test_case::test_case(false, false ; "committed at receipt")]
 #[tokio::test(flavor = "multi_thread")]
-async fn no_record_waiting_on_its_schema_is_lost_to_a_shutdown() {
+async fn records_waiting_on_their_schema_outlive_a_stop(redelivers: bool, others: bool) {
     let infra = TestInfrastructure::new(test_name!(), true, true).await;
     let clickhouse = clickhouse_address(&infra).await;
     let bootstrap = kafka_bootstrap(&infra).await;
     let direct = query_client(&clickhouse);
-    let proxy = ReadRefusingProxy::start(clickhouse.clone()).await;
+    let outage = OutageProxy::start(clickhouse.clone()).await;
+    let proxy = ReadRefusingProxy::start(outage.address()).await;
 
     let landing = unique_table_name("kafka_stop_landing");
     let source = unique_table_name("kafka_stop_source");
-    direct
-        .execute(&format!(
-            "CREATE TABLE default.{landing} (id UInt64) ENGINE = MergeTree() ORDER BY id"
-        ))
-        .await
-        .expect("create table");
+    for table in [&landing, &source] {
+        direct
+            .execute(&format!(
+                "CREATE TABLE default.{table} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+            ))
+            .await
+            .expect("create table");
+    }
     let topic = format!("stop-{landing}");
     let group = format!("dfe-{landing}");
-    ensure_topic(&bootstrap, &topic).await;
+    create_topic(&bootstrap, &topic).await;
 
     let dlq_dir = tempfile::tempdir().expect("DLQ spool directory");
     let mut config = kafka_loader(&bootstrap, &topic, &group, proxy.address(), &landing);
     with_file_dlq(&mut config, dlq_dir.path());
-    let (shutdown, loader) = start_loader(config);
+    config.clickhouse.insert_format = InsertFormat::JsonEachRow;
+    config.kafka.acknowledgements.enabled = redelivers;
+    let (shutdown, loader) = start_loader(config.clone());
     let producer = make_producer(&bootstrap);
     wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
 
     proxy.refuse_reads();
     let parked: BTreeSet<u64> = (1..=PARKED).collect();
+    let mut first_parked = None;
     for id in &parked {
-        produce(
-            &producer,
-            &topic,
-            &format!(r#"{{"_source":"{source}","id":{id}}}"#),
-        )
-        .await;
+        let payload = format!(r#"{{"_source":"{source}","id":{id}}}"#);
+        let offset = produce(&producer, &topic, &payload).await;
+        first_parked.get_or_insert(offset);
     }
-    // One partition is read in order, so once this lands every parked record
-    // has been received.
+    // One partition is read in order, so once its marker lands every parked
+    // record has been received.
     let marker = PARKED + 1;
+    let mut markers = BTreeSet::from([marker]);
     produce(&producer, &topic, &format!(r#"{{"id":{marker}}}"#)).await;
-    let marker_landed = wait_landed(&clickhouse, &landing, &BTreeSet::from([marker]), BUDGET).await;
+    if others {
+        for partition in 1..PARTITIONS {
+            let id = marker + u64::try_from(partition).expect("fits");
+            produce_to(&producer, &topic, partition, &format!(r#"{{"id":{id}}}"#)).await;
+            markers.insert(id);
+        }
+    }
+    let markers_landed = wait_landed(&clickhouse, &landing, &markers, BUDGET).await;
 
+    outage.down();
     shutdown.cancel();
+    let stopping = std::time::Instant::now();
     let stopped = tokio::time::timeout(Duration::from_secs(60), loader).await;
-    let dead_lettered = dead_lettered_ids(dlq_dir.path());
-    let _ = direct
-        .execute(&format!("DROP TABLE IF EXISTS default.{landing}"))
-        .await;
+    let stopping = stopping.elapsed();
+    let dead_at_stop = dead_lettered_ids(dlq_dir.path());
+    let mut committed = Vec::new();
+    for partition in 0..PARTITIONS {
+        committed.push(committed_on(&bootstrap, &group, &topic, partition).await);
+    }
 
+    outage.up();
+    proxy.allow_reads();
+    let (shutdown, loader) = start_loader(config);
+    let budget = if redelivers { BUDGET } else { WATCH };
+    let landed = wait_landed(&clickhouse, &source, &parked, budget).await;
+    let in_landing = landed_ids(&clickhouse, &landing).await;
+    let dead_lettered = dead_lettered_ids(dlq_dir.path());
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(60), loader).await;
+    for table in [&landing, &source] {
+        let _ = direct
+            .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+            .await;
+    }
+
+    let grace = Config::deployment_contract().termination_grace_seconds;
+    eprintln!("stopped in {stopping:?} of a {grace} s grace period, committed {committed:?}");
     assert!(
-        marker_landed.contains(&marker),
-        "the record after the parked ones never landed"
+        markers.is_subset(&markers_landed),
+        "the records after the parked ones never landed"
     );
     assert!(
-        marker_landed.is_disjoint(&parked),
-        "records meant to wait on their schema landed in the default table instead"
+        in_landing.is_disjoint(&parked),
+        "records waiting on their schema landed in the default table instead"
     );
     assert!(stopped.is_ok(), "the loader did not stop within 60s");
-    let lost: Vec<u64> = parked.difference(&dead_lettered).copied().collect();
+    assert!(
+        stopping.as_secs() < u64::from(grace),
+        "the stop took {stopping:?}, past the pod's {grace} s"
+    );
+    if !redelivers {
+        assert_eq!(dead_at_stop, parked, "the only copy was not dead-lettered");
+        return;
+    }
+    assert!(
+        dead_lettered.is_empty(),
+        "records Kafka can read again were dead-lettered: {dead_lettered:?}"
+    );
+    assert!(
+        committed[0] <= first_parked,
+        "the group committed {:?}, past the first record waiting, {first_parked:?}",
+        committed[0]
+    );
+    if others {
+        let rest = vec![Some(1); committed.len() - 1];
+        assert_eq!(committed[1..], rest, "a landed partition was not committed");
+    }
+    let lost: Vec<u64> = parked.difference(&landed).copied().collect();
     assert!(
         lost.is_empty(),
-        "{} of {PARKED} records waiting on their schema were in neither ClickHouse nor the DLQ \
-         after a clean stop: {lost:?}",
+        "{} of {PARKED} records never landed after the restart: {lost:?}",
         lost.len()
     );
 }
@@ -910,12 +981,10 @@ async fn a_burst_held_for_an_unread_table_rebalances_and_stops() {
 
     proxy.allow_reads();
     let deadline = tokio::time::Instant::now() + BUDGET;
-    let mut placed = BTreeSet::new();
-    while !sent.is_subset(&placed) && tokio::time::Instant::now() < deadline {
+    let mut landed = BTreeSet::new();
+    while !sent.is_subset(&landed) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        placed = landed_ids(&clickhouse, &table).await;
-        // A clean stop hands what waits on a table's columns to the DLQ.
-        placed.extend(dead_lettered_ids(first_dlq.path()));
+        landed = landed_ids(&clickhouse, &table).await;
     }
     stop_second.cancel();
     let second_stopped = tokio::time::timeout(Duration::from_secs(30), second).await;
@@ -936,8 +1005,12 @@ async fn a_burst_held_for_an_unread_table_rebalances_and_stops() {
         parsed < IN_ONE_MESSAGE as f64,
         "the second loader parsed {parsed} records, a whole message, with its buffer full"
     );
-    let lost = sent.difference(&placed).count();
-    assert_eq!(lost, 0, "records in neither ClickHouse nor the first's DLQ");
+    let lost = sent.difference(&landed).count();
+    assert_eq!(lost, 0, "records never landed");
+    for dlq in [first_dlq, second_dlq] {
+        let dead_lettered = dead_lettered_ids(dlq.path());
+        assert!(dead_lettered.is_empty(), "{dead_lettered:?}");
+    }
     assert!(second_stopped.is_ok(), "the second loader did not stop");
 }
 
