@@ -152,34 +152,278 @@ pub fn is_server_refusal(err: &DynamicError) -> bool {
 /// of the rows, dead-lettered row by row after salvage unless the table changed
 /// under them.
 ///
-/// Names from the server's `src/Common/ErrorCodes.cpp`, read out of the binary
-/// with `errorCodeToName`.
+/// Names from `src/Common/ErrorCodes.cpp` of the server the tests pin. A code a
+/// value can raise stays off the list, so one bad row can't hold its table: a function in a
+/// materialized view raises `OPENSSL_ERROR`, `UDF_EXECUTION_FAILED` or
+/// `WASM_ERROR` on what one row holds. So does a limit on the size of the batch,
+/// which salvage clears by splitting it.
 const RETRY_CODES: &[i32] = &[
-    // Stopped on purpose, and the insert is still wanted.
-    394, // QUERY_WAS_CANCELLED
-    735, // QUERY_WAS_CANCELLED_BY_CLIENT
-    // A disk, the OS, a replica set or a replicated DDL that someone has to fix.
+    // Stopped on purpose, or cut short by a restart, and the insert is still wanted.
+    394,  // QUERY_WAS_CANCELLED
+    667,  // NOT_INITIALIZED
+    668,  // INVALID_STATE
+    677,  // THREAD_WAS_CANCELED
+    694,  // ASYNC_LOAD_CYCLE
+    695,  // ASYNC_LOAD_FAILED
+    696,  // ASYNC_LOAD_CANCELED
+    722,  // ASYNC_LOAD_WAIT_FAILED
+    735,  // QUERY_WAS_CANCELLED_BY_CLIENT
+    1004, // STARTUP_SCRIPTS_ERROR
+    // A server fault that names no row. A row that trips a server bug raises these
+    // too: holding its table keeps the rows in order and shows the fault, where
+    // dead letters would hide it.
+    49,   // LOGICAL_ERROR
+    263,  // CANNOT_COMPILE_CODE
+    710,  // FAULT_INJECTED
+    734,  // CANNOT_WRITE_AFTER_BUFFER_CANCELED
+    1000, // POCO_EXCEPTION -- any Poco library error the server did not wrap
+    1001, // STD_EXCEPTION
+    1002, // UNKNOWN_EXCEPTION
+    // The OS, or the disk under the table.
+    23,  // CANNOT_READ_FROM_ISTREAM
+    24,  // CANNOT_WRITE_TO_OSTREAM
+    74,  // CANNOT_READ_FROM_FILE_DESCRIPTOR
+    75,  // CANNOT_WRITE_TO_FILE_DESCRIPTOR
+    76,  // CANNOT_OPEN_FILE
+    77,  // CANNOT_CLOSE_FILE
+    83,  // DIRECTORY_DOESNT_EXIST
+    84,  // DIRECTORY_ALREADY_EXISTS
+    87,  // CANNOT_SEEK_THROUGH_FILE
+    88,  // CANNOT_TRUNCATE_FILE
+    107, // FILE_DOESNT_EXIST
+    109, // CANNOT_BLOCK_SIGNAL
+    110, // CANNOT_UNBLOCK_SIGNAL
+    111, // CANNOT_MANIPULATE_SIGSET
+    112, // CANNOT_WAIT_FOR_SIGNAL
+    114, // CANNOT_CLOCK_GETTIME
+    172, // CANNOT_CREATE_DIRECTORY
     204, // CANNOT_FSYNC
+    214, // CANNOT_STATVFS
+    239, // CANNOT_MUNMAP
+    240, // CANNOT_MREMAP
     243, // NOT_ENOUGH_SPACE
-    415, // ALL_REPLICAS_LOST
+    272, // CANNOT_IO_SUBMIT
+    273, // CANNOT_IO_GETEVENTS
+    274, // AIO_READ_ERROR
+    275, // AIO_WRITE_ERROR
+    294, // CANNOT_WRITE_TO_FILE
+    298, // CANNOT_PIPE
+    299, // CANNOT_FORK
+    300, // CANNOT_DLSYM
+    301, // CANNOT_CREATE_CHILD_PROCESS
+    303, // CANNOT_SELECT
+    304, // CANNOT_WAITPID
+    361, // SEEK_POSITION_OUT_OF_BOUND
+    363, // CANNOT_CREATE_IO_BUFFER
+    375, // CANNOT_DLOPEN
+    380, // CANNOT_KILL
+    400, // CANNOT_STAT
+    402, // CANNOT_IOSETUP
+    411, // PTHREAD_ERROR
+    412, // NETLINK_ERROR
+    413, // CANNOT_SET_SIGNAL_HANDLER
+    423, // CANNOT_GETTIMEOFDAY
+    424, // CANNOT_LINK
     425, // SYSTEM_ERROR -- an OS resource such as open files
-    571, // DATABASE_REPLICATION_FAILED
-    // These also cover permanent failures, such as a rejected credential.
+    429, // FAILED_TO_GETPWUID
+    430, // MISMATCHING_USERS_FOR_PROCESS_AND_DATA
+    445, // CANNOT_MPROTECT
+    458, // CANNOT_UNLINK
+    459, // CANNOT_SET_THREAD_PRIORITY
+    460, // CANNOT_CREATE_TIMER
+    461, // CANNOT_SET_TIMER_PERIOD
+    463, // CANNOT_FCNTL
+    466, // INSECURE_PATH
+    468, // CANNOT_PTHREAD_ATTR
+    481, // PATH_ACCESS_DENIED
+    502, // CANNOT_SIGQUEUE
+    504, // FILE_ALREADY_EXISTS
+    521, // ATOMIC_RENAME_FAIL
+    531, // CANNOT_FSTAT
+    555, // ROCKSDB_ERROR
+    566, // CANNOT_RMDIR
+    573, // EPOLL_ERROR
+    586, // CANNOT_CREATE_FILE
+    590, // CANNOT_SYSCONF
+    592, // DATA_ENCRYPTION_ERROR
+    615, // CANNOT_ADVISE
+    625, // IO_SETUP_ERROR
+    631, // UNKNOWN_FILE_SIZE
+    635, // CANNOT_POLL
+    641, // CANNOT_APPEND_TO_FILE
+    661, // CANNOT_SEND_SIGNAL
+    662, // FS_METADATA_ERROR
+    678, // IO_URING_INIT_FAILED
+    679, // IO_URING_SUBMIT_ERROR
+    757, // CANNOT_GET_THREAD_PRIORITY
+    // Compressed bytes damaged on the disk or in transit, never a value.
+    40,  // CHECKSUM_DOESNT_MATCH
+    246, // CORRUPTED_DATA
+    270, // CANNOT_COMPRESS
+    271, // CANNOT_DECOMPRESS
+    354, // ZLIB_INFLATE_FAILED
+    355, // ZLIB_DEFLATE_FAILED
+    448, // BROTLI_READ_FAILED
+    449, // BROTLI_WRITE_FAILED
+    553, // LZMA_STREAM_ENCODER_FAILED
+    554, // LZMA_STREAM_DECODER_FAILED
+    560, // ZSTD_ENCODER_FAILED
+    561, // ZSTD_DECODER_FAILED
+    594, // BZIP2_STREAM_DECODER_FAILED
+    595, // BZIP2_STREAM_ENCODER_FAILED
+    617, // LZ4_ENCODER_FAILED
+    618, // LZ4_DECODER_FAILED
+    638, // SNAPPY_UNCOMPRESS_FAILED
+    639, // SNAPPY_COMPRESS_FAILED
+    // A part, a replica or a Distributed table's shard.
+    91,   // SIZES_OF_MARKS_FILES_ARE_INCONSISTENT
+    218,  // TABLE_IS_DROPPED
+    221,  // NO_SUCH_INTERSERVER_IO_ENDPOINT
+    224,  // REPLICA_IS_ALREADY_ACTIVE
+    226,  // NO_FILE_IN_DATA_PART
+    227,  // UNEXPECTED_FILE_IN_DATA_PART
+    228,  // BAD_SIZE_OF_FILE_IN_DATA_PART
+    230,  // NOT_FOUND_EXPECTED_DATA_PART
+    231,  // TOO_MANY_UNEXPECTED_DATA_PARTS
+    232,  // NO_SUCH_DATA_PART
+    234,  // NO_REPLICA_HAS_PART
+    235,  // DUPLICATE_DATA_PART
+    251,  // NO_SUCH_REPLICA
+    255,  // TOO_MANY_RETRIES_TO_FETCH_PARTS
+    265,  // NO_AVAILABLE_REPLICA
+    266,  // MISMATCH_REPLICAS_DATA_SOURCES
+    297,  // SHARD_HAS_NO_CONNECTIONS
+    308,  // UNEXPECTED_NODE_IN_ZOOKEEPER
+    341,  // UNFINISHED
+    342,  // METADATA_MISMATCH
+    345,  // TABLE_DIFFERS_TOO_MUCH
+    371,  // INCONSISTENT_CLUSTER_DEFINITION
+    415,  // ALL_REPLICAS_LOST
+    519,  // NO_REMOTE_SHARD_AVAILABLE
+    564,  // INTERSERVER_SCHEME_DOESNT_MATCH
+    567,  // DUPLICATED_PART_UUIDS
+    568,  // RAFT_ERROR
+    571,  // DATABASE_REPLICATION_FAILED
+    587,  // CONCURRENT_ACCESS_NOT_SUPPORTED
+    588,  // DISTRIBUTED_BROKEN_BATCH_INFO
+    589,  // DISTRIBUTED_BROKEN_BATCH_FILES
+    593,  // ZERO_COPY_REPLICATION_ERROR
+    650,  // SERIALIZATION_ERROR
+    692,  // TOO_MANY_MUTATIONS
+    701,  // CLUSTER_DOESNT_EXIST
+    709,  // CANNOT_GET_REPLICATED_DATABASE_SNAPSHOT
+    713,  // BROKEN_PROJECTION
+    714,  // UNEXPECTED_CLUSTER
+    740,  // POTENTIALLY_BROKEN_DATA_PART
+    741,  // TABLE_UUID_MISMATCH
+    774,  // TABLE_IS_PERMANENTLY_READ_ONLY
+    775,  // STATELESS_WORKER_DISCOVERY_ERROR
+    780,  // SW_SERVER_NO_WORKERS_AVAILABLE
+    1010, // UNIQUE_KEY_DENSE_INDEX_UNREADABLE
+    1014, // TRANSACTION_ROLLBACK_PARTIAL_FAILURE
+    // The network, a session, or a peer server that answered badly.
+    86,   // RECEIVED_ERROR_FROM_REMOTE_IO_SERVER
+    99,   // UNKNOWN_PACKET_FROM_CLIENT
+    100,  // UNKNOWN_PACKET_FROM_SERVER
+    101,  // UNEXPECTED_PACKET_FROM_CLIENT
+    102,  // UNEXPECTED_PACKET_FROM_SERVER
+    113,  // THERE_IS_NO_SESSION
+    216,  // QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING
+    217,  // CLIENT_HAS_CONNECTED_TO_WRONG_PORT
+    295,  // RECEIVED_EMPTY_DATA
+    372,  // SESSION_NOT_FOUND
+    373,  // SESSION_IS_LOCKED
+    410,  // EXTERNAL_SERVER_IS_NOT_RESPONDING
+    483,  // TOO_MANY_REDIRECTS
+    530,  // CANNOT_CONNECT_RABBITMQ
+    614,  // POSTGRESQL_CONNECTION_FAILURE
+    665,  // CANNOT_CONNECT_NATS
+    706,  // LIBSSH_ERROR
+    751,  // ARROWFLIGHT_CONNECTION_FAILURE
+    902,  // PROTOCOL_VERSION_MISMATCH
+    1003, // SSH_EXCEPTION
+    // Object storage and its caches. S3_ERROR and AZURE_BLOB_STORAGE_ERROR also
+    // cover a rejected credential.
     499,  // S3_ERROR
     500,  // AZURE_BLOB_STORAGE_ERROR
-    1000, // POCO_EXCEPTION -- any Poco library error the server did not wrap
+    629,  // HTTP_RANGE_NOT_SATISFIABLE
+    660,  // HDFS_ERROR
+    693,  // AWS_ERROR
+    707,  // GCP_ERROR
+    711,  // FILECACHE_ACCESS_DENIED
+    736,  // DATALAKE_DATABASE_ERROR
+    737,  // GOOGLE_CLOUD_ERROR
+    747,  // FILECACHE_CANNOT_WRITE_THROUGH_CACHE_WITH_CONCURRENT_READS
+    771,  // CACHE_CANNOT_WRITE_TO_CACHE_DISK
+    900,  // DISTRIBUTED_CACHE_ERROR
+    901,  // CANNOT_USE_DISTRIBUTED_CACHE
+    903,  // DISTRIBUTED_CACHE_REGISTRY_SHUTDOWN
+    905,  // DISTRIBUTED_CACHE_SERVER_IN_BACKOFF
+    1008, // TEMPORARY_DATA_NOT_IN_CACHE
+    1009, // S3_OBJECT_CHANGED_DURING_READ
+    1015, // FILE_CHANGED_DURING_READ
+    1021, // AZURE_OBJECT_CHANGED_DURING_READ
+    // A quota or a workload limit.
+    199, // UNKNOWN_QUOTA
+    496, // QUOTA_REQUIRES_CLIENT_KEY
+    674, // RESOURCE_NOT_FOUND
+    776, // RESOURCE_LIMIT_EXCEEDED
+    777, // MEMORY_RESERVATION_KILLED
+    778, // MEMORY_RESERVATION_FAILED
+    // A dictionary or an external store a materialized view or a default reads.
+    156, // DICTIONARIES_WAS_NOT_LOADED
+    281, // DICTIONARY_IS_EMPTY
+    293, // MONGODB_CANNOT_AUTHENTICATE
+    391, // EXTERNAL_LIBRARY_ERROR
+    484, // INTERNAL_REDIS_ERROR
+    510, // CACHE_DICTIONARY_UPDATE_FAIL
+    528, // CASSANDRA_INTERNAL_ERROR
+    634, // MONGODB_ERROR
     // An operator fix: true of every row, and the same rows land once fixed.
     60,  // UNKNOWN_TABLE
     81,  // UNKNOWN_DATABASE
+    115, // UNKNOWN_SETTING
+    137, // UNKNOWN_ELEMENT_IN_CONFIG
+    138, // EXCESSIVE_ELEMENT_IN_CONFIG
+    139, // NO_ELEMENTS_IN_CONFIG
     164, // READONLY
+    180, // THERE_IS_NO_PROFILE
     192, // UNKNOWN_USER
     193, // WRONG_PASSWORD
     194, // REQUIRED_PASSWORD
     195, // IP_ADDRESS_NOT_ALLOWED
     291, // DATABASE_ACCESS_DENIED
+    318, // INVALID_CONFIG_PARAMETER
+    344, // SUPPORT_IS_DISABLED
+    347, // CANNOT_LOAD_CONFIG
+    392, // QUERY_IS_PROHIBITED
+    452, // SETTING_CONSTRAINT_VIOLATION
+    471, // INVALID_SETTING_VALUE
+    472, // READONLY_SETTING
+    478, // UNKNOWN_POLICY
+    479, // UNKNOWN_DISK
+    482, // DICTIONARY_ACCESS_DENIED
+    492, // ACCESS_ENTITY_NOT_FOUND
+    495, // ACCESS_STORAGE_READONLY
     497, // ACCESS_DENIED
+    511, // UNKNOWN_ROLE
+    512, // SET_NON_GRANTED_ROLE
     516, // AUTHENTICATION_FAILED
+    523, // UNKNOWN_ROW_POLICY
+    525, // INCORRECT_DISK_INDEX
+    532, // LDAP_ERROR
+    548, // UNKNOWN_VOLUME
+    576, // KERBEROS_ERROR
+    581, // TOO_LARGE_DISTRIBUTED_DEPTH
+    620, // QUERY_NOT_ALLOWED
+    669, // NAMED_COLLECTION_DOESNT_EXIST
     673, // RESOURCE_ACCESS_DENIED
+    702, // CLIENT_INFO_DOES_NOT_MATCH
+    720, // USER_EXPIRED
+    759, // LICENSING_EXCEPTION
+    763, // SESSION_REFUSED
+    764, // DEDUPLICATION_IS_NOT_POSSIBLE
+    767, // REQUIRED_SECOND_FACTOR
 ];
 
 /// `UNKNOWN_TABLE` and `UNKNOWN_DATABASE`: the server has no such table.
@@ -684,19 +928,42 @@ mod tests {
             279, 285, 286, 289, 290, 319, 364, 369, 384, 416, 439, 473, 529, 574, 659, 700, 733,
             738, 745, 749, 762, 904, 999,
         ];
-        for &retry in driver.iter().chain(RETRY_CODES) {
+        for &retry in &driver {
             assert!(
                 is_retry_code(retry),
                 "code {retry} was refused as the rows'"
             );
         }
-        // CANNOT_CONVERT_TYPE, CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN,
-        // UNKNOWN_ELEMENT_OF_ENUM, INCORRECT_DATA, VIOLATED_CONSTRAINT, a drift
-        // code and one no release has used: each refuses the rows.
-        for refused in [70, 349, 691, 117, 469, 16, 12_345] {
+        // A value, the batch's size or a function in a view raises each of the
+        // first two lines, a table that changed the third, and 12345 is unused.
+        for refused in [
+            6, 26, 27, 33, 36, 38, 41, 69, 70, 72, 117, 128, 131, 153, 306, 321, 349, 376, 395,
+            407, 454, 467, 469, 632, 675, 676, 691, 754, 770, 39, 158, 307, 396, 565, //
+            7, 8, 16, 47, 53, 12_345,
+        ] {
             assert!(
                 !is_retry_code(refused),
                 "code {refused} would retry for ever"
+            );
+        }
+    }
+
+    #[test]
+    fn each_listed_code_holds_the_batch_on_both_formats() {
+        // Worded like a payload fault, so only the code can keep the rows.
+        let message = "Cannot parse input: incorrect data";
+        for (at, &code) in RETRY_CODES.iter().enumerate() {
+            assert!(!RETRY_CODES[..at].contains(&code), "code {code} is twice");
+            let row_binary = format!(
+                "RowBinary insert: {}",
+                error_text(&server_exception(code, message))
+            );
+            assert_eq!(server_code(&row_binary), Some(code));
+            assert!(retries(code, &row_binary), "code {code} on RowBinary");
+            assert_eq!(
+                classify_json_insert_error(&server_exception(code, message)),
+                ErrorCategory::Transient,
+                "code {code} on JSONEachRow"
             );
         }
     }
@@ -714,13 +981,9 @@ mod tests {
     }
 
     #[test_case::test_case(198 ; "dns_error")]
-    #[test_case::test_case(204 ; "cannot_fsync")]
     #[test_case::test_case(416 ; "replica_status_changed")]
-    #[test_case::test_case(499 ; "s3_error")]
-    #[test_case::test_case(500 ; "azure_blob_storage_error")]
     #[test_case::test_case(529 ; "not_a_leader")]
     #[test_case::test_case(733 ; "table_is_being_restarted")]
-    #[test_case::test_case(1000 ; "poco_exception")]
     fn a_cluster_network_or_storage_fault_holds_the_batch_on_both_paths(code: i32) {
         // Worded like a payload fault, so only the code can keep the rows.
         let message = "Cannot parse input: incorrect data";

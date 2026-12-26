@@ -1573,11 +1573,13 @@
           "default": 100000.0
         },
         "saturation_buffer_depth": {
+          "description": "Rows buffered at a flush tick that count in full.",
           "type": "number",
           "format": "double",
           "default": 10000.0
         },
         "saturation_insert_latency": {
+          "description": "Seconds the last insert took that count in full. It reads 0 after a minute\nwith no insert.",
           "type": "number",
           "format": "double",
           "default": 5.0

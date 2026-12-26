@@ -228,26 +228,29 @@ const LOCAL_ENCODE: &str = "RowBinary encode: ";
 /// How a `JSONEachRow` row this loader could not serialise is reported.
 const LOCAL_SERIALISE: &str = "JSON serialisation error: ";
 
-/// Whether `err` is the server's own refusal, carrying its error code, rather
-/// than a fault on the connection or one the loader raised before sending.
-fn answered_by_server(err: &crate::Error) -> bool {
+/// The error code of the server's own refusal, or `None` for a fault on the
+/// connection and one the loader raised before sending.
+fn refusal_code(err: &crate::Error) -> Option<i32> {
     match err {
-        crate::Error::ClickHouse(message) | crate::Error::ClickHousePermanent(message) => {
-            !message.starts_with(LOCAL_ENCODE)
-                && !message.starts_with(LOCAL_SERIALISE)
-                && server_code(message).is_some()
+        crate::Error::ClickHouse(message) | crate::Error::ClickHousePermanent(message)
+            if !message.starts_with(LOCAL_ENCODE) && !message.starts_with(LOCAL_SERIALISE) =>
+        {
+            server_code(message)
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// Whether `err` carries the server's own error code.
+fn answered_by_server(err: &crate::Error) -> bool {
+    refusal_code(err).is_some()
 }
 
 /// Whether `err` is `ClickHouse` answering that the table does not exist.
 fn names_missing_table(err: &crate::Error) -> bool {
     match err {
         crate::Error::ClickHouse(message) => {
-            message.starts_with(NO_TABLE)
-                || (answered_by_server(err)
-                    && server_code(message).is_some_and(is_missing_table_code))
+            message.starts_with(NO_TABLE) || refusal_code(err).is_some_and(is_missing_table_code)
         }
         _ => false,
     }
@@ -284,6 +287,8 @@ pub struct FailedRow {
     pub row_index: usize,
     /// Kafka offset for this row (if available)
     pub offset: Option<KafkaOffset>,
+    /// The server's code, where `ClickHouse` rather than the encoder refused it.
+    pub code: Option<i32>,
     /// Error message
     pub reason: String,
     /// The promoted row, serialised, for the DLQ to carry when the batch's
@@ -1058,6 +1063,7 @@ impl Inserter {
                         .map(|i| FailedRow {
                             row_index: i,
                             offset: offsets.get(i).cloned(),
+                            code: refusal_code(&e),
                             reason: reason.clone(),
                             row_json: rejected_row_bytes(raw_payloads.get(i), rows.get(i)),
                         })
@@ -1143,6 +1149,7 @@ impl Inserter {
                     out.failed.push(FailedRow {
                         row_index: start_index + i,
                         offset: offsets.get(i).cloned(),
+                        code: None,
                         reason: "Max salvage depth exceeded".to_string(),
                         row_json: rejected_row_bytes(raw_payloads.get(i), rows.get(i)),
                     });
@@ -1162,6 +1169,7 @@ impl Inserter {
                             out.failed.push(FailedRow {
                                 row_index: start_index,
                                 offset: offsets.first().cloned(),
+                                code: refusal_code(&e),
                                 reason: e.to_string(),
                                 row_json: rejected_row_bytes(raw_payloads.first(), rows.first()),
                             });
@@ -1364,12 +1372,14 @@ mod tests {
             FailedRow {
                 row_index: 5,
                 offset: None,
+                code: None,
                 reason: "Schema mismatch".to_string(),
                 row_json: None,
             },
             FailedRow {
                 row_index: 10,
                 offset: None,
+                code: None,
                 reason: "Invalid data".to_string(),
                 row_json: None,
             },
@@ -1994,6 +2004,7 @@ mod tests {
             .map(|i| FailedRow {
                 row_index: i,
                 offset: None,
+                code: None,
                 reason: format!("Error at row {i}"),
                 row_json: None,
             })
@@ -2020,6 +2031,7 @@ mod tests {
         let row = FailedRow {
             row_index: 7,
             offset: Some(offset.clone()),
+            code: None,
             reason: "Type mismatch".to_string(),
             row_json: None,
         };
@@ -2036,6 +2048,7 @@ mod tests {
         let row = FailedRow {
             row_index: 0,
             offset: None,
+            code: None,
             reason: "No offset (manual insert path)".to_string(),
             row_json: None,
         };
@@ -2082,6 +2095,7 @@ mod tests {
         let row = FailedRow {
             row_index: 1,
             offset: None,
+            code: None,
             reason: "Erreur: données invalides 世界 🚫".to_string(),
             row_json: None,
         };

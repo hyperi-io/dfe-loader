@@ -1167,7 +1167,10 @@ pub struct ScalingConfig {
     pub weight_errors: f64,
     // Component saturation points
     pub saturation_kafka_lag: f64,
+    /// Rows buffered at a flush tick that count in full.
     pub saturation_buffer_depth: f64,
+    /// Seconds the last insert took that count in full. It reads 0 after a minute
+    /// with no insert.
     pub saturation_insert_latency: f64,
     /// Failed inserts in the last minute that count in full.
     pub saturation_errors: f64,

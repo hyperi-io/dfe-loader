@@ -11,7 +11,7 @@
 //! Accumulates rows as `Map<String, Value>` per table, then flushes via
 //! `JSONEachRow` HTTP inserts to `ClickHouse`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -92,8 +92,10 @@ pub struct Orchestrator {
     /// insert outcomes. Set when a whole flush cycle fails with zero successful
     /// inserts (sink unreachable); cleared the moment any insert succeeds.
     sink_circuit_open: bool,
-    /// When each failed insert of the last [`ERROR_WINDOW`] failed, oldest first.
+    /// When each failed insert of the last [`SIGNAL_WINDOW`] failed, oldest first.
     recent_errors: VecDeque<tokio::time::Instant>,
+    /// When the last insert cycle ended, and the seconds it took.
+    last_insert: Option<(tokio::time::Instant, f64)>,
     /// Batches a failed insert handed back, and dead letters the DLQ did not
     /// take. On a transport with no re-delivery intake stays paused while any
     /// are held, and on Kafka each keeps the commit below it until it lands.
@@ -198,6 +200,7 @@ impl Orchestrator {
             batch_engine: None,
             sink_circuit_open: false,
             recent_errors: VecDeque::new(),
+            last_insert: None,
             received: Vec::new(),
             waiting: Vec::new(),
             dead_letters: Vec::new(),
@@ -748,8 +751,8 @@ impl Orchestrator {
                         }
                     }
 
-                    // An idle loader has no flush to age its errors out.
-                    self.feed_error_pressure();
+                    // Read ahead of this tick's flush, and on an idle loader too.
+                    self.feed_load_signals(buffer_manager.stats().pending_rows);
 
                     // Push the per-pod Kafka inbound scaling signal into the
                     // ScalingPressure engine served to KEDA at /scaling/pressure. assigned_lag() sums lag over
@@ -1239,11 +1242,6 @@ impl Orchestrator {
                                 m.update_pool_stats(inserter.pool_stats());
                             }
 
-                            // Update scaling pressure components
-                            if let Some(ref scaling) = self.scaling {
-                                scaling.set_component("buffer_depth", buf_stats.pending_rows as f64);
-                            }
-
                             // Ask for the tables newly buffered, then once for each table
                             // the three caches lack.
                             {
@@ -1486,10 +1484,7 @@ impl Orchestrator {
             m.set_inserter_inflight(0);
         }
 
-        // Update scaling pressure with insert latency
-        if let Some(ref scaling) = self.scaling {
-            scaling.set_component("insert_latency", latency);
-        }
+        self.last_insert = Some((tokio::time::Instant::now(), latency));
 
         // Track per-cycle insert outcomes to derive the ClickHouse sink
         // circuit-open scaling gate (sink dead == whole cycle failed).
@@ -1621,6 +1616,7 @@ impl Orchestrator {
                         table = %table,
                         inserted = result.inserted,
                         rejected = result.failed.len(),
+                        codes = ?result.failed.iter().filter_map(|r| r.code).collect::<BTreeSet<_>>(),
                         "Rows permanently rejected, routing them to the DLQ."
                     );
                     let unplaceable =
@@ -1672,7 +1668,6 @@ impl Orchestrator {
         if let Some(ref scaling) = self.scaling {
             scaling.set_circuit_open(self.sink_circuit_open);
         }
-        self.feed_error_pressure();
 
         self.unsettled.rearm();
         self.stats.batches_flushed += batch_count as u64;
@@ -1689,17 +1684,25 @@ impl Orchestrator {
         }
     }
 
-    /// Set the `errors` scaling signal to the failed inserts of the last
-    /// [`ERROR_WINDOW`], so a loader that has recovered stops asking for pods.
-    fn feed_error_pressure(&mut self) {
+    /// Set the scaling signals that describe the loader's own load: the rows
+    /// buffered now, the last insert's latency, and the failed inserts of the
+    /// last [`SIGNAL_WINDOW`]. A latency older than that reads 0, so an idle or
+    /// recovered loader stops asking for pods.
+    fn feed_load_signals(&mut self, buffered_rows: usize) {
         while self
             .recent_errors
             .front()
-            .is_some_and(|at| at.elapsed() >= ERROR_WINDOW)
+            .is_some_and(|at| at.elapsed() >= SIGNAL_WINDOW)
         {
             self.recent_errors.pop_front();
         }
         if let Some(ref scaling) = self.scaling {
+            let latency = self
+                .last_insert
+                .filter(|(at, _)| at.elapsed() < SIGNAL_WINDOW)
+                .map_or(0.0, |(_, seconds)| seconds);
+            scaling.set_component("buffer_depth", buffered_rows as f64);
+            scaling.set_component("insert_latency", latency);
             scaling.set_component("errors", self.recent_errors.len() as f64);
         }
     }
@@ -2905,10 +2908,10 @@ fn not_read(mut tables: Vec<String>, read: &VecDeque<TableResolutionResult>) -> 
     tables
 }
 
-/// How far back the `errors` scaling signal counts. Four of the contract's 15 s
-/// KEDA polls, and a batch held for retry fails up to 12 times in it, so
-/// `saturation_errors` is about 8 batches failing throughout.
-const ERROR_WINDOW: Duration = Duration::from_mins(1);
+/// How far back the `errors` and `insert_latency` scaling signals look. Four of
+/// the contract's 15 s KEDA polls, and a batch held for retry fails up to 12
+/// times in it, so `saturation_errors` is about 8 batches failing throughout.
+const SIGNAL_WINDOW: Duration = Duration::from_mins(1);
 
 /// How long the start, or a reload, waits on the listed tables' columns before
 /// receiving without them.
@@ -3731,8 +3734,8 @@ fn note_permanent_rejects(metrics: &Option<Metrics>, table: &str, failed: &[Fail
         return;
     };
     if let Some(m) = metrics {
-        for _ in failed {
-            m.record_permanent_reject(table);
+        for row in failed {
+            m.record_permanent_reject(table, row.code);
         }
     }
     let summary = format!(
@@ -4515,7 +4518,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_errors_signal_counts_the_last_minute_and_falls_back_to_zero() {
+    async fn the_load_signals_fall_back_to_zero_on_a_recovered_loader() {
         let config = Config::default();
         let scaling = Arc::new(ScalingPressure::new(
             scalo::scaling::ScalingPressureConfig::default(),
@@ -4523,16 +4526,17 @@ mod tests {
         ));
         let mut orchestrator = Orchestrator::new(config).with_scaling(Arc::clone(&scaling));
 
-        // Each step: seconds since the last, inserts failing then, the count read.
-        for (step, (wait, failed, counted)) in [
-            (0, 0, 0.0),
-            (0, 3, 3.0),
-            (30, 2, 5.0),
-            (29, 0, 5.0),
-            (1, 0, 2.0),
-            (30, 0, 0.0),
-            (600, 1, 1.0),
-            (60, 0, 0.0),
+        // Each step: seconds since the last, inserts failing then, the seconds an
+        // insert took, rows buffered, and the depth, latency and errors read.
+        for (step, (wait, failed, took, rows, read)) in [
+            (0, 0, None, 0, [0.0, 0.0, 0.0]),
+            (0, 3, Some(2.0), 40, [40.0, 2.0, 3.0]),
+            (30, 2, None, 7, [7.0, 2.0, 5.0]),
+            (29, 0, None, 0, [0.0, 2.0, 5.0]),
+            (1, 0, None, 0, [0.0, 0.0, 2.0]),
+            (30, 0, Some(0.5), 0, [0.0, 0.5, 0.0]),
+            (600, 1, None, 0, [0.0, 0.0, 1.0]),
+            (60, 0, None, 0, [0.0, 0.0, 0.0]),
         ]
         .into_iter()
         .enumerate()
@@ -4541,14 +4545,18 @@ mod tests {
             for _ in 0..failed {
                 orchestrator.note_insert_error();
             }
-            orchestrator.feed_error_pressure();
-            let errors = scaling
-                .snapshot()
-                .components
-                .into_iter()
-                .find(|c| c.name == "errors")
-                .expect("the errors component is registered");
-            assert_eq!(errors.raw_value, counted, "step {step}");
+            if let Some(seconds) = took {
+                orchestrator.last_insert = Some((tokio::time::Instant::now(), seconds));
+            }
+            orchestrator.feed_load_signals(rows);
+            let components = scaling.snapshot().components;
+            let signals = ["buffer_depth", "insert_latency", "errors"].map(|name| {
+                components
+                    .iter()
+                    .find(|c| c.name == name)
+                    .map_or(f64::NAN, |c| c.raw_value)
+            });
+            assert_eq!(signals, read, "step {step}");
         }
         assert_eq!(scaling.calculate(), 0.0, "a recovered loader asks for pods");
         assert_eq!(orchestrator.stats.errors, 6, "the total still counts each");
@@ -4970,6 +4978,7 @@ mod tests {
                     offset: 10 + i as i64,
                     token: None,
                 }),
+                code: None,
                 reason: reason.to_string(),
                 row_json: None,
             })
@@ -5118,6 +5127,7 @@ mod tests {
                 token: Some(rejected.clone()),
                 ..offset("dfe-events", 3, 70)
             }),
+            code: None,
             reason: "code 117".to_string(),
             row_json: None,
         };
@@ -5525,6 +5535,7 @@ mod tests {
                 offset: 77,
                 token: None,
             }),
+            code: None,
             reason: "RowBinary encode: encoding error for column 'source_ip': invalid IP address"
                 .to_string(),
             row_json: None,
@@ -5580,6 +5591,7 @@ mod tests {
         let failed = vec![FailedRow {
             row_index: 0,
             offset: Some(offset("dfe-events", 0, 10)),
+            code: None,
             reason: "code 117".to_string(),
             row_json: Some(br#"{"_raw":"{\"user\":\"kaz\"}"}"#.to_vec()),
         }];
@@ -5614,6 +5626,7 @@ mod tests {
         let failed = FailedRow {
             row_index: 0,
             offset: None,
+            code: None,
             reason: "code 117".to_string(),
             row_json: Some(row_bytes.clone()),
         };
@@ -5631,6 +5644,7 @@ mod tests {
         let nothing = FailedRow {
             row_index: 0,
             offset: None,
+            code: None,
             reason: "code 117".to_string(),
             row_json: None,
         };
@@ -6181,6 +6195,7 @@ mod tests {
             .map(|row_index| FailedRow {
                 row_index,
                 offset: None,
+                code: None,
                 reason: "code 469".to_string(),
                 row_json: None,
             })
@@ -6188,6 +6203,7 @@ mod tests {
         failed.push(FailedRow {
             row_index: 0,
             offset: Some(offset("other", 2, 5)),
+            code: None,
             reason: "code 469".to_string(),
             row_json: None,
         });
@@ -6219,6 +6235,7 @@ mod tests {
             .map(|row_index| FailedRow {
                 row_index,
                 offset: None,
+                code: None,
                 reason: "code 117".to_string(),
                 row_json: None,
             })

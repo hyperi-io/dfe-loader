@@ -39,7 +39,9 @@ use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use scalo::dlq::DlqEntry;
 use scalo::memory::UsageSource;
 use scalo::metrics::MetricsManager;
-use scalo::{MemoryGuard, MemoryGuardConfig, SelfRegulationConfig};
+use scalo::{
+    MemoryGuard, MemoryGuardConfig, ScalingPressure, ScalingPressureConfig, SelfRegulationConfig,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -1101,6 +1103,98 @@ async fn dead_letters_with_no_table_leave_the_other_tables_landing() {
     assert!(
         (1.0..=100.0).contains(&dropped),
         "{dropped} dead letters over the cap were counted dropped"
+    );
+}
+
+/// The scaling signals the loader's own load drives.
+const LOAD_SIGNALS: [&str; 3] = ["buffer_depth", "insert_latency", "errors"];
+
+/// What `scaling` last read for each of [`LOAD_SIGNALS`].
+fn load_signals(scaling: &ScalingPressure) -> [f64; 3] {
+    let components = scaling.snapshot().components;
+    LOAD_SIGNALS.map(|name| {
+        components
+            .iter()
+            .find(|c| c.name == name)
+            .map_or(f64::NAN, |c| c.raw_value)
+    })
+}
+
+/// The pressure KEDA reads rises with batches and failed inserts, and is back at
+/// 0 once the loader has been idle for the signals' minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scaling_pressure_of_an_idle_loader_falls_back_to_its_floor() {
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let proxy = OutageProxy::start(clickhouse.clone()).await;
+    let table = unique_table_name("kafka_idle_pressure");
+    create_id_table(&direct, &table, "").await;
+    let topic = format!("idle-{table}");
+    let group = format!("dfe-{table}");
+    ensure_topic(&bootstrap, &topic).await;
+
+    let mut config = kafka_loader(&bootstrap, &topic, &group, proxy.address(), &table);
+    // Rows wait for the age, so a flush tick finds some buffered.
+    config.buffer.flush_rows = 10_000;
+    let scaling = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        config.scaling.components(),
+    ));
+    let metrics = Metrics::new(&MetricsManager::new("loader_idle_pressure_it"));
+    let state = readiness_state(metrics.clone());
+    let orchestrator = governed(config, 1 << 30, metrics).with_scaling(Arc::clone(&scaling));
+    let (shutdown, loader) = start_ready(orchestrator, &state);
+    let producer = make_producer(&bootstrap);
+    wait_for_loader(&producer, &topic, &clickhouse, &table).await;
+
+    // Batches land, then their inserts fail, until each signal has been read up.
+    let mut peak = [0.0_f64; 3];
+    let mut pressure = 0.0_f64;
+    let mut sent = BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    for id in 1.. {
+        let loaded = peak[0] > 0.0 && peak[1] > 0.0 && pressure > 0.0;
+        if loaded {
+            proxy.down();
+        }
+        if (loaded && peak[2] > 0.0) || tokio::time::Instant::now() > deadline {
+            break;
+        }
+        produce(&producer, &topic, &format!(r#"{{"id":{id}}}"#)).await;
+        sent.insert(id);
+        for (peak, now) in peak.iter_mut().zip(load_signals(&scaling)) {
+            *peak = peak.max(now);
+        }
+        pressure = pressure.max(scaling.calculate());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    proxy.up();
+    let landed = wait_landed(&clickhouse, &table, &sent, BUDGET).await;
+
+    let mut idle = (load_signals(&scaling), scaling.calculate());
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    while idle != ([0.0; 3], 0.0) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        idle = (load_signals(&scaling), scaling.calculate());
+    }
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+
+    assert!(
+        peak.iter().all(|&p| p > 0.0) && pressure > 0.0,
+        "{LOAD_SIGNALS:?} peaked at {peak:?} and the pressure at {pressure}"
+    );
+    assert!(landed.is_superset(&sent), "records were lost");
+    assert_eq!(
+        idle,
+        ([0.0; 3], 0.0),
+        "{LOAD_SIGNALS:?} and the pressure of an idle loader"
     );
 }
 

@@ -408,7 +408,7 @@ first 1 KB of any error text, with the full length beside it.
 ## Key metrics
 
 - `rows_inserted_total` and `batches_flushed_total`: what landed.
-- `dfe_loader_permanent_reject_total`, per table: rows ClickHouse refused for good.
+- `dfe_loader_permanent_reject_total`, per table and server code (`none` where the loader couldn't encode the row): rows refused for good.
 - `clickhouse_connected`: 0 once an insert went unanswered.
 - `scaling_circuit_open`: 1 after a cycle in which every insert failed.
 
