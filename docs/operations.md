@@ -83,7 +83,7 @@ With `kafka.acknowledgements.enabled: false` offsets commit at receipt, so the b
 
 ## DLQ
 
-Dead-lettered messages go to the DLQ (Kafka first, file fallback, file only on gRPC). Payloads that are not JSON or fail processing, records with a schema that never arrived within `schema.pending_max_age_secs`, and salvaged bad rows land there with their reason. A routing miss does not: it lands in the default table. A batch logs one line for each reason with a count of its records, and DLQ and consumer errors are debounced, so a burst does not flood.
+Dead-lettered messages go to the DLQ (Kafka first, file fallback, file only on gRPC). Payloads that are not JSON or fail processing, records for a default table ClickHouse has reported missing for `schema.pending_max_age_secs`, and salvaged bad rows land there with their reason. A routing miss does not: it lands in the default table. A batch logs one line for each reason with a count of its records, and DLQ and consumer errors are debounced, so a burst does not flood.
 
 The file DLQ writes under `routing.dlq.file_path` (`/var/spool/dfe/dlq`) with files only the loader's user can read. Nothing caps their total size, and the chart mounts the path as a 1 GiB volume, so files that outgrow it evict the pod and go with it.
 

@@ -16,6 +16,8 @@
 #![cfg(feature = "testcontainers")]
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -32,7 +34,7 @@ use rdkafka::admin::{
 };
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use scalo::dlq::DlqEntry;
 use scalo::memory::UsageSource;
@@ -48,11 +50,11 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use super::grpc_outage::{
     SIGXFSZ, STOPPED, clickhouse_address, counter_value, dead_lettered_ids, dead_letters,
-    file_size_soft_limit, free_port, query_client, readiness_state, set_file_size_soft_limit,
-    start_ready, too_deep_record, wait_dead_lettered, wait_landed, wait_metric, watch_readiness,
-    with_file_dlq,
+    file_size_soft_limit, free_port, landed_ids, query_client, readiness_state,
+    set_file_size_soft_limit, start_ready, too_deep_record, wait_dead_lettered, wait_landed,
+    wait_metric, watch_readiness, with_file_dlq,
 };
-use super::kafka_rebalance::EventCount;
+use super::kafka_rebalance::{EventCount, PARTITIONS, create_topic};
 use super::kafka_transport_e2e::{ensure_topic, make_producer, wait_for_broker};
 use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::TestInfrastructure;
@@ -593,9 +595,53 @@ const BURST: u64 = 300;
 /// start, so no wait on a read.
 const NO_WAIT: Duration = Duration::from_secs(30);
 
-/// How long reads stay refused under a burst for an unread table: several flush
-/// cycles, and inside `pending_max_age_secs`.
+/// How long reads stay refused under a burst for an unread table: several times
+/// [`UNREAD_AGE_SECS`].
 const UNREAD: Duration = Duration::from_secs(10);
+
+/// The `pending_max_age_secs` a burst for an unread table waits past.
+const UNREAD_AGE_SECS: u64 = 3;
+
+/// Records in one message for an unread table: several slices at
+/// [`SMALL_GUARD_BYTES`].
+const IN_ONE_MESSAGE: u64 = 8_000;
+
+/// A memory guard small enough to parse a message in several slices.
+const SMALL_GUARD_BYTES: u64 = 16 << 20;
+
+/// Fill `config`'s pending-schema buffer with few records, and age them soon.
+fn hold_early(config: &mut Config) {
+    config.clickhouse.insert_format = InsertFormat::JsonEachRow;
+    config.schema.pending_max_per_table = 50;
+    config.schema.pending_max_total = 100;
+    config.schema.pending_max_age_secs = UNREAD_AGE_SECS;
+}
+
+/// `config`'s orchestrator as the binary builds it: the governor's gate is what
+/// stops intake.
+fn governed(config: Config, limit_bytes: u64, metrics: Metrics) -> Orchestrator {
+    let guard = Arc::new(MemoryGuard::with_usage_source(
+        MemoryGuardConfig {
+            limit_bytes,
+            ..Default::default()
+        },
+        UsageSource::Reservations,
+    ));
+    let governor = SelfRegulationConfig::default()
+        .build(Arc::clone(&guard))
+        .expect("self-regulation is on by default");
+    Orchestrator::with_metrics(config, metrics)
+        .with_memory_guard(guard)
+        .with_governor(Some(governor))
+}
+
+/// A record for each of `ids`, one a line, `fields` before each id.
+fn records(fields: &str, ids: std::ops::Range<u64>) -> String {
+    ids.fold(String::new(), |mut lines, id| {
+        let _ = writeln!(lines, "{{{fields}\"id\":{id}}}");
+        lines
+    })
+}
 
 /// Tables an engine-written config lists in the listed-burst test.
 const LISTED: usize = 200;
@@ -677,11 +723,14 @@ async fn a_burst_for_a_listed_table_lands_with_no_later_schema_read() {
     );
 }
 
-/// A burst for a table the loader can't read yet, larger than the buffer, waits
-/// on the topic, and the loader says so: once the read answers, every record
-/// lands and none reaches the DLQ.
+/// A burst for a table the loader can't read, larger than the buffer, waits past
+/// `pending_max_age_secs` unparsed, and the loader says so: once a read answers,
+/// every record lands and none reaches the DLQ.
+#[test_case::test_case(1, false ; "one record a message")]
+#[test_case::test_case(IN_ONE_MESSAGE, false ; "every record in one message")]
+#[test_case::test_case(1, true ; "columns read then expired")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands() {
+async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands(each: u64, read_before: bool) {
     let paused = EventCount::of("Pending-schema buffer is full");
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("warn,dfe_loader=info"))
@@ -711,43 +760,40 @@ async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands() {
     let dlq_dir = tempfile::tempdir().expect("DLQ spool directory");
     let mut config = kafka_loader(&bootstrap, &topic, &group, proxy.address(), &landing);
     with_file_dlq(&mut config, dlq_dir.path());
-    config.clickhouse.insert_format = InsertFormat::JsonEachRow;
-    config.schema.pending_max_per_table = 50;
-    config.schema.pending_max_total = 100;
-    // Built as the binary builds it: the governor's gate is what stops intake.
-    let guard = Arc::new(MemoryGuard::with_usage_source(
-        MemoryGuardConfig {
-            limit_bytes: 1 << 30,
-            ..Default::default()
-        },
-        UsageSource::Reservations,
-    ));
-    let governor = SelfRegulationConfig::default()
-        .build(Arc::clone(&guard))
-        .expect("self-regulation is on by default");
+    hold_early(&mut config);
+    if read_before {
+        config.schema.cache_ttl_secs = 1;
+    }
     let manager = MetricsManager::new("loader_unread_it");
     let metrics = Metrics::new(&manager);
     let state = readiness_state(metrics.clone());
-    let orchestrator = Orchestrator::with_metrics(config, metrics)
-        .with_memory_guard(guard)
-        .with_governor(Some(governor));
-    let (shutdown, loader) = start_ready(orchestrator, &state);
+    let limit_bytes = if each == 1 {
+        1 << 30
+    } else {
+        SMALL_GUARD_BYTES
+    };
+    let (shutdown, loader) = start_ready(governed(config, limit_bytes, metrics), &state);
     let producer = make_producer(&bootstrap);
     wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
 
-    proxy.refuse_reads();
-    let burst: BTreeSet<u64> = (1..=BURST).collect();
-    for id in &burst {
-        produce(
-            &producer,
-            &topic,
-            &format!(r#"{{"_source":"{source}","id":{id}}}"#),
-        )
-        .await;
+    let fields = format!(r#""_source":"{source}","#);
+    if read_before {
+        produce(&producer, &topic, &records(&fields, 0..1)).await;
+        let read = wait_landed(&clickhouse, &source, &BTreeSet::from([0]), BUDGET).await;
+        assert!(read.contains(&0), "the table was never read");
     }
-    let until = tokio::time::Instant::now() + UNREAD;
-    let received = received_once_still(&manager, UNREAD).await;
-    tokio::time::sleep_until(until).await;
+
+    proxy.refuse_reads();
+    if read_before {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let total = BURST.max(each);
+    let burst: BTreeSet<u64> = (1..=total).collect();
+    for first in (1..=total).step_by(usize::try_from(each).expect("fits")) {
+        produce(&producer, &topic, &records(&fields, first..first + each)).await;
+    }
+    tokio::time::sleep(UNREAD).await;
+    let parsed = counter_value(&manager, "pending_schema_messages", "");
     let dead_while_unread = dead_lettered_ids(dlq_dir.path());
 
     proxy.allow_reads();
@@ -767,16 +813,162 @@ async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands() {
         "records reached the DLQ for a full buffer: {dead_while_unread:?} {dead_lettered:?}"
     );
     assert!(
-        received <= BURST as f64,
-        "the loader received {received} records, all of the burst, with its buffer full"
+        parsed < total as f64,
+        "the loader parsed {parsed} records, all of the burst, with its buffer full"
     );
     assert!(paused.hits() > 0, "nothing said intake had stopped");
     let lost: Vec<u64> = burst.difference(&landed).copied().collect();
     assert!(
         lost.is_empty(),
-        "{} of {BURST} records never landed: {lost:?}",
+        "{} of {total} records never landed: {lost:?}",
         lost.len()
     );
+}
+
+/// A loader with a burst it can't parse yet stays in its group past
+/// `max.poll.interval.ms`, hands partitions over when another joins, and stops.
+/// The other holds them the same way until a read answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_held_for_an_unread_table_rebalances_and_stops() {
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let proxy = ReadRefusingProxy::start(clickhouse.clone()).await;
+    proxy.refuse_reads();
+
+    let table = unique_table_name("kafka_unread_moved");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{table} (id UInt64) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+    let topic = format!("moved-{table}");
+    let group = format!("dfe-{table}");
+    create_topic(&bootstrap, &topic).await;
+    let producer = make_producer(&bootstrap);
+    let mut total = 0;
+    for partition in 0..PARTITIONS {
+        let payload = records("", total..total + IN_ONE_MESSAGE);
+        producer
+            .send(
+                FutureRecord::<(), str>::to(&topic)
+                    .partition(partition)
+                    .payload(&payload),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap_or_else(|(e, _)| panic!("deliver to {partition}: {e}"));
+        total += IN_ONE_MESSAGE;
+    }
+    let sent: BTreeSet<u64> = (0..total).collect();
+
+    let manager = MetricsManager::new("loader_moved_it");
+    let metrics = Metrics::new(&manager);
+    let start = |dlq: &Path| {
+        let mut config = kafka_loader(&bootstrap, &topic, &group, proxy.address(), &table);
+        with_file_dlq(&mut config, dlq);
+        hold_early(&mut config);
+        for (key, value) in [
+            ("max.poll.interval.ms", "6000"),
+            ("session.timeout.ms", "6000"),
+        ] {
+            config
+                .kafka
+                .librdkafka_overrides
+                .insert(key.to_string(), value.to_string());
+        }
+        let mut orchestrator = governed(config, SMALL_GUARD_BYTES, metrics.clone());
+        let guard = Arc::clone(orchestrator.memory_guard());
+        let shutdown = orchestrator.shutdown_token();
+        let loader = tokio::spawn(async move {
+            if let Err(error) = orchestrator.run().await {
+                tracing::error!(%error, "the loader stopped with an error");
+            }
+        });
+        (guard, shutdown, loader)
+    };
+
+    let first_dlq = tempfile::tempdir().expect("DLQ spool directory");
+    let (guard, stop_first, first) = start(first_dlq.path());
+    wait_holding(&guard).await;
+    let alone = members(&producer, &group).await;
+    tokio::time::sleep(UNREAD).await;
+    let still_alone = members(&producer, &group).await;
+
+    let second_dlq = tempfile::tempdir().expect("DLQ spool directory");
+    let (guard, stop_second, second) = start(second_dlq.path());
+    wait_holding(&guard).await;
+    let both = members(&producer, &group).await;
+
+    stop_first.cancel();
+    let first_stopped = tokio::time::timeout(Duration::from_secs(30), first).await;
+    tokio::time::sleep(UNREAD).await;
+    let left = members(&producer, &group).await;
+    let parsed = counter_value(&manager, "pending_schema_messages", "");
+
+    proxy.allow_reads();
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut placed = BTreeSet::new();
+    while !sent.is_subset(&placed) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        placed = landed_ids(&clickhouse, &table).await;
+        // A clean stop hands what waits on a table's columns to the DLQ.
+        placed.extend(dead_lettered_ids(first_dlq.path()));
+    }
+    stop_second.cancel();
+    let second_stopped = tokio::time::timeout(Duration::from_secs(30), second).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+
+    assert_eq!(alone.len(), 1, "{alone:?}");
+    assert_eq!(
+        alone, still_alone,
+        "the loader left its group and came back"
+    );
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(first_stopped.is_ok(), "the first loader did not stop");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(both.contains(&left[0]), "the second loader left its group");
+    assert!(
+        parsed < IN_ONE_MESSAGE as f64,
+        "the second loader parsed {parsed} records, a whole message, with its buffer full"
+    );
+    let lost = sent.difference(&placed).count();
+    assert_eq!(lost, 0, "records in neither ClickHouse nor the first's DLQ");
+    assert!(second_stopped.is_ok(), "the second loader did not stop");
+}
+
+/// Wait until the loader `guard` counts for holds something it received.
+async fn wait_holding(guard: &MemoryGuard) {
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    while guard.reserved_bytes() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing received within {BUDGET:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The members the broker counts in `group`.
+async fn members(producer: &FutureProducer, group: &str) -> Vec<String> {
+    let (client, group) = (producer.clone(), group.to_string());
+    tokio::task::spawn_blocking(move || {
+        client
+            .client()
+            .fetch_group_list(Some(&group), Duration::from_secs(5))
+            .expect("the group")
+            .groups()
+            .iter()
+            .flat_map(rdkafka::groups::GroupInfo::members)
+            .map(|member| member.id().to_string())
+            .collect()
+    })
+    .await
+    .expect("the group read")
 }
 
 /// Dead letters waiting for a table that was never created: past the default

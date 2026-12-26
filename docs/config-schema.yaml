@@ -1141,7 +1141,9 @@ $defs:
         default: 10000
       pending_max_age_secs:
         description: |-
-          Max age of a pending message before it is routed to DLQ. On gRPC with
+          Max age of a pending message before it is routed to DLQ, counted while
+          `ClickHouse` answers for its table. A message whose table can't be read
+          waits, and a full buffer stops intake. On gRPC with
           `grpc.acknowledgements.enabled` its sender is answered to retry instead.
           Where nothing re-delivers it and no DLQ works, it keeps waiting.
         type: integer

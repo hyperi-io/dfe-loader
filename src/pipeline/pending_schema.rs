@@ -9,6 +9,10 @@
 //! its overflow to the DLQ or admits it and reports itself full, so the caller
 //! stops intake -- see [`OnFull`].
 //!
+//! A read `ClickHouse` never answered says nothing about the table, so a
+//! message ages only while reads get answers -- see
+//! [`PendingSchemaBuffer::hold_unread`].
+//!
 //! `last_requested_at` drives three things: the first-request signal
 //! (`EnqueueOutcome::NeedsResolution`) so the caller kicks off resolution,
 //! periodic re-requests so a table whose resolution failed — e.g. a transient
@@ -91,10 +95,14 @@ struct PendingMsg {
     enqueued_at: Instant,
 }
 
-/// A table's resolution request, and whether any resolution has answered it.
+/// A table's resolution request, and what has come back for it.
 struct Request {
     at: Instant,
+    /// Whether any resolution has finished, a failed one included.
     answered: bool,
+    /// Since when every read has got an answer from `ClickHouse`, `None` while
+    /// the last one failed or none has finished.
+    told_since: Option<Instant>,
 }
 
 pub(crate) struct PendingSchemaBuffer {
@@ -111,6 +119,8 @@ pub(crate) struct PendingSchemaBuffer {
     /// The table dead letters load into, whose messages wait for it even once
     /// it is absent.
     dlq_load: Option<DlqLoadConfig>,
+    /// Whether a message keeps its age while its table can't be read.
+    hold_unread: bool,
 }
 
 impl PendingSchemaBuffer {
@@ -122,7 +132,16 @@ impl PendingSchemaBuffer {
             evicted: VecDeque::new(),
             config,
             dlq_load: None,
+            hold_unread: false,
         }
+    }
+
+    /// Count a message's age only from when reads of its table get answers, so
+    /// no outage ages one out. Off, the age counts from when it was enqueued.
+    #[must_use]
+    pub fn hold_unread(mut self, hold: bool) -> Self {
+        self.hold_unread = hold;
+        self
     }
 
     /// Keep messages for the table `dlq_load` loads into waiting when that
@@ -249,17 +268,20 @@ impl PendingSchemaBuffer {
                 slot.insert(Request {
                     at: Instant::now(),
                     answered: false,
+                    told_since: None,
                 });
                 Ok(EnqueueOutcome::NeedsResolution)
             }
         }
     }
 
-    /// Record that a resolution for `table` has finished, whatever it found,
-    /// so the per-table cap applies to it from here on.
-    pub fn record_answer(&mut self, table: &str) {
+    /// Record that a resolution for `table` finished at `now`, whatever it
+    /// found, so the per-table cap applies to it from here on. `told` is
+    /// whether `ClickHouse` answered the read.
+    pub fn record_answer(&mut self, table: &str, told: bool, now: Instant) {
         if let Some(request) = self.last_requested_at.get_mut(table) {
             request.answered = true;
+            request.told_since = told.then(|| request.told_since.unwrap_or(now));
         }
     }
 
@@ -296,24 +318,36 @@ impl PendingSchemaBuffer {
     }
 
     /// Return messages older than `config.max_age`, plus any global-cap
-    /// evictions queued since the last call. Caller routes them to DLQ.
+    /// evictions queued since the last call. Caller routes them to DLQ. Under
+    /// [`Self::hold_unread`] a table whose reads fail gives up none.
     pub fn expire(&mut self, now: Instant) -> Vec<(KafkaMessage, ExpireReason)> {
         let mut out: Vec<(KafkaMessage, ExpireReason)> = self.evicted.drain(..).collect();
 
         let max_age = self.config.max_age;
         let mut empty_tables = Vec::new();
         for (table, queue) in &mut self.per_table {
+            let told_since = self
+                .last_requested_at
+                .get(table)
+                .and_then(|request| request.told_since);
+            if self.hold_unread && told_since.is_none() {
+                continue;
+            }
             while let Some(front) = queue.front() {
-                let age = now.saturating_duration_since(front.enqueued_at);
-                if age < max_age {
+                let from = match told_since {
+                    Some(since) if self.hold_unread => since.max(front.enqueued_at),
+                    _ => front.enqueued_at,
+                };
+                if now.saturating_duration_since(from) < max_age {
                     break;
                 }
                 let Some(p) = queue.pop_front() else { break };
                 self.total_count -= 1;
+                let waited = now.saturating_duration_since(p.enqueued_at);
                 out.push((
                     p.msg,
                     ExpireReason::AgeExceeded {
-                        age_ms: age.as_millis(),
+                        age_ms: waited.as_millis(),
                         table: p.table,
                     },
                 ));
@@ -629,7 +663,7 @@ mod tests {
             let mut buf = PendingSchemaBuffer::new(small_cfg()); // max_per_table = 3
             buf.enqueue("dfe.t1".into(), make_msg(b"0")).unwrap();
             if answered {
-                buf.record_answer("dfe.t1");
+                buf.record_answer("dfe.t1", true, Instant::now());
             }
             let mut errs = Vec::new();
             for n in 1..sent {
@@ -668,12 +702,53 @@ mod tests {
     #[test]
     fn an_answer_for_a_table_not_held_is_forgotten() {
         let mut buf = PendingSchemaBuffer::new(small_cfg());
-        buf.record_answer("dfe.t1");
+        buf.record_answer("dfe.t1", true, Instant::now());
         for n in 0..5u8 {
             buf.enqueue("dfe.t1".into(), make_msg(&[n]))
                 .expect("an answer before the table was held does not cap it");
         }
         assert_eq!(buf.len_per_table("dfe.t1"), 5);
+    }
+
+    #[test]
+    fn a_message_ages_only_while_clickhouse_answers_for_its_table() {
+        let sec = Duration::from_secs;
+        // (case, when each read finished and whether ClickHouse answered it,
+        // when the age is checked, expired)
+        let cases: [(&str, &[(u64, bool)], u64, usize); 6] = [
+            ("no read has finished", &[], 600, 0),
+            ("every read failed", &[(1, false), (300, false)], 600, 0),
+            ("missing, inside its age", &[(1, true)], 60, 0),
+            ("missing, past its age", &[(1, true), (40, true)], 61, 1),
+            (
+                "an outage before the answer",
+                &[(1, false), (300, true)],
+                359,
+                0,
+            ),
+            (
+                "an outage after the answer",
+                &[(1, true), (50, false)],
+                600,
+                0,
+            ),
+        ];
+        for (case, answers, at, expired) in cases {
+            for (holds, want) in [(true, expired), (false, 1)] {
+                let mut buf = PendingSchemaBuffer::new(PendingSchemaConfig {
+                    max_age: sec(60),
+                    ..small_cfg()
+                })
+                .hold_unread(holds);
+                buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
+                let start = Instant::now();
+                for &(when, told) in answers {
+                    buf.record_answer("dfe.t1", told, start + sec(when));
+                }
+                let got = buf.expire(start + sec(at)).len();
+                assert_eq!(got, want, "{case}, holds={holds}");
+            }
+        }
     }
 
     #[test]
@@ -802,7 +877,7 @@ mod tests {
             })
             .with_dlq_load(&DlqLoadConfig::default());
             buf.enqueue("dfe.dlq".into(), make_msg(b"0")).unwrap();
-            buf.record_answer("dfe.dlq");
+            buf.record_answer("dfe.dlq", true, Instant::now());
             let refused = (1..1000)
                 .filter(|_| buf.enqueue("dfe.dlq".into(), make_msg(b"x")).is_err())
                 .count();

@@ -328,7 +328,7 @@ async fn push_id_arrays(
 }
 
 /// The ids `ClickHouse` holds for `table`, read over its HTTP interface.
-async fn landed_ids(clickhouse: &str, table: &str) -> BTreeSet<u64> {
+pub(super) async fn landed_ids(clickhouse: &str, table: &str) -> BTreeSet<u64> {
     query_ids(
         clickhouse,
         &format!("SELECT DISTINCT id FROM default.{table} FORMAT TabSeparated"),

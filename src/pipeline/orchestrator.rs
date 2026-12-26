@@ -491,7 +491,9 @@ impl Orchestrator {
         let mut pending_schema_buffer = super::pending_schema::PendingSchemaBuffer::new(
             PendingSchemaConfig::from_schema_config(&self.config.schema, on_full),
         )
-        .with_dlq_load(&self.dlq_load);
+        .with_dlq_load(&self.dlq_load)
+        // A waiting sender is told to retry at the age instead.
+        .hold_unread(!self.holds_answers);
 
         // Tables ClickHouse has confirmed absent. The processor re-routes their
         // messages to the default table; a failed fetch never lands here.
@@ -616,7 +618,8 @@ impl Orchestrator {
             let schema_full = on_full == OnFull::Backpressure && pending_schema_buffer.is_full();
             // A drain that re-delivers leaves what has no room to be read again.
             let only_copy = draining && !redelivers;
-            let room = only_copy || self.has_room(&buffer_manager);
+            // Parsing waits with intake while a table's columns are unread.
+            let room = only_copy || (!schema_full && self.has_room(&buffer_manager));
             let slice_next = room && self.has_unparsed();
             if let Some(ref hold) = schema_hold {
                 hold.set(schema_full);
@@ -631,9 +634,7 @@ impl Orchestrator {
             // Everything a draining transport still holds was acknowledged, so
             // it is read even then.
             let intake_open = draining
-                || (room
-                    && !schema_full
-                    && (redelivers || (self.unsettled.is_empty() && !self.has_unparsed())));
+                || (room && (redelivers || (self.unsettled.is_empty() && !self.has_unparsed())));
             let intake = if slice_next {
                 if polls && !draining && last_poll.elapsed() >= SLICE_POLL_GAP {
                     Intake::Receive(1)
@@ -794,7 +795,11 @@ impl Orchestrator {
                 Some(result) = next_resolution(&mut configured, &mut schema_result_rx) => {
                     let table = &result.table;
                     // Any answer, a failure included, starts the table's per-table cap.
-                    pending_schema_buffer.record_answer(table);
+                    pending_schema_buffer.record_answer(
+                        table,
+                        !matches!(result.schema, SchemaResolution::Unavailable),
+                        std::time::Instant::now(),
+                    );
 
                     // A comment or directives read that failed keeps what the
                     // table had, so a transient failure erases nothing.
@@ -907,7 +912,7 @@ impl Orchestrator {
                         }
                         SchemaResolution::Unavailable => {
                             // Keep buffering: the per-tick re-request loop retries
-                            // until ClickHouse answers, or the age cap DLQs.
+                            // until ClickHouse answers.
                             debug!(table = %table, "Schema unresolved, still buffering");
                         }
                     }
@@ -1016,8 +1021,8 @@ impl Orchestrator {
                     // Merge messages whose schema just resolved (re-processed via
                     // the extractor path) ahead of the freshly received batch.
                     // Their memory was counted on first receipt and is NOT
-                    // re-counted. take_ready only runs on a transport Ok, so
-                    // resolved messages are never dropped on a transport error.
+                    // re-counted. A transport error takes them too, so a closed
+                    // transport never leaves the buffer full.
                     let combined: crate::Result<Vec<crate::kafka::KafkaMessage>> = match messages {
                         Ok(fresh) => {
                             if self.commits_at_receipt {
@@ -1051,7 +1056,12 @@ impl Orchestrator {
                                 Ok(Vec::new())
                             }
                         }
-                        Err(e) => Err(e),
+                        Err(e) => {
+                            self.waiting.extend(
+                                pending_schema_buffer.take_ready(&schema_cache, &absent_tables),
+                            );
+                            Err(e)
+                        }
                     };
 
                     match combined {

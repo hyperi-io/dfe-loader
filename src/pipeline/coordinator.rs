@@ -245,7 +245,8 @@ impl BatchCoordinator<'_> {
                         }
                         Ok(EnqueueOutcome::NeedsResolution) => {
                             if self.absent_tables.answered_absent(&table) {
-                                self.pending_schema.record_answer(&table);
+                                let now = std::time::Instant::now();
+                                self.pending_schema.record_answer(&table, true, now);
                             }
                             outcome.pending += 1;
                             outcome.needs_resolution.push(table);
@@ -1151,7 +1152,7 @@ mod tests {
                         &mut pending,
                     )
                     .apply_results(results, &messages);
-                    pending.record_answer("dfe.t1");
+                    pending.record_answer("dfe.t1", false, std::time::Instant::now());
                 }
                 Before::AnsweredAbsent => {
                     let now = std::time::Instant::now();

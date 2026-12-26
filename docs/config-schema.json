@@ -1260,7 +1260,7 @@
           "default": 10000
         },
         "pending_max_age_secs": {
-          "description": "Max age of a pending message before it is routed to DLQ. On gRPC with\n`grpc.acknowledgements.enabled` its sender is answered to retry instead.\nWhere nothing re-delivers it and no DLQ works, it keeps waiting.",
+          "description": "Max age of a pending message before it is routed to DLQ, counted while\n`ClickHouse` answers for its table. A message whose table can't be read\nwaits, and a full buffer stops intake. On gRPC with\n`grpc.acknowledgements.enabled` its sender is answered to retry instead.\nWhere nothing re-delivers it and no DLQ works, it keeps waiting.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,

@@ -129,7 +129,7 @@ flowchart TB
 | The DFE tables | Always | dfe-engine creates them from the dfe-schemas manifest. The loader never runs DDL |
 | GeoIP databases | `geoip.enabled` | MaxMind GeoLite2 or DB-IP files, downloaded at startup or mounted |
 
-A missing GeoIP database leaves enrichment off and never stops the loader. Records for a table ClickHouse reports absent land in the default table. Records for a table with a schema that can't be read wait up to `schema.pending_max_age_secs`, then go to the DLQ, or on gRPC back to their sender to retry.
+A missing GeoIP database leaves enrichment off and never stops the loader. Records for a table ClickHouse reports absent land in the default table. Records for a table whose columns can't be read wait until a read answers, and intake holds once `schema.pending_max_per_table` of them wait. On gRPC their sender is told to retry at `schema.pending_max_age_secs`.
 
 ## Deployment variants
 

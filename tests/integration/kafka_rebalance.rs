@@ -42,7 +42,7 @@ use crate::common::unique_table_name;
 use crate::test_name;
 
 /// Partitions of the topic: enough that a second member takes some.
-const PARTITIONS: i32 = 4;
+pub(super) const PARTITIONS: i32 = 4;
 
 /// Records written to each partition before either loader starts.
 const PER_PARTITION: u64 = 10;
@@ -58,7 +58,7 @@ const BUDGET: Duration = Duration::from_secs(90);
 const SETTLE: Duration = Duration::from_secs(5);
 
 /// Create `topic` with [`PARTITIONS`] partitions.
-async fn create_topic(bootstrap: &str, topic: &str) {
+pub(super) async fn create_topic(bootstrap: &str, topic: &str) {
     let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
         .set("bootstrap.servers", bootstrap)
         .create()
