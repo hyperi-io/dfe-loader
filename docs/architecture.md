@@ -129,7 +129,7 @@ flowchart TB
 | The DFE tables | Always | dfe-engine creates them from the dfe-schemas manifest. The loader never runs DDL |
 | GeoIP databases | `geoip.enabled` | MaxMind GeoLite2 or DB-IP files, downloaded at startup or mounted |
 
-A missing GeoIP database leaves enrichment off and never stops the loader. Records for a table ClickHouse reports absent land in the default table. Records for a table whose columns can't be read wait until a read answers, and intake holds once `schema.pending_max_per_table` of them wait. On gRPC their sender is told to retry at `schema.pending_max_age_secs`.
+A missing GeoIP database leaves enrichment off and never stops the loader. Records for a table ClickHouse reports absent land in the default table. Those for an absent default table, or a table with columns not read yet, wait, and a full buffer holds intake ([routing](pipeline/routing.md#records-that-wait-for-a-table)).
 
 ## Deployment variants
 
@@ -143,7 +143,7 @@ The released chart scales on CPU, with its Kafka lag trigger off, because raw co
 
 **Reliability.** The insert tail degrades rather than stalls. A data error splits the batch down to the bad rows, which go to the DLQ, and the rest land. A failed insert never sends its batch to the DLQ: it holds the batch and its partition's commit, and retries with jittered backoff. A cycle in which every insert failed opens the circuit gate on the scaling signal, since more pods can't help a dead ClickHouse. [operations.md](operations.md#when-inserts-fail) has every case.
 
-**Performance.** Everything on the hot path follows one rule: do the cheap thing per message, and defer the expensive thing to flush. The payload is parsed once and kept as a reference-counted `Bytes`. Only schema columns are promoted, and the payload is spliced in as `_json` only when the batch is serialised. [performance/overview.md](performance/overview.md) has the rest.
+**Performance.** Everything on the hot path follows one rule: do the cheap thing per message, and defer the expensive thing to flush. The payload is parsed once and kept as a reference-counted `Bytes`. Only schema columns are promoted, and the payload is spliced in as `_json` only when the batch is serialised. The rest of the hot path is in [performance/overview.md](performance/overview.md).
 
 **Operations.** `/readyz` stays 503 until ClickHouse accepts the configured user and answers reads of the database's tables and columns. Until then the loader joins no consumer group and opens no gRPC listener, so a pod with a wrong password takes no partitions from the pods that can write. An outage after that doesn't flip readiness, which would pull every loader out of its Service at once. `clickhouse_connected` reports it instead.
 
@@ -157,7 +157,7 @@ The released chart scales on CPU, with its Kafka lag trigger off, because raw co
 
 **A rejection is read by its code, never its words.** A parse rejection echoes the offending row back, so the message text can carry anything. The loader reads the server's exception code and keeps the first 1 KB of any error text.
 
-**The engine owns the schema.** The loader never creates or alters a table. A record for a table that isn't there yet waits for it, so a schema change has one owner.
+**The engine owns the schema.** The loader never creates or alters a table, so a schema change has one owner. Until the engine creates a table, its records land in the default table.
 
 **The payload is stored once.** Under the default `capture_mode: full` a JSON record lands in `_json`, beside the promoted columns, and nowhere else. [pipeline/capture-modes.md](pipeline/capture-modes.md) has the four modes.
 

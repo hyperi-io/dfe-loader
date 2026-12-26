@@ -1277,8 +1277,8 @@ pub struct SchemaConfig {
     /// pausing the assigned partitions, which needs `self_regulation.enabled`.
     /// With self-regulation off, Kafka takes the cap once the table's first
     /// schema fetch answers, and past it messages route to DLQ with a security
-    /// event. With `kafka.acknowledgements.enabled` off as well, Kafka stops
-    /// polling instead, and past `max.poll.interval.ms` it loses its partitions.
+    /// event. With `kafka.acknowledgements.enabled` off as well, Kafka pauses its
+    /// partitions instead.
     pub pending_max_per_table: usize,
     /// Max messages buffered across all tables. At this cap intake stops until
     /// the buffer drains. On Kafka with `self_regulation.enabled` off and

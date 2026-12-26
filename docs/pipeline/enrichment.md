@@ -10,7 +10,7 @@
 
 # Enrichment
 
-Status: each provider is off by default and turned on by its setting, `geoip.enabled`, `enrichment.reputation.enabled` or `enrichment.risk_scoring.enabled`. Reputation reads operator blocklists alone, so of its flags only `rep_is_malicious` is ever set ([#342](https://github.com/hyperi-io/dfe-loader/issues/342)).
+Status: each provider is off by default and turned on by its setting, `geoip.enabled`, `enrichment.reputation.enabled` or `enrichment.risk_scoring.enabled`. Reputation reads operator blocklists alone, so of its flags only `rep_is_malicious` is ever true ([#342](https://github.com/hyperi-io/dfe-loader/issues/342)).
 
 Enrichment adds columns to a row from the first IP field it has (`enrichment.ip_fields`, default `src_ip`, `client_ip`, `ip`, `source_ip`): GeoIP columns `geo_*`, reputation columns `rep_*` and a risk score in `risk_*`. They are written as flat columns on the promoted row, never folded into `_json`, so the payload stays as it arrived and the enrichment is queryable.
 
@@ -107,8 +107,10 @@ flowchart LR
 | Provider | Config | What it adds |
 | --- | --- | --- |
 | GeoIP | `geoip` | geographic lookup (country, city, ASN) from a local database under `geoip.auto_download.data_dir` |
-| Reputation | `enrichment.reputation` | `rep_is_malicious` for an address on a file `blocklist_files` names, one IP or CIDR a line. Text after `;` or `#` is ignored, so a Spamhaus DROP file loads as downloaded. A table with no `rep_*` column gets a warning when its schema is first read, and no verdict is stored. The loader downloads no threat feed and none is planned, so nothing derives the VPN, Tor, proxy and botnet flags. A value the record sent is kept |
+| Reputation | `enrichment.reputation` | `rep_*` flags from the files `blocklist_files` names |
 | Risk scoring | `enrichment.risk_scoring` | weighted composite score from geo + reputation, with a selectable country-risk preset |
+
+A blocklist holds one IP or CIDR a line. Text after `;` or `#` is ignored, so a Spamhaus DROP file loads as downloaded. The loader downloads no threat feed. No list feeds the other flags (VPN, Tor, proxy and botnet among them), so they are `false` for every address looked up, which doesn't mean it is clean. A value the record sent is kept. A table with no `rep_*` column gets a warning when its schema is first read, and no verdict is stored.
 
 Risk scoring runs only when GeoIP or reputation returned a result for the row, so enabling it alone writes nothing.
 
@@ -139,9 +141,4 @@ With `geoip.enabled` on, startup provisions the MMDB files through scalo's `geoi
 
 The credentials are redacted in logs and config dumps. Supply them through the secrets layer, never as literals.
 
-Enrichment runs after extraction and before buffering, on the promoted row. GeoIP
-lookups are cached, so a hot IP is resolved once and reused. A reputation lookup is a search of the loaded blocklists and is not cached. Because the columns
-are flat and additive, a table opts in by declaring the enrichment
-columns in its schema -- an enriched value is written only where the target
-table has a column for it, the same promotion rule the rest of the pipeline
-follows.
+Enrichment runs after extraction and before buffering, on the promoted row. A GeoIP result is reused while it stays in the cache. A reputation lookup is a search of the loaded blocklists and isn't cached. A table opts in by declaring the enrichment columns in its schema, since a value is written only where the table has a column for it.

@@ -48,7 +48,7 @@ Sources:
 ### Integer types (GA)
 
 | Type | Bytes | Range | Native Protocol |
-| --- | --- | --- | --- |
+| --- | ---: | --- | --- |
 | `Int8` | 1 | -128 to 127 | Little-endian |
 | `Int16` | 2 | -32768 to 32767 | Little-endian |
 | `Int32` | 4 | -2^31 to 2^31-1 | Little-endian |
@@ -65,7 +65,7 @@ Sources:
 ### Floating point types (GA)
 
 | Type | Bytes | Description | Native Protocol |
-| --- | --- | --- | --- |
+| --- | ---: | --- | --- |
 | `Float32` | 4 | IEEE 754 single precision | IEEE 754 binary |
 | `Float64` | 8 | IEEE 754 double precision | IEEE 754 binary |
 | `BFloat16` | 2 | Brain floating point (ML) | IEEE 754 variant |
@@ -116,20 +116,20 @@ Sources:
 ### UUID type (GA)
 
 | Type | Bytes | Format |
-| --- | --- | --- |
+| --- | ---: | --- |
 | `UUID` | 16 | RFC 4122, stored as FixedString(16) |
 
 ### Network types (GA)
 
 | Type | Bytes | Format |
-| --- | --- | --- |
+| --- | ---: | --- |
 | `IPv4` | 4 | UInt32, little-endian on the wire |
 | `IPv6` | 16 | FixedString(16), network byte order |
 
 ### Enum types (GA)
 
 | Type | Underlying | Max Values |
-| --- | --- | --- |
+| --- | --- | ---: |
 | `Enum8('a'=1, 'b'=2, ...)` | Int8 | 256 |
 | `Enum16('a'=1, 'b'=2, ...)` | Int16 | 65536 |
 

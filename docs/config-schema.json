@@ -1246,7 +1246,7 @@
           "default": 60
         },
         "pending_max_per_table": {
-          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: on Kafka by\npausing the assigned partitions, which needs `self_regulation.enabled`.\nWith self-regulation off, Kafka takes the cap once the table's first\nschema fetch answers, and past it messages route to DLQ with a security\nevent. With `kafka.acknowledgements.enabled` off as well, Kafka stops\npolling instead, and past `max.poll.interval.ms` it loses its partitions.",
+          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: on Kafka by\npausing the assigned partitions, which needs `self_regulation.enabled`.\nWith self-regulation off, Kafka takes the cap once the table's first\nschema fetch answers, and past it messages route to DLQ with a security\nevent. With `kafka.acknowledgements.enabled` off as well, Kafka pauses its\npartitions instead.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,

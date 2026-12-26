@@ -128,7 +128,7 @@ scalo's cascade, which builds the scaling engine KEDA reads, takes the named con
 
 `kafka.topics` names the topics the consumer group `kafka.group` (default `dfe-loader`) reads. With the list empty, the loader subscribes to the topics ending in one of `routing.topic_suffixes`, or matching `kafka.topic_regex` when that is set, and `{source}_load` suppresses `{source}_land` where both exist. Its DLQ topics are never discovered, the `dlq_load` ones aside ([loading dead letters](#loading-dead-letters)).
 
-`kafka.acknowledgements.enabled: false` commits offsets as records arrive, not once they are stored. A crash then loses the records still in memory.
+`kafka.acknowledgements.enabled: false` commits offsets as records arrive, so a crash loses the records still in memory.
 
 ### Pre-route filters
 
@@ -149,7 +149,14 @@ batch_processing:
 
 ### Field mapping
 
-Off by default. With `field_mapping.enabled`, rules rename or copy a record's fields to column names after extraction, for the columns the table has. `builtin` loads a preset (`ecs`, `ocsf`, `cim`, `beats` or `none`, in any case, with `splunk` and `splunk_cim` read as `cim` and `beats_legacy` as `beats`, and any other name loads none), and `files` adds CSV, YAML or JSON rule files, a later file winning. A column's `@renamed` or `@source` directive beats both. `default_action` (`rename`) and `overrides.<column>.action` choose between `rename` and `copy`. A rule file that can't be loaded is logged, and the loader runs with no mapping.
+Off by default. With `field_mapping.enabled`, rules rename or copy a record's fields to column names after extraction, for the columns the table has. A column's `@renamed` or `@source` directive beats them.
+
+| Setting | Effect |
+| --- | --- |
+| `field_mapping.builtin` | a preset: `ecs`, `ocsf`, `cim` (or `splunk`, `splunk_cim`), `beats` (or `beats_legacy`) or `none`, in any case. Any other name loads none |
+| `field_mapping.files` | CSV, YAML or JSON rule files, a later file winning. One that can't be loaded is logged and the loader runs with no mapping |
+| `field_mapping.default_action` | `rename` (default) or `copy` |
+| `field_mapping.overrides.<column>.action` | the same choice for one column |
 
 ### ClickHouse insert path
 
@@ -233,9 +240,11 @@ Precedence, highest wins: **DDL tag > per-table > global**.
 | `dlq_load.topics` | `dfe_receiver_dlq`, `dfe_loader_dlq`, `dfe_archiver_dlq`, `dfe_fetcher_dlq`, `dfe_transform_dlq` | Kafka DLQ topics the loader subscribes to as well as its data topics. An empty list loads none |
 | `dlq_load.table` | `dlq` | the table every record from those topics lands in, whatever it names |
 
-A dead letter holds the `_source` of the record it wraps, so routing it by its fields would send it back to the table that refused it. Each `dlq_load` topic routes to `dlq_load.table` instead, in the database `routing` picks for its tenant. The dlq table's `_json` column reads the entry's `_json` key (`@source: _json`), so the original record lands there rather than the whole entry.
+A dead letter holds the `_source` of the record it wraps, so routing it by its fields would send it back to the table that rejected it. Each `dlq_load` topic routes to `dlq_load.table` instead, in the database `routing` picks for its tenant. The dlq table's `_json` column reads the entry's `_json` key (`@source: _json`), so the original record lands there rather than the whole entry.
 
-A dead letter never falls back to the default table. When `dlq_load.table` does not exist, in the default database or a tenant's database, dead letters wait in the pending-schema buffer with their offsets uncommitted, and a batch of them with a failed insert is held for its table. Each retires at `schema.pending_max_age_secs`: a buffered one like any record with a table that never resolved, and a held batch counted from when it was first held. Those waiting never stop intake for other tables: past `schema.pending_max_per_table` the excess is dropped and counted as below.
+A dead letter never falls back to the default table. When `dlq_load.table` doesn't exist, in the default database or a tenant's, dead letters wait in the pending-schema buffer with their offsets uncommitted. A batch of them with a failed insert is held for the table. Each retires at `schema.pending_max_age_secs`, a held batch counted from when it was first held.
+
+Those in the buffer never stop intake for other tables: once a read of the table finishes, the excess past `schema.pending_max_per_table` is dropped and counted as below. A held batch counts towards the memory limit like any other.
 
 `dlq_load.table` holds dead letters alone. A record from any other topic with routing that names it, through `table_fields`, `source_to_table` or its topic, lands in the default table, as one naming an unknown table does. So `routing.default_table` cannot be `dlq_load.table` when `dlq_load.topics` lists a topic. Startup rejects it, and so does a reload, checked against the `dlq_load` the process started with.
 
@@ -261,8 +270,8 @@ Insert retry, batch salvage and insert concurrency are not settings. Every build
 Config hot-reloads on change: `hot_reload.enabled` is on unless set false, and the loader watches the file `--config` or `DFE_LOADER_CONFIG` names. Some fields are safe to apply live. A change to most others is logged as a restart warning and the running value kept:
 
 - Safe to reload: buffer thresholds, `metadata` (capture modes included), `timestamp_dq`, `field_sanitization`, and `routing` other than `routing.dlq`.
-- Restart-required, with a warning: `transport`, `kafka`, `grpc`, `clickhouse` (protocol, hosts, `insert_format`, TLS and the timeouts are built into the client), `payload`, `metrics`, `logging`, `scaling`, `hot_reload`, `schema`, `geoip`, `computed_columns`, `column_directives`, `routing.dlq`, `dlq_load`, `field_mapping` and `enrichment`.
-- Restart-required, with no warning: `memory` and `batch_processing`. scalo's runtime builds the memory guard and the batch engine from them once, at startup (`ServiceRuntime` in scalo-rs `src/cli/runtime.rs`).
+- Restart-required, with a warning: `transport`, `kafka`, `grpc`, `clickhouse` (protocol, hosts, `insert_format`, TLS and the timeouts are built into the client), `payload`, `metrics`, `logging`, `scaling`, `hot_reload`, `schema`, `geoip`, `computed_columns`, `column_directives`, `routing.dlq`, `dlq_load`, `field_mapping`, `enrichment` and `memory`.
+- Restart-required, with no warning: `batch_processing`. scalo's runtime builds the batch engine from it once, at startup (`ServiceRuntime` in scalo-rs `src/cli/runtime.rs`).
 
 On Kubernetes the deployment contract lists `routing` and `metadata.table_capture_modes` in `hot_paths`, so the chart leaves both out of the pod's config checksum. An edit to either reaches the running pods through the refreshed ConfigMap, and an edit anywhere else still rolls them.
 

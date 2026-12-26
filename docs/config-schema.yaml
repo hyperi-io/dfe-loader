@@ -1123,8 +1123,8 @@ $defs:
           pausing the assigned partitions, which needs `self_regulation.enabled`.
           With self-regulation off, Kafka takes the cap once the table's first
           schema fetch answers, and past it messages route to DLQ with a security
-          event. With `kafka.acknowledgements.enabled` off as well, Kafka stops
-          polling instead, and past `max.poll.interval.ms` it loses its partitions.
+          event. With `kafka.acknowledgements.enabled` off as well, Kafka pauses its
+          partitions instead.
         type: integer
         format: uint
         minimum: 0

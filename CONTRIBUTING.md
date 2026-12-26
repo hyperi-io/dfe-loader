@@ -142,7 +142,7 @@ make check                                  # hyperi-ci check -- the full local 
 cargo nextest run --lib                     # unit, no infra
 cargo nextest run --test smoke              # startup smoke, no infra
 cargo nextest run --features jemalloc,testcontainers  # core, Docker for the shared ClickHouse and Kafka
-cargo nextest run --features jemalloc,testcontainers --run-ignored all --ignore-default-filter  # full
+env HYPERCI_TEST_TIER=full cargo nextest run --features jemalloc,testcontainers --run-ignored all --ignore-default-filter  # full
 ```
 
 A passing run lies three ways. `require_clickhouse!()` returns early, and the test passes, when no ClickHouse is set and the build lacks `--features testcontainers`, or when a configured one does not answer outside CI. The e2e and other tests that need a server run only in the full tier. And `default = []` compiles a feature-gated test out and the run still reports a pass. `ci.yml` sets `paths-ignore` for `docs/**` and `**.md`, so a docs-only push runs no jobs, though its pull request still runs CI.
@@ -155,7 +155,7 @@ A passing run lies three ways. `require_clickhouse!()` returns early, and the te
 | Gate a test behind a cargo feature without adding it to `.hyperi-ci.yaml` | Add `default,<feature>` to the feature-set list | `default = []` (`Cargo.toml`), so it compiles out of every CI run and CI still reports a pass. `helm_contract.rs` asserts `testcontainers` stays listed |
 | Inject a nested config key as `DFE_LOADER_SECTION_FIELD` | `DFE_LOADER__SECTION__FIELD` or `DFE_LOADER_SECTION__FIELD` | `__` separates nested keys. A name with single underscores reaches only a key the flat list names (`apply_flat_env` in `src/config/loader.rs`), and anything else matches no field and is dropped. `tests/integration/config_reachability.rs` checks both nested spellings |
 | Set `clickhouse.protocol: native` with `insert_format: json_each_row` | `rowbinary` over native, or `http` for JSONEachRow | JSONEachRow is an HTTP body format. `ClickHouseConfig::validate()` rejects the pair by name when the pipeline starts, and `config-check` does not catch it |
-| Set `clickhouse.tls.trust` or another `tls` key and leave `enabled` out | Set `tls.enabled: true` beside it | A `tls` section turns off the port and host check, and `validate()` rejects client TLS settings with `enabled` off |
+| Add a `clickhouse.tls` section and leave `enabled` out | Set `tls.enabled: true` in it | Any `tls` section turns off the port and host check. `validate()` rejects a client TLS setting changed from its default while `enabled` is off, but one left at its default passes and the connection runs without TLS |
 | Widen the `cel` range past scalo's | Keep it on scalo's range, beside the `cel` entry in `Cargo.toml` | `cel::Program` crosses the scalo boundary. Wider resolves two semver-incompatible `cel` crates and `Program` stops being the same type |
 | Take `clickhouse` from git or a `[patch]` | The crates.io release | `deny.toml` allows no git source, and `dfe-clickhouse` builds against the published `clickhouse` only |
 | Change a config key and leave `docs/config-schema.*` behind | `dfe-loader config-schema --dir docs` | `test_config_artifacts_do_not_drift` fails on a stale schema, and dfe-engine authors loader configs from the schema in the contract |

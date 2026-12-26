@@ -13,7 +13,7 @@
 The `instr` bench counts the instructions an operation of the loader's per-batch path costs, on fixed fixtures and one quiet host. What the shipped binary is built with, the dials that change throughput at run time and how to profile are in [performance/overview.md](performance/overview.md). Every count table shares this provenance:
 
 - CPU: x86_64, a 12th-generation Intel Core mobile CPU with performance and efficiency cores, the run pinned to one logical CPU on each of two performance cores, their SMT siblings idle. DFE's default nodes are arm64 and there is no arm64 bench host, so there are no arm64 counts.
-- The current rows are from that CPU, each the median of three reads of one build. They are provisional, instruction counts only, and stay out of the TSV because no row file was recorded and no build floor was measured.
+- The rows below are from that CPU, each the median of three reads of one build. They are provisional, instruction counts only, and stay out of the TSV because no row file was recorded and no build floor was measured.
 - Build: the `bench` profile, which is the release profile's opt-level 3 and one codegen unit with thin LTO, plus debug info and unwinding panics, built for `x86-64-v3` by `.cargo/config.toml`. The shipped release build adds fat LTO, PGO and BOLT, aborts on panic and strips, so a count here is not the shipped binary's.
 - Allocator: jemalloc, through the `jemalloc` feature, as shipped.
 - Runner: Gungraun and `gungraun-runner` at the version `Cargo.lock` resolves, recorded with each row.

@@ -106,24 +106,23 @@ per-message entry point):
 
 Every stage below this takes one message to be one record, so a message
 carrying several is split into one message per record before anything else
-runs. Two wire formats are batches, counted apart so a dashboard says which
-producer is batching:
+runs. Two wire formats are batches, counted apart:
 
-| Format | Producer it came from | Counters |
-| --- | --- | --- |
-| a non-empty JSON array of objects | dfe-receiver forwarding a batched POST | `dfe_loader_batched_array_messages_total` / `dfe_loader_batched_array_records_total` |
-| newline-separated JSON objects | a producer writing NDJSON | `dfe_loader_batched_ndjson_messages_total` / `dfe_loader_batched_ndjson_records_total` |
+| Format | Counters |
+| --- | --- |
+| a non-empty JSON array of objects | `dfe_loader_batched_array_messages_total` / `dfe_loader_batched_array_records_total` |
+| newline-separated JSON objects | `dfe_loader_batched_ndjson_messages_total` / `dfe_loader_batched_ndjson_records_total` |
 
 Each element keeps its source message's topic, partition and offset, so a batch still commits as one unit. What is not a batch of records goes through untouched, so the format check and the DLQ see exactly what arrived: a scalar array, an empty array, a single object however it is formatted, a truncated tail, bytes after an array's closing bracket, and any body with elements that are not all objects. Newline-separated records split by their brackets and quotes, so a broken one goes to the DLQ on its own and the records around it load. A message over the [record cap](../operations.md#dlq) isn't split: it goes to the DLQ in parts.
 
-The split belongs at the consumer, so a producer's choice of wire format cannot lose records. An array that reaches the processor unsplit is refused as `payload is a JSON array, not a record object` rather than coming back as a ClickHouse encode error on an empty column.
+The split belongs at the consumer, so a producer's choice of wire format can't lose records. An array that reaches the processor unsplit is rejected as `payload is a JSON array, not a record object` rather than coming back as a ClickHouse encode error on an empty column.
 
 On an external topic with [autoparse](routing.md#autoparse) on, each record is then parsed on the worker pool, and a record a format takes is replaced by its fields' JSON before the memory guard counts it.
 
 ## 1. Parse
 
 A payload must open a JSON object or array (`{` or `[` after any leading
-whitespace) and is parsed with sonic-rs (SIMD). The original bytes are kept once as reference-counted `Bytes`, so the full payload can be written as `_raw` or `_json` later without re-serialising. Anything else is dead-lettered as `payload is not JSON` with its first 8 bytes in hex, and a payload that opens like JSON but does not parse is dead-lettered with the parse error's code, line and column, and none of the payload's text.
+whitespace) and is parsed with sonic-rs (SIMD). The original bytes are kept once as reference-counted `Bytes`, so the full payload can be written as `_raw` or `_json` later without re-serialising. Anything else is dead-lettered as `payload is not JSON` with its first 8 bytes in hex. A payload that opens like JSON but doesn't parse is dead-lettered with the parse error's code, line and column as the reason, which never quotes the payload. The dead letter itself holds the original bytes.
 
 JSON is the only payload format. MessagePack, which DFE/XDR 2.0 and 2.1 accepted, was removed in DFE 2.2, and a MessagePack record is dead-lettered as not JSON: the JSON path (SIMD parsing with sonic-rs, zstd on the wire) is fast enough that MessagePack gave no CPU saving.
 
