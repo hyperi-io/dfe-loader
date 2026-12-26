@@ -49,10 +49,10 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use super::grpc_outage::{
-    OutageProxy, SIGXFSZ, STOPPED, clickhouse_address, counter_value, dead_lettered_ids,
-    dead_letters, file_size_soft_limit, free_port, landed_ids, query_client, readiness_state,
-    set_file_size_soft_limit, start_ready, too_deep_record, wait_dead_lettered, wait_landed,
-    wait_metric, watch_readiness, with_file_dlq,
+    OutageProxy, SIGXFSZ, STOPPED, clickhouse_address, counter_value, create_id_table,
+    dead_lettered_ids, dead_letters, file_size_soft_limit, free_port, landed_ids, query_client,
+    readiness_state, set_file_size_soft_limit, start_ready, too_deep_record, wait_dead_lettered,
+    wait_landed, wait_metric, watch_readiness, with_file_dlq,
 };
 use super::kafka_rebalance::{EventCount, PARTITIONS, create_topic};
 use super::kafka_transport_e2e::{ensure_topic, make_producer, wait_for_broker};
@@ -909,12 +909,7 @@ async fn a_burst_held_for_an_unread_table_rebalances_and_stops() {
     proxy.refuse_reads();
 
     let table = unique_table_name("kafka_unread_moved");
-    direct
-        .execute(&format!(
-            "CREATE TABLE default.{table} (id UInt64) ENGINE = MergeTree() ORDER BY id"
-        ))
-        .await
-        .expect("create table");
+    create_id_table(&direct, &table, "").await;
     let topic = format!("moved-{table}");
     let group = format!("dfe-{table}");
     create_topic(&bootstrap, &topic).await;
@@ -1027,7 +1022,7 @@ async fn wait_holding(guard: &MemoryGuard) {
 }
 
 /// The members the broker counts in `group`.
-async fn members(producer: &FutureProducer, group: &str) -> Vec<String> {
+pub(super) async fn members(producer: &FutureProducer, group: &str) -> Vec<String> {
     let (client, group) = (producer.clone(), group.to_string());
     tokio::task::spawn_blocking(move || {
         client
@@ -1057,12 +1052,7 @@ async fn dead_letters_with_no_table_leave_the_other_tables_landing() {
     let bootstrap = kafka_bootstrap(&infra).await;
     let direct = query_client(&clickhouse);
     let landing = unique_table_name("kafka_no_dlq_table");
-    direct
-        .execute(&format!(
-            "CREATE TABLE default.{landing} (id UInt64) ENGINE = MergeTree() ORDER BY id"
-        ))
-        .await
-        .expect("create table");
+    create_id_table(&direct, &landing, "").await;
     let topic = format!("no-dlq-table-{landing}");
     let dlq_topic = format!("{landing}_dlq");
     let group = format!("dfe-{landing}");
@@ -1074,23 +1064,10 @@ async fn dead_letters_with_no_table_leave_the_other_tables_landing() {
     config.dlq_load.table = format!("{landing}_never_created");
     // Past the test's budget, so no dead letter ages out to make room.
     config.schema.pending_max_age_secs = 600;
-    let guard = Arc::new(MemoryGuard::with_usage_source(
-        MemoryGuardConfig {
-            limit_bytes: 1 << 30,
-            ..Default::default()
-        },
-        UsageSource::Reservations,
-    ));
-    let governor = SelfRegulationConfig::default()
-        .build(Arc::clone(&guard))
-        .expect("self-regulation is on by default");
     let manager = MetricsManager::new("loader_no_dlq_table_it");
     let metrics = Metrics::new(&manager);
     let state = readiness_state(metrics.clone());
-    let orchestrator = Orchestrator::with_metrics(config, metrics)
-        .with_memory_guard(guard)
-        .with_governor(Some(governor));
-    let (shutdown, loader) = start_ready(orchestrator, &state);
+    let (shutdown, loader) = start_ready(governed(config, 1 << 30, metrics), &state);
     let producer = make_producer(&bootstrap);
     wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
 
@@ -1266,12 +1243,7 @@ async fn a_refused_commit_is_sent_again_with_no_new_record(acknowledgements: boo
     let direct = query_client(&clickhouse);
 
     let landing = unique_table_name("kafka_owed_landing");
-    direct
-        .execute(&format!(
-            "CREATE TABLE default.{landing} (id UInt64) ENGINE = MergeTree() ORDER BY id"
-        ))
-        .await
-        .expect("create table");
+    create_id_table(&direct, &landing, "").await;
     let topic = format!("owed-{landing}");
     let group = format!("dfe-{landing}");
     ensure_topic(&bootstrap, &topic).await;
@@ -1882,12 +1854,7 @@ async fn a_message_over_the_record_cap_is_dead_lettered_in_parts_that_load(
     let direct = query_client(&clickhouse);
 
     let landing = unique_table_name("kafka_cap_landing");
-    direct
-        .execute(&format!(
-            "CREATE TABLE default.{landing} (id UInt64) ENGINE = MergeTree() ORDER BY id"
-        ))
-        .await
-        .expect("create table");
+    create_id_table(&direct, &landing, "").await;
     let topic = format!("cap-{landing}");
     let group = format!("dfe-{landing}");
     ensure_topic(&bootstrap, &topic).await;

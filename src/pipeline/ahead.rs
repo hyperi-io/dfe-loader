@@ -56,14 +56,7 @@ impl WrittenAhead {
                 .get(&(&*off.topic, off.partition))
                 .is_some_and(|lowest| off.offset >= *lowest)
             {
-                let ahead = self
-                    .partitions
-                    .entry((Arc::clone(&off.topic), off.partition))
-                    .or_insert(Ahead {
-                        highest: off.offset,
-                        sent: -1,
-                    });
-                ahead.highest = ahead.highest.max(off.offset);
+                self.hold(off);
             }
         }
         self.partitions.retain(|(topic, partition), ahead| {
@@ -88,16 +81,21 @@ impl WrittenAhead {
     /// again.
     pub(crate) fn owe(&mut self, failed: &[KafkaOffset]) {
         for off in failed {
-            let ahead = self
-                .partitions
-                .entry((Arc::clone(&off.topic), off.partition))
-                .or_insert(Ahead {
-                    highest: off.offset,
-                    sent: -1,
-                });
-            ahead.highest = ahead.highest.max(off.offset);
-            ahead.sent = -1;
+            self.hold(off).sent = -1;
         }
+    }
+
+    /// Remember `off` as written and not committed.
+    fn hold(&mut self, off: &KafkaOffset) -> &mut Ahead {
+        let ahead = self
+            .partitions
+            .entry((Arc::clone(&off.topic), off.partition))
+            .or_insert(Ahead {
+                highest: off.offset,
+                sent: -1,
+            });
+        ahead.highest = ahead.highest.max(off.offset);
+        ahead
     }
 
     /// Forget every partition `holds` no longer accepts, since its next owner

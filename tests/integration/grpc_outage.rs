@@ -406,7 +406,7 @@ pub(super) fn query_client(clickhouse: &str) -> ClickHouseQueryClient {
 }
 
 /// Create `default.{table}` with one `id` column, and `constraint` if given.
-async fn create_id_table(direct: &ClickHouseQueryClient, table: &str, constraint: &str) {
+pub(super) async fn create_id_table(direct: &ClickHouseQueryClient, table: &str, constraint: &str) {
     direct
         .execute(&format!(
             "CREATE TABLE default.{table} (id UInt64{constraint}) ENGINE = MergeTree() ORDER BY id"

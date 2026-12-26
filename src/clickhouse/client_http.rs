@@ -454,22 +454,13 @@ fn endpoint_host(endpoint: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// The `system.columns` fields a schema read selects, in [`SystemColumn`]'s order.
+const SYSTEM_COLUMNS: &str = "database, table, name, type, position, default_kind, \
+     default_expression, comment, is_in_primary_key, is_in_sorting_key";
+
 /// Row type for system.columns queries.
 #[derive(Debug, Deserialize, clickhouse::Row)]
 struct SystemColumn {
-    name: String,
-    r#type: String,
-    position: u64,
-    default_kind: String,
-    default_expression: String,
-    comment: String,
-    is_in_primary_key: u8,
-    is_in_sorting_key: u8,
-}
-
-/// A `system.columns` row of a query over several tables.
-#[derive(Debug, Deserialize, clickhouse::Row)]
-struct ListedColumn {
     database: String,
     table: String,
     name: String,
@@ -482,35 +473,28 @@ struct ListedColumn {
     is_in_sorting_key: u8,
 }
 
+impl From<SystemColumn> for ColumnInfo {
+    fn from(row: SystemColumn) -> Self {
+        Self {
+            parsed_type: ParsedType::parse(&row.r#type),
+            name: row.name,
+            type_name: row.r#type,
+            position: row.position,
+            default_kind: row.default_kind,
+            default_expression: row.default_expression,
+            comment: row.comment,
+            is_in_primary_key: row.is_in_primary_key != 0,
+            is_in_sorting_key: row.is_in_sorting_key != 0,
+        }
+    }
+}
+
 /// A `system.tables` row of a query over several tables.
 #[derive(Debug, Deserialize, clickhouse::Row)]
 struct ListedComment {
     database: String,
     name: String,
     comment: String,
-}
-
-/// The rows a native-protocol listed-columns query returned.
-fn listed_columns(blocks: &[DecodedBlock]) -> dfe_clickhouse::Result<Vec<ListedColumn>> {
-    let databases: Vec<String> = column(blocks, "database")?;
-    let tables: Vec<String> = column(blocks, "table")?;
-    Ok(databases
-        .into_iter()
-        .zip(tables)
-        .zip(system_columns(blocks)?)
-        .map(|((database, table), row)| ListedColumn {
-            database,
-            table,
-            name: row.name,
-            r#type: row.r#type,
-            position: row.position,
-            default_kind: row.default_kind,
-            default_expression: row.default_expression,
-            comment: row.comment,
-            is_in_primary_key: row.is_in_primary_key,
-            is_in_sorting_key: row.is_in_sorting_key,
-        })
-        .collect())
 }
 
 /// The rows a native-protocol listed-comments query returned.
@@ -544,41 +528,33 @@ fn column<T: dfe_clickhouse::native::FromColumn>(
 
 /// The `system.columns` rows a native-protocol schema query returned.
 fn system_columns(blocks: &[DecodedBlock]) -> dfe_clickhouse::Result<Vec<SystemColumn>> {
-    let names: Vec<String> = column(blocks, "name")?;
-    let types: Vec<String> = column(blocks, "type")?;
-    let positions: Vec<u64> = column(blocks, "position")?;
-    let default_kinds: Vec<String> = column(blocks, "default_kind")?;
-    let default_expressions: Vec<String> = column(blocks, "default_expression")?;
-    let comments: Vec<String> = column(blocks, "comment")?;
-    let primary: Vec<u8> = column(blocks, "is_in_primary_key")?;
-    let sorting: Vec<u8> = column(blocks, "is_in_sorting_key")?;
-    Ok(names
-        .into_iter()
-        .zip(types)
-        .zip(positions)
-        .zip(default_kinds)
-        .zip(default_expressions)
-        .zip(comments)
-        .zip(primary)
-        .zip(sorting)
-        .map(
-            |(
-                ((((((name, r#type), position), default_kind), default_expression), comment), pk),
-                sk,
-            )| {
-                SystemColumn {
-                    name,
-                    r#type,
-                    position,
-                    default_kind,
-                    default_expression,
-                    comment,
-                    is_in_primary_key: pk,
-                    is_in_sorting_key: sk,
-                }
-            },
-        )
-        .collect())
+    let text = |name| column::<String>(blocks, name).map(Vec::into_iter);
+    let flag = |name| column::<u8>(blocks, name).map(Vec::into_iter);
+    let mut databases = text("database")?;
+    let mut tables = text("table")?;
+    let mut names = text("name")?;
+    let mut types = text("type")?;
+    let mut positions = column::<u64>(blocks, "position")?.into_iter();
+    let mut default_kinds = text("default_kind")?;
+    let mut default_expressions = text("default_expression")?;
+    let mut comments = text("comment")?;
+    let mut primary = flag("is_in_primary_key")?;
+    let mut sorting = flag("is_in_sorting_key")?;
+    Ok(std::iter::from_fn(|| {
+        Some(SystemColumn {
+            database: databases.next()?,
+            table: tables.next()?,
+            name: names.next()?,
+            r#type: types.next()?,
+            position: positions.next()?,
+            default_kind: default_kinds.next()?,
+            default_expression: default_expressions.next()?,
+            comment: comments.next()?,
+            is_in_primary_key: primary.next()?,
+            is_in_sorting_key: sorting.next()?,
+        })
+    })
+    .collect())
 }
 
 /// Row type for single-string result queries.
@@ -668,9 +644,7 @@ impl ClickHouseQueryClient {
         let (db, tbl) = parse_db_table(table, &self.database);
 
         let sql = format!(
-            "SELECT name, type, position, default_kind, default_expression, comment, \
-             is_in_primary_key, is_in_sorting_key \
-             FROM system.columns \
+            "SELECT {SYSTEM_COLUMNS} FROM system.columns \
              WHERE database = {} AND table = {} \
              ORDER BY position",
             sql::string(db),
@@ -696,27 +670,12 @@ impl ClickHouseQueryClient {
             return Err(ClickHouseError::TableNotFound(format!("{db}.{tbl}")));
         }
 
-        let columns: Vec<ColumnInfo> = rows
-            .into_iter()
-            .map(|row| ColumnInfo {
-                parsed_type: ParsedType::parse(&row.r#type),
-                name: row.name,
-                type_name: row.r#type,
-                position: row.position,
-                default_kind: row.default_kind,
-                default_expression: row.default_expression,
-                comment: row.comment,
-                is_in_primary_key: row.is_in_primary_key != 0,
-                is_in_sorting_key: row.is_in_sorting_key != 0,
-            })
-            .collect();
-
         let comment = self.fetch_table_comment(table).await?;
 
         Ok(TableSchema {
             database: db.to_string(),
             table: tbl.to_string(),
-            columns,
+            columns: rows.into_iter().map(ColumnInfo::from).collect(),
             comment,
         })
     }
@@ -733,9 +692,7 @@ impl ClickHouseQueryClient {
             .collect();
         let wanted = wanted.join(", ");
         let columns = format!(
-            "SELECT database, table, name, type, position, default_kind, default_expression, \
-             comment, is_in_primary_key, is_in_sorting_key \
-             FROM system.columns \
+            "SELECT {SYSTEM_COLUMNS} FROM system.columns \
              WHERE (database, table) IN ({wanted}) \
              ORDER BY database, table, position"
         );
@@ -745,7 +702,7 @@ impl ClickHouseQueryClient {
         );
         let failed = |e: String| ClickHouseError::Schema(format!("Failed to fetch schemas: {e}"));
 
-        let (columns, comments): (Vec<ListedColumn>, Vec<ListedComment>) = match &self.ch_client {
+        let (columns, comments): (Vec<SystemColumn>, Vec<ListedComment>) = match &self.ch_client {
             ChClient::Http(client) => tokio::try_join!(
                 self.read_bound.run(client.query(&columns).fetch_all()),
                 self.read_bound.run(client.query(&comments).fetch_all()),
@@ -758,7 +715,7 @@ impl ClickHouseQueryClient {
                 )
                 .map_err(failed)?;
                 (
-                    listed_columns(&columns).map_err(|e| failed(e.to_string()))?,
+                    system_columns(&columns).map_err(|e| failed(e.to_string()))?,
                     listed_comments(&comments).map_err(|e| failed(e.to_string()))?,
                 )
             }
@@ -769,30 +726,22 @@ impl ClickHouseQueryClient {
             .map(|row| ((row.database, row.name), row.comment))
             .collect();
         let mut schemas: Vec<TableSchema> = Vec::new();
-        for row in columns {
-            let column = ColumnInfo {
-                parsed_type: ParsedType::parse(&row.r#type),
-                name: row.name,
-                type_name: row.r#type,
-                position: row.position,
-                default_kind: row.default_kind,
-                default_expression: row.default_expression,
-                comment: row.comment,
-                is_in_primary_key: row.is_in_primary_key != 0,
-                is_in_sorting_key: row.is_in_sorting_key != 0,
-            };
+        for mut row in columns {
+            let database = std::mem::take(&mut row.database);
+            let table = std::mem::take(&mut row.table);
+            let column = ColumnInfo::from(row);
             match schemas.last_mut() {
-                Some(last) if last.database == row.database && last.table == row.table => {
+                Some(last) if last.database == database && last.table == table => {
                     last.columns.push(column);
                 }
                 _ => {
                     let comment = comments
-                        .get(&(row.database.clone(), row.table.clone()))
+                        .get(&(database.clone(), table.clone()))
                         .cloned()
                         .unwrap_or_default();
                     schemas.push(TableSchema {
-                        database: row.database,
-                        table: row.table,
+                        database,
+                        table,
                         columns: vec![column],
                         comment,
                     });

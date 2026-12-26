@@ -21,7 +21,7 @@ const FIELD: u64 = (size_of::<(String, Value)>() + size_of::<usize>()) as u64;
 /// the insert body, or a long string the parse copies out.
 const COPIES: u64 = 3;
 
-/// The fewest values an array with any allocates.
+/// The values an array's first allocation has room for.
 const FIRST_VALUES: u64 = 4;
 
 /// Bytes one record costs between the split and its insert, for a record with

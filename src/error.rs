@@ -61,8 +61,8 @@ pub enum Error {
 }
 
 impl Error {
-    /// The refusal without what differs from record to record, which is what
-    /// one log line a batch groups by. `None` where the whole message is that.
+    /// The part of the refusal every record with the same fault shares, which a
+    /// batch's log lines group by. `None` where that is the whole message.
     pub(crate) fn cause(&self) -> Option<&str> {
         match self {
             Self::Json { code, .. } => Some(code),

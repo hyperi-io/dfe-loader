@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use dfe_loader::config::Config;
 use rdkafka::ClientConfig;
-use rdkafka::producer::{FutureProducer, Producer};
+use rdkafka::producer::FutureProducer;
 use scalo::deployment::ResourcesContract;
 use scalo::deployment::test_support::{assert_peak_memory, memory_quantity_bytes};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,7 +29,7 @@ use super::grpc_outage::{
     query_client, start_loader as start_grpc_loader, with_file_dlq,
 };
 use super::kafka_offset_floor::{
-    kafka_bootstrap, kafka_loader, produce, start_loader, wait_committed,
+    kafka_bootstrap, kafka_loader, members, produce, start_loader, wait_committed,
 };
 use super::kafka_transport_e2e::ensure_topic;
 use crate::common::clickhouse_client::ClickHouseTestExt;
@@ -118,24 +118,6 @@ impl Pod {
         );
         self.fit(&mut config);
         config
-    }
-
-    /// The members the broker counts in the loader's consumer group.
-    async fn members(&self) -> Vec<String> {
-        let (client, group) = (self.producer.clone(), self.group.clone());
-        tokio::task::spawn_blocking(move || {
-            let groups = client
-                .client()
-                .fetch_group_list(Some(&group), Duration::from_secs(5))
-                .expect("the group");
-            let members = groups
-                .groups()
-                .iter()
-                .flat_map(rdkafka::groups::GroupInfo::members);
-            members.map(|member| member.id().to_string()).collect()
-        })
-        .await
-        .expect("the group read")
     }
 
     /// Hold `config`'s loader to the pod, with a file DLQ.
@@ -474,7 +456,7 @@ async fn a_hung_clickhouse_keeps_the_consumer_in_its_group() {
     let loader = start_loader(config);
     pod.landed(1).await;
 
-    let first = pod.members().await;
+    let first = members(&pod.producer, &pod.group).await;
     hang.send_replace(true);
     let message = format!("{{\"f1\":\"{}\"}}\n", "x".repeat(90)).repeat(9_000);
     for _ in 0..30 {
@@ -483,7 +465,7 @@ async fn a_hung_clickhouse_keeps_the_consumer_in_its_group() {
     let mut seen = Vec::new();
     for _ in 0..45 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        seen.push(pod.members().await);
+        seen.push(members(&pod.producer, &pod.group).await);
     }
     hang.send_replace(false);
     let landed = pod.landed(9_002).await;

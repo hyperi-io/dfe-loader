@@ -1252,21 +1252,16 @@ impl Orchestrator {
                                     PENDING_REREQUEST_INTERVAL,
                                 );
                                 let mut seen = FxHashSet::default();
-                                for table in capture_overrides.take_pending() {
-                                    if seen.insert(table.clone())
-                                        && resolve_tx.try_send(table).is_err() {
-                                            debug!("Schema resolve channel full, request dropped");
-                                        }
-                                }
-                                if let Some(ref mut fm) = field_mapping_cache {
-                                    for table in fm.take_pending() {
-                                        if seen.insert(table.clone())
-                                            && resolve_tx.try_send(table).is_err() {
-                                                debug!("Schema resolve channel full, request dropped");
-                                            }
-                                    }
-                                }
-                                for table in computed_column_cache.take_pending() {
+                                let lacked = capture_overrides
+                                    .take_pending()
+                                    .into_iter()
+                                    .chain(
+                                        field_mapping_cache
+                                            .iter_mut()
+                                            .flat_map(FieldMappingCache::take_pending),
+                                    )
+                                    .chain(computed_column_cache.take_pending());
+                                for table in lacked {
                                     if seen.insert(table.clone())
                                         && resolve_tx.try_send(table).is_err() {
                                             debug!("Schema resolve channel full, request dropped");
@@ -3930,9 +3925,9 @@ fn rejected_payload(payloads: &[Bytes], row: &FailedRow) -> Option<Vec<u8>> {
 
 /// The wire shape a producer used to put several records in one message.
 enum BatchShape {
-    /// A top-level JSON array of objects, as dfe-receiver forwarded (#128).
+    /// A top-level JSON array of objects (#128).
     Array,
-    /// Newline-separated JSON objects, as dfe-transform-elastic emitted (#184).
+    /// Newline-separated JSON objects (#184).
     Ndjson,
 }
 
