@@ -18,6 +18,7 @@
 
 #![cfg(feature = "testcontainers")]
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,12 +32,15 @@ use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use scalo::metrics::MetricsManager;
+use scalo::{ScalingPressure, ScalingPressureConfig};
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
-use super::grpc_outage::{clickhouse_address, counter_value, query_client};
-use super::kafka_offset_floor::{kafka_bootstrap, kafka_loader};
-use super::kafka_transport_e2e::make_producer;
+use super::grpc_outage::{
+    clickhouse_address, counter_value, create_id_table, query_client, wait_landed, wait_metric,
+};
+use super::kafka_offset_floor::{kafka_bootstrap, kafka_loader, load_signals, produce};
+use super::kafka_transport_e2e::{ensure_topic, make_producer};
 use crate::common::containers::TestInfrastructure;
 use crate::common::unique_table_name;
 use crate::test_name;
@@ -264,6 +268,98 @@ async fn a_partition_moved_mid_buffer_lands_each_row_once() {
         second_guard.reserved_bytes(),
         0,
         "the second loader's written rows left bytes reserved"
+    );
+}
+
+/// A flush whose rows all belong to a partition that has moved away writes
+/// nothing, so it leaves the last insert's latency as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_a_rebalance_emptied_records_no_latency() {
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let table = unique_table_name("kafka_emptied");
+    create_id_table(&direct, &table, "").await;
+    let topic = format!("emptied-{table}");
+    let group = format!("dfe-{table}");
+    ensure_topic(&bootstrap, &topic).await;
+
+    // A pair of rows flushes at once, a single one waits for the tick.
+    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &table);
+    config.buffer.flush_rows = 2;
+    config.buffer.flush_age_secs = 20;
+    // The range assignor gives a lone partition to the first member by name.
+    let range = ("partition.assignment.strategy", "range");
+    config
+        .kafka
+        .librdkafka_overrides
+        .insert(range.0.into(), range.1.into());
+    let scaling = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        config.scaling.components(),
+    ));
+    let manager = MetricsManager::new("loader_emptied_it");
+    let mut loader = Orchestrator::with_metrics(config, Metrics::new(&manager))
+        .with_scaling(Arc::clone(&scaling));
+    let stop = loader.shutdown_token();
+    let loader = tokio::spawn(async move { loader.run().await.expect("loader run") });
+    let producer = make_producer(&bootstrap);
+    for id in 0..2 {
+        produce(&producer, &topic, &format!(r#"{{"id":{id}}}"#)).await;
+    }
+    let landed = wait_landed(&clickhouse, &table, &BTreeSet::from([0, 1]), BUDGET).await;
+
+    produce(&producer, &topic, r#"{"id":2}"#).await;
+    wait_metric(&manager, "messages_received_total", 3.0, BUDGET).await;
+    let rival: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &bootstrap)
+        .set("group.id", &group)
+        .set("client.id", "a-rival")
+        .set(range.0, range.1)
+        .create()
+        .expect("rival consumer");
+    rival.subscribe(&[&topic]).expect("join the group");
+    let leave = stop.clone();
+    let rival = tokio::task::spawn_blocking(move || {
+        while !leave.is_cancelled() {
+            let _ = rival.poll(Duration::from_millis(200));
+        }
+    });
+
+    // The tick that finds id 2's partition gone reads the pair's depth, and the
+    // one after it a depth of 0.
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut ticks = Vec::new();
+    while ticks.len() < 2 && tokio::time::Instant::now() < deadline {
+        let [depth, latency, _] = load_signals(&scaling);
+        if (depth > 0.0) == ticks.is_empty() && latency > 0.0 {
+            ticks.push(latency.to_bits());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(60), loader).await;
+    let _ = tokio::time::timeout(Duration::from_secs(60), rival).await;
+    let discarded = counter_value(
+        &manager,
+        "transport_revoke_discarded_total",
+        r#"stage="buffer""#,
+    );
+    let (rows, _) = row_counts(&clickhouse, &table).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+
+    assert_eq!(landed, BTreeSet::from([0, 1]));
+    assert_eq!(
+        (rows, discarded),
+        (2, 1.0),
+        "id 2 was written before its partition moved, so no flush was emptied"
+    );
+    assert!(
+        ticks.len() == 2 && ticks[0] == ticks[1],
+        "the emptied flush changed the insert latency: {ticks:?}"
     );
 }
 

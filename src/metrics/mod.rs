@@ -563,16 +563,16 @@ impl Metrics {
             .validation_failure(ValidationFailureReason::OutOfRange);
     }
 
-    /// Record a row DLQ'd because ClickHouse rejected it deterministically and
-    /// retrying it would hold the partition forever. `code` is the server's, or
+    /// Record `rows` DLQ'd because ClickHouse rejected them deterministically and
+    /// retrying them would hold the partition forever. `code` is the server's, or
     /// `none` where the loader could not encode the row.
-    pub fn record_permanent_reject(&self, table: &str, code: Option<i32>) {
+    pub fn record_permanent_rejects(&self, table: &str, code: &str, rows: u64) {
         metrics::counter!(
             names::PERMANENT_REJECT_TOTAL,
             "table" => table.to_string(),
-            "code" => code.map_or_else(|| "none".to_string(), |code| code.to_string())
+            "code" => code.to_string()
         )
-        .increment(1);
+        .increment(rows);
     }
 
     /// Record `n` messages re-routed to the default table because `ClickHouse`

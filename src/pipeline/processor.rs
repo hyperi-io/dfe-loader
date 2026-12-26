@@ -24,7 +24,7 @@ use crate::clickhouse::error::cut_text;
 use crate::column_meta::ColumnMetaCache;
 use crate::config::{CaptureMode, Config};
 use crate::metrics::names;
-use crate::payload::{LeadingBytes, opens_json_document};
+use crate::payload::parse_payload;
 use crate::routing::{RouteResult, Router, TableChoice, TenantReplaced};
 use crate::transform::extractor::{NO_COLUMN_MATCHED, PlanSnapshot};
 use crate::transform::{
@@ -220,18 +220,13 @@ impl MessageProcessor<'_> {
             );
         }
 
-        // Step 1: Refuse anything that is not JSON before the parser sees it
-        if !opens_json_document(&msg.payload) {
-            return Err(crate::Error::NotJson {
-                leading: LeadingBytes::of(&msg.payload),
-            });
-        }
-
-        // Step 2: Parse payload to JSON Value
-        let mut value: Value = sonic_rs::from_slice(&msg.payload).map_err(|e| {
+        // Steps 1 and 2: refuse anything that is not JSON, then parse
+        let mut value = parse_payload(&msg.payload).map_err(|e| {
             // A batch the fan-out could not split reads as trailing
             // characters, so the shape is named instead (#184).
-            if crate::payload::has_ndjson_boundary(&msg.payload) {
+            if matches!(e, crate::Error::Json { .. })
+                && crate::payload::has_ndjson_boundary(&msg.payload)
+            {
                 return crate::Error::Refused {
                     check: "json_parse",
                     reason: "payload holds more than one JSON record and did not split into whole \
@@ -239,7 +234,7 @@ impl MessageProcessor<'_> {
                         .into(),
                 };
             }
-            crate::Error::from(e)
+            e
         })?;
 
         // An array the fan-out left alone is not a batch of records, and the

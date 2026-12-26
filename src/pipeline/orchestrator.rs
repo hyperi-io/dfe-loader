@@ -11,7 +11,7 @@
 //! Accumulates rows as `Map<String, Value>` per table, then flushes via
 //! `JSONEachRow` HTTP inserts to `ClickHouse`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,11 +26,11 @@ use rustc_hash::FxHashSet;
 use scalo::ScalingPressure;
 use scalo::SelfRegulationGovernor;
 use scalo::dlq::{Dlq, DlqEntry};
-use scalo::governor::{Pressure, PressureSource};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 use scalo::transport::ack::{EffectiveGuarantee, SinkConfirmation};
 use scalo::transport::kafka::PartitionLease;
 use scalo::transport::{DeadLetterReason, DeliveryStatus};
+use scalo::worker::engine::pre_route::{PreRouteOutcome, apply_filters, filters_from_config};
 
 use crate::Result;
 use crate::buffer::{BufferManager, FlushBatch, KafkaOffset, Purged};
@@ -92,10 +92,13 @@ pub struct Orchestrator {
     /// insert outcomes. Set when a whole flush cycle fails with zero successful
     /// inserts (sink unreachable); cleared the moment any insert succeeds.
     sink_circuit_open: bool,
-    /// When each failed insert of the last [`SIGNAL_WINDOW`] failed, oldest first.
+    /// When each failed insert of the last [`Self::signal_window`] failed, oldest
+    /// first.
     recent_errors: VecDeque<tokio::time::Instant>,
     /// When the last insert cycle ended, and the seconds it took.
     last_insert: Option<(tokio::time::Instant, f64)>,
+    /// The most rows buffered at once since the last flush tick.
+    peak_buffered: usize,
     /// Batches a failed insert handed back, and dead letters the DLQ did not
     /// take. On a transport with no re-delivery intake stays paused while any
     /// are held, and on Kafka each keeps the commit below it until it lands.
@@ -201,6 +204,7 @@ impl Orchestrator {
             sink_circuit_open: false,
             recent_errors: VecDeque::new(),
             last_insert: None,
+            peak_buffered: 0,
             received: Vec::new(),
             waiting: Vec::new(),
             dead_letters: Vec::new(),
@@ -474,17 +478,9 @@ impl Orchestrator {
 
         let mut buffer_manager = BufferManager::new(&self.config.buffer);
 
-        // Messages with no table schema yet. A full buffer stops Kafka's intake
-        // through the governor's gate, which keeps the consumer polling.
-        let schema_hold = match &self.governor {
-            Some(governor) if transport.commits_offsets() => {
-                let full = Arc::new(SchemaBufferFull::default());
-                governor.pressure().attach_source(Arc::clone(&full) as _);
-                Some(full)
-            }
-            _ => None,
-        };
-        let on_full = if redelivers && schema_hold.is_none() {
+        // Messages with no table schema yet. A full buffer pauses Kafka's intake,
+        // which keeps the consumer polling, unless self-regulation is off.
+        let on_full = if redelivers && self.governor.is_none() {
             OnFull::DeadLetter
         } else {
             OnFull::Backpressure
@@ -606,6 +602,15 @@ impl Orchestrator {
         let mut last_poll = std::time::Instant::now();
         let receive_bytes = value_share(self.memory_guard.limit_bytes()) / 4;
 
+        // With no routing field configured none of the engine's filters runs.
+        let pre_route_filters = self
+            .batch_engine
+            .as_ref()
+            .map(|engine| engine.config())
+            .filter(|engine| engine.routing_field.is_some())
+            .map(|engine| filters_from_config(&engine.pre_route_filters))
+            .unwrap_or_default();
+
         let mut early_flush = interval(EARLY_FLUSH_AGE);
         early_flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -622,9 +627,6 @@ impl Orchestrator {
             // Parsing waits with intake while a table's columns are unread.
             let room = only_copy || (!schema_full && self.has_room(&buffer_manager));
             let slice_next = room && self.has_unparsed();
-            if let Some(ref hold) = schema_hold {
-                hold.set(schema_full);
-            }
             log_schema_pause_edge(
                 &mut schema_pause_logged,
                 schema_full,
@@ -751,8 +753,8 @@ impl Orchestrator {
                         }
                     }
 
-                    // Read ahead of this tick's flush, and on an idle loader too.
-                    self.feed_load_signals(buffer_manager.stats().pending_rows);
+                    // Every tick, so an idle loader's fall back to 0.
+                    self.feed_load_signals();
 
                     // Push the per-pod Kafka inbound scaling signal into the
                     // ScalingPressure engine served to KEDA at /scaling/pressure. assigned_lag() sums lag over
@@ -769,9 +771,9 @@ impl Orchestrator {
 
                     // Check for buffers ready to flush
                     let batches = buffer_manager.get_ready_for_flush();
-                    // Read after the take, so it names only what stayed behind.
-                    let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
-                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
+                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, &mut buffer_manager, &mut pending_schema_buffer).await;
+                    // What stayed behind is the next tick's floor.
+                    self.peak_buffered = buffer_manager.pending_rows();
                     self.recheck_retired_held(&absent_tables, &stages.default_table, &resolve_tx);
                     // A flush blocked on a failing commit leaves the next tick
                     // already due, and the receive beside it would never finish.
@@ -782,8 +784,7 @@ impl Orchestrator {
                 () = self.unsettled.due(), if !self.unsettled.is_empty() => {
                     let held = self.take_unsettled_for(&absent_tables, &stages.default_table);
                     self.queue_dead_letters(held.dead_letters);
-                    let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
-                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), held.batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
+                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), held.batches, &mut buffer_manager, &mut pending_schema_buffer).await;
                 }
 
                 // The listed tables' columns first, then each table the resolver read.
@@ -918,8 +919,7 @@ impl Orchestrator {
                 _ = early_flush.tick(), if self.holds_answers => {
                     if transport.held_records() > 0 {
                         let batches = buffer_manager.take_older_than(EARLY_FLUSH_AGE);
-                        let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
-                        self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
+                        self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, &mut buffer_manager, &mut pending_schema_buffer).await;
                     }
                 }
 
@@ -1018,7 +1018,7 @@ impl Orchestrator {
                                 // one and never after it, which would rewind.
                                 self.forget_ended_ahead(&transport);
                                 let to_commit =
-                                    self.bounded_commit(received_offsets(fresh.iter()), &[]);
+                                    self.ahead.release(received_offsets(fresh.iter()), &[]);
                                 self.commit(&transport, to_commit).await;
                             }
                             if room && self.holds_answers {
@@ -1062,63 +1062,40 @@ impl Orchestrator {
                             let batch_start = std::time::Instant::now();
 
                             // === PRE-ROUTE PHASE (engine SIMD filter) ===
-                            // When batch engine is available, use SIMD pre-route to
-                            // skip full parse for messages that will be filtered/DLQ'd.
-                            // Messages that pass pre-route are processed by MessageProcessor.
-                            let pre_route_filtered = if let Some(ref engine) = self.batch_engine
-                                && engine.config().routing_field.is_some()
-                            {
-                                use scalo::worker::engine::pre_route::{
-                                    PreRouteOutcome, apply_filters, filters_from_config,
-                                };
-                                let filters = filters_from_config(&engine.config().pre_route_filters);
-                                let mut pass_indices: Vec<usize> = Vec::with_capacity(batch.len());
-                                let mut filtered_count: u64 = 0;
-                                let mut dlq_entries: Vec<(usize, String)> = Vec::new();
-
-                                for (idx, msg) in batch.iter().enumerate() {
-                                    // Each filter reads the field it names.
-                                    let outcome = apply_filters(&msg.payload, &filters);
-                                    match outcome {
-                                        PreRouteOutcome::Continue => pass_indices.push(idx),
-                                        PreRouteOutcome::Filtered => {
-                                            filtered_count += 1;
-                                            // Release memory for filtered messages
-                                            self.memory_guard.release(msg.admitted_bytes());
-                                            if self.holds_answers {
-                                                self.acks.settle(seq_of(msg.offset), DeliveryStatus::Dropped);
-                                            }
-                                        }
-                                        PreRouteOutcome::Dlq(reason) => {
-                                            dlq_entries.push((idx, reason));
+                            // A record a filter drops or dead-letters is never parsed.
+                            let mut passing: Vec<&crate::kafka::KafkaMessage> =
+                                Vec::with_capacity(batch.len());
+                            let mut filtered_count: u64 = 0;
+                            // Pre-route failures only the DLQ can take.
+                            let mut rejected = Vec::new();
+                            let mut causes = super::coordinator::DlqCauses::default();
+                            for msg in &batch {
+                                // Each filter reads the field it names.
+                                match apply_filters(&msg.payload, &pre_route_filters) {
+                                    PreRouteOutcome::Continue => passing.push(msg),
+                                    PreRouteOutcome::Filtered => {
+                                        filtered_count += 1;
+                                        self.memory_guard.release(msg.admitted_bytes());
+                                        if self.holds_answers {
+                                            self.acks.settle(seq_of(msg.offset), DeliveryStatus::Dropped);
                                         }
                                     }
-                                }
-
-                                if filtered_count > 0 {
-                                    debug!(filtered = filtered_count, "Pre-route filtered messages (SIMD)");
-                                    self.stats.messages_processed += filtered_count;
-                                    if let Some(ref m) = self.metrics {
-                                        m.record_filtered(filtered_count);
+                                    PreRouteOutcome::Dlq(reason) => {
+                                        causes.count("pre_route", &reason, None, &reason, msg);
+                                        rejected.push(super::coordinator::dead_letter(msg, reason));
+                                        self.memory_guard.release(msg.admitted_bytes());
                                     }
                                 }
-
-                                // Pre-route failures only the DLQ can take.
-                                let mut rejected = Vec::with_capacity(dlq_entries.len());
-                                let mut causes = super::coordinator::DlqCauses::default();
-                                for (idx, reason) in dlq_entries {
-                                    let msg = &batch[idx];
-                                    causes.count("pre_route", &reason, None, &reason, msg);
-                                    rejected.push(super::coordinator::dead_letter(msg, reason));
-                                    self.memory_guard.release(msg.admitted_bytes());
+                            }
+                            if filtered_count > 0 {
+                                debug!(filtered = filtered_count, "Pre-route filtered messages (SIMD)");
+                                self.stats.messages_processed += filtered_count;
+                                if let Some(ref m) = self.metrics {
+                                    m.record_filtered(filtered_count);
                                 }
-                                causes.log();
-                                self.queue_dead_letters(rejected);
-
-                                Some(pass_indices)
-                            } else {
-                                None // No pre-route — process all messages
-                            };
+                            }
+                            causes.log();
+                            self.queue_dead_letters(rejected);
 
                             // === PARALLEL PHASE ===
                             // Create immutable processor (borrows caches as &)
@@ -1139,29 +1116,14 @@ impl Orchestrator {
                                 default_table: &stages.default_table,
                             };
 
-                            // Process batch on the engine's pool, else sequentially. Pre-route indices filter which messages
-                            // get processed (filtered/DLQ'd messages are skipped).
-                            let pool = self.batch_engine.as_ref().map(|e| e.pool());
-
+                            // On the engine's pool, else sequentially.
                             let results: Vec<crate::Result<super::types::ProcessedMessage>> =
-                                match (&pre_route_filtered, pool) {
-                                    // Pre-route active + pool: process only passing messages in parallel
-                                    (Some(indices), Some(pool)) => {
-                                        let msgs_to_process: Vec<&crate::kafka::KafkaMessage> =
-                                            indices.iter().map(|&i| &batch[i]).collect();
-                                        pool.process_batch(&msgs_to_process, |msg| processor.process(msg))
+                                match self.batch_engine.as_ref().map(|engine| engine.pool()) {
+                                    Some(pool) => {
+                                        pool.process_batch(&passing, |msg| processor.process(msg))
                                     }
-                                    // Pre-route active, no pool: process only passing messages sequentially
-                                    (Some(indices), None) => {
-                                        indices.iter().map(|&i| processor.process(&batch[i])).collect()
-                                    }
-                                    // No pre-route + pool: process all in parallel
-                                    (None, Some(pool)) => {
-                                        pool.process_batch(&batch, |msg| processor.process(msg))
-                                    }
-                                    // No pre-route, no pool: sequential fallback
-                                    (None, None) => {
-                                        batch.iter().map(|msg| processor.process(msg)).collect()
+                                    None => {
+                                        passing.iter().map(|msg| processor.process(msg)).collect()
                                     }
                                 };
                             // Its cache snapshots would make a write during the flush copy the map.
@@ -1178,15 +1140,7 @@ impl Orchestrator {
                                 pending_schema: &mut pending_schema_buffer,
                                 absent_tables: &absent_tables,
                             };
-                            // When pre-route is active, results only contain passing
-                            // messages — build the matching message slice.
-                            let mut outcome = if let Some(ref indices) = pre_route_filtered {
-                                let filtered_batch: Vec<&crate::kafka::KafkaMessage> =
-                                    indices.iter().map(|&i| &batch[i]).collect();
-                                coordinator.apply_results_refs(results, &filtered_batch)
-                            } else {
-                                coordinator.apply_results(results, &batch)
-                            };
+                            let mut outcome = coordinator.apply_results(results, passing);
                             self.queue_dead_letters(std::mem::take(&mut outcome.dead_letters));
 
                             let batch_elapsed = batch_start.elapsed();
@@ -1220,6 +1174,8 @@ impl Orchestrator {
 
                             // Update buffer stats (once per batch, not per message)
                             let buf_stats = buffer_manager.stats();
+                            // Rows only arrive here, so this is the depth ahead of any flush.
+                            self.peak_buffered = self.peak_buffered.max(buf_stats.pending_rows);
                             if let Some(ref m) = self.metrics {
                                 m.update_buffer_stats(
                                     buf_stats.pending_rows,
@@ -1268,17 +1224,13 @@ impl Orchestrator {
                                 }
                             }
 
-                            // Single-pass flush check: get_ready_for_flush() returns empty if
-                            // nothing is ready — no separate should_flush() guard needed
                             let mut batches = buffer_manager.get_ready_for_flush();
                             let crowded = !self.has_room(&buffer_manager);
                             if crowded {
                                 batches.extend(buffer_manager.flush_all());
                             }
                             if !batches.is_empty() {
-                                // Read after the take, so it names only what stayed behind.
-                                let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
-                                self.flush_batches_transport(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
+                                self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, &mut buffer_manager, &mut pending_schema_buffer).await;
                             }
                             let share = value_share(self.memory_guard.limit_bytes());
                             if crowded
@@ -1337,13 +1289,11 @@ impl Orchestrator {
         if !final_batches.is_empty() {
             info!(batches = final_batches.len(), "Flushing remaining buffers");
         }
-        let still_held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
         self.flush_or_settle(
             &inserter,
             &transport,
             dlq.as_ref(),
             final_batches,
-            still_held,
             &mut buffer_manager,
             &mut pending_schema_buffer,
         )
@@ -1356,7 +1306,7 @@ impl Orchestrator {
             &buffer_manager,
             &pending_schema_buffer,
         ));
-        let owed = self.bounded_commit(Vec::new(), &held);
+        let owed = self.ahead.release(Vec::new(), &held);
         self.commit(&transport, owed).await;
         self.release_settled(&transport).await;
         if self.acks.open() > 0 {
@@ -1415,54 +1365,28 @@ impl Orchestrator {
     ///
     /// A batch is per TABLE; a Kafka commit is per PARTITION. Committing batch
     /// by batch therefore buries whatever another table withheld on the same
-    /// partition -- see [`committable_offsets`], which makes that decision.
+    /// partition -- see [`WrittenAhead::release`], which makes that decision.
     ///
-    /// `still_held` is the caller's post-take [`unplaced_offsets`]: rows in a
-    /// buffer that was not ready this cycle and messages waiting on a schema,
-    /// none of them written anywhere durable yet. Queued dead letters go to the
-    /// DLQ in the same cycle, before the commit. A batch whose insert failed and
-    /// a dead letter the DLQ refused are held in `unsettled` for another attempt,
-    /// and every held row bounds this commit and each one after it until it lands.
-    ///
-    /// Before anything is written, every row of a partition whose lease has
-    /// ended is discarded from `batches`, `buffers`, `pending` and the holds.
+    /// `still_held` is the [`unplaced_offsets`]: rows in a buffer that was not
+    /// ready this cycle and messages waiting on a schema, none of them written
+    /// anywhere durable yet. Queued dead letters go to the DLQ in the same cycle,
+    /// before the commit. A batch whose insert failed and a dead letter the DLQ
+    /// refused are held in `unsettled` for another attempt, and every held row
+    /// bounds this commit and each one after it until it lands.
     async fn flush_batches_transport(
         &mut self,
         inserter: &Inserter,
         transport: &TransportBackend,
         dlq: Option<&Arc<Dlq>>,
-        mut batches: Vec<FlushBatch>,
+        batches: Vec<FlushBatch>,
         still_held: Vec<KafkaOffset>,
-        buffers: &mut BufferManager,
-        pending: &mut PendingSchemaBuffer,
     ) {
         use std::time::Instant;
 
-        self.discard_revoked(transport, &mut batches, buffers, pending);
         let batch_count = batches.len();
         let total_rows: usize = batches.iter().map(|b| b.rows.len()).sum();
 
         debug!(batches = batch_count, rows = total_rows, "Flushing batches");
-
-        // Extract per-batch offsets and byte sizes — enables independent commit and memory release.
-        // A failure in Table A must not block offset commit for Table B.
-        let mut per_batch_offsets: Vec<Vec<KafkaOffset>> = Vec::with_capacity(batches.len());
-        let mut per_batch_bytes: Vec<u64> = Vec::with_capacity(batches.len());
-        let mut per_batch_tables: Vec<String> = Vec::with_capacity(batches.len());
-        let mut per_batch_payloads: Vec<Vec<Bytes>> = Vec::with_capacity(batches.len());
-        let batches_for_insert: Vec<FlushBatch> = batches
-            .into_iter()
-            .map(|mut b| {
-                per_batch_offsets.push(std::mem::take(&mut b.offsets));
-                // What receipt reserved, whether or not the capture mode kept the payload.
-                per_batch_bytes.push(b.reserved_bytes());
-                per_batch_tables.push(b.table.to_string());
-                // Refcount clones only, so a permanently rejected batch can still
-                // reach the DLQ without copying any payload.
-                per_batch_payloads.push(b.raw_payloads.clone());
-                b
-            })
-            .collect();
 
         // Inserter in-flight / queue depth: the number of insert
         // tasks the inserter runs concurrently this cycle (bounded by its
@@ -1474,9 +1398,7 @@ impl Orchestrator {
         let start = Instant::now();
         // Salvage is on by default: one unencodable row costs one row, not the
         // whole batch it happened to share a flush with.
-        let results = inserter
-            .insert_batches_with_salvage(batches_for_insert)
-            .await;
+        let results = inserter.insert_batches_with_salvage(batches).await;
         let latency = start.elapsed().as_secs_f64();
 
         // Drain the in-flight gauge once the concurrent inserts complete.
@@ -1515,17 +1437,13 @@ impl Orchestrator {
         // written.
         let mut dead_letters = self.take_queued_dead_letters();
 
-        for (((((_, mut result), offsets), batch_bytes), table), payloads) in results
-            .into_iter()
-            .zip(per_batch_offsets)
-            .zip(per_batch_bytes)
-            .zip(per_batch_tables)
-            .zip(per_batch_payloads)
-        {
+        for result in results {
+            // What receipt reserved, whether or not the capture mode kept the payload.
+            let batch_bytes = result.batch.reserved_bytes();
             // A held batch keeps its bytes tracked until it lands; any other
             // outcome leaves the rows in ClickHouse, the dead-letter hand-over,
             // Kafka or the sender waiting on its answer.
-            if self.holds_answers || result.unsettled.is_none() {
+            if self.holds_answers || result.is_settled() {
                 self.memory_guard.release(batch_bytes);
             }
             if result.reached_server() {
@@ -1545,86 +1463,69 @@ impl Orchestrator {
             }
 
             let table_missing = result.table_missing();
+            let batch = result.batch;
             match result.disposition {
                 BatchDisposition::Retry(reason) => {
                     cycle_err += 1;
                     self.note_insert_error();
+                    let rows = batch.rows.len();
                     if self.holds_answers {
                         warn!(
-                            table = %table,
-                            rows = payloads.len(),
+                            table = %batch.table,
+                            rows,
                             error = %reason,
                             "Batch insert failed, answering its senders to retry"
                         );
-                        self.settle_offsets(&offsets, DeliveryStatus::Errored);
+                        self.settle_offsets(&batch.offsets, DeliveryStatus::Errored);
                         continue;
                     }
-                    match result.unsettled {
-                        Some(mut batch) => {
-                            if redelivers {
-                                error!(
-                                    table = %table,
-                                    rows = payloads.len(),
-                                    error = %reason,
-                                    "Batch insert failed, holding it and keeping the Kafka commit below it until it lands"
-                                );
-                            } else {
-                                warn!(
-                                    table = %table,
-                                    rows = payloads.len(),
-                                    error = %reason,
-                                    "Batch insert failed, holding it and pausing intake until it lands"
-                                );
-                            }
-                            batch.offsets = offsets;
-                            self.unsettled.hold(batch, table_missing);
-                        }
-                        None if redelivers => {
-                            error!(
-                                table = %table,
-                                rows = payloads.len(),
-                                error = %reason,
-                                "Batch insert failed with no batch returned to hold -- its offsets stay uncommitted until a restart re-reads them from Kafka"
-                            );
-                            self.unsettled.await_reread(&offsets);
-                        }
-                        None => {
-                            error!(
-                                table = %table,
-                                rows = payloads.len(),
-                                error = %reason,
-                                "Batch insert failed with no batch returned to hold, and no upstream copy -- rows lost"
-                            );
-                            self.record_rows_lost(payloads.len());
-                        }
+                    if redelivers {
+                        error!(
+                            table = %batch.table,
+                            rows,
+                            error = %reason,
+                            "Batch insert failed, holding it and keeping the Kafka commit below it until it lands"
+                        );
+                    } else {
+                        warn!(
+                            table = %batch.table,
+                            rows,
+                            error = %reason,
+                            "Batch insert failed, holding it and pausing intake until it lands"
+                        );
                     }
+                    self.unsettled.hold(batch, table_missing);
                 }
                 BatchDisposition::Settled if result.failed.is_empty() => {
                     cycle_ok += 1;
-                    self.settle_offsets(&offsets, DeliveryStatus::Delivered);
-                    committable.extend(offsets);
+                    self.settle_offsets(&batch.offsets, DeliveryStatus::Delivered);
+                    committable.extend(batch.offsets);
                 }
                 BatchDisposition::Settled => {
                     // The sink answered, so the circuit gate must not read this
                     // cycle as a dead sink.
                     cycle_ok += 1;
                     self.note_insert_error();
-                    attach_row_offsets(&mut result.failed, &offsets);
-                    self.settle_inserted(&offsets, &result.failed);
-                    note_permanent_rejects(&self.metrics, &table, &result.failed);
+                    self.settle_inserted(&batch.offsets, &result.failed);
+                    let codes =
+                        note_permanent_rejects(self.metrics.as_ref(), &batch.table, &result.failed);
                     error!(
-                        table = %table,
+                        table = %batch.table,
                         inserted = result.inserted,
                         rejected = result.failed.len(),
-                        codes = ?result.failed.iter().filter_map(|r| r.code).collect::<BTreeSet<_>>(),
+                        rows_by_code = ?codes,
                         "Rows permanently rejected, routing them to the DLQ."
                     );
-                    let unplaceable =
-                        queue_rejected(&table, &payloads, &result.failed, &mut dead_letters);
-                    self.hold_unplaceable(&table, &unplaceable, redelivers);
+                    let unplaceable = queue_rejected(
+                        &batch.table,
+                        &batch.raw_payloads,
+                        &result.failed,
+                        &mut dead_letters,
+                    );
+                    self.hold_unplaceable(&batch.table, &unplaceable, redelivers);
                     // A rejected row the DLQ refuses below is held, and its own
                     // offset keeps the commit below it.
-                    committable.extend(offsets);
+                    committable.extend(batch.offsets);
                 }
             }
         }
@@ -1643,7 +1544,7 @@ impl Orchestrator {
             withheld.clear();
         }
         self.forget_ended_ahead(transport);
-        let to_commit = self.bounded_commit(committable, &withheld);
+        let to_commit = self.ahead.release(committable, &withheld);
         self.commit(transport, to_commit).await;
 
         // Refresh the ClickHouse rows-per-second gauge once per flush cycle.
@@ -1684,24 +1585,31 @@ impl Orchestrator {
         }
     }
 
-    /// Set the scaling signals that describe the loader's own load: the rows
-    /// buffered now, the last insert's latency, and the failed inserts of the
-    /// last [`SIGNAL_WINDOW`]. A latency older than that reads 0, so an idle or
-    /// recovered loader stops asking for pods.
-    fn feed_load_signals(&mut self, buffered_rows: usize) {
+    /// How far back the `errors` and `insert_latency` signals look: always past the
+    /// flush tick that reads them, so neither ages out unread.
+    fn signal_window(&self) -> Duration {
+        SIGNAL_WINDOW + Duration::from_secs(self.config.buffer.flush_age_secs)
+    }
+
+    /// Set the scaling signals that describe the loader's own load: the most rows
+    /// buffered since the last call, the last insert's latency, and the failed
+    /// inserts of the last [`Self::signal_window`]. A latency older than that reads
+    /// 0, so an idle or recovered loader stops asking for pods.
+    fn feed_load_signals(&mut self) {
+        let window = self.signal_window();
         while self
             .recent_errors
             .front()
-            .is_some_and(|at| at.elapsed() >= SIGNAL_WINDOW)
+            .is_some_and(|at| at.elapsed() >= window)
         {
             self.recent_errors.pop_front();
         }
         if let Some(ref scaling) = self.scaling {
             let latency = self
                 .last_insert
-                .filter(|(at, _)| at.elapsed() < SIGNAL_WINDOW)
+                .filter(|(at, _)| at.elapsed() < window)
                 .map_or(0.0, |(_, seconds)| seconds);
-            scaling.set_component("buffer_depth", buffered_rows as f64);
+            scaling.set_component("buffer_depth", self.peak_buffered as f64);
             scaling.set_component("insert_latency", latency);
             scaling.set_component("errors", self.recent_errors.len() as f64);
         }
@@ -1851,21 +1759,7 @@ impl Orchestrator {
     fn dlq_commit(&mut self, mut withheld: Vec<KafkaOffset>) -> Vec<KafkaOffset> {
         withheld.extend(self.unsettled.offsets());
         let placed = std::mem::take(&mut self.dlq_placed);
-        self.bounded_commit(placed, &withheld)
-    }
-
-    /// What to commit for the `written` offsets while `withheld` rows are
-    /// unwritten: everything below them, and what was written above them
-    /// earlier once they land.
-    fn bounded_commit(
-        &mut self,
-        written: Vec<KafkaOffset>,
-        withheld: &[KafkaOffset],
-    ) -> Vec<KafkaOffset> {
-        let mut ready = Vec::new();
-        self.ahead.release(&written, withheld, &mut ready);
-        ready.extend(committable_offsets(written, withheld));
-        ready
+        self.ahead.release(placed, &withheld)
     }
 
     /// Commit `offsets`, keeping them for a later commit if the broker does not
@@ -2052,18 +1946,23 @@ impl Orchestrator {
 
     /// Flush `batches`, or with none to flush hand the queued dead letters to
     /// the DLQ on their own.
+    ///
+    /// Before anything is written, every row of a partition whose lease has
+    /// ended is discarded from `batches`, `buffers`, `pending` and the holds.
+    /// What `buffers` and `pending` still hold then bounds the commit, so the
+    /// caller takes `batches` out of them first.
     async fn flush_or_settle(
         &mut self,
         inserter: &Inserter,
         transport: &TransportBackend,
         dlq: Option<&Arc<Dlq>>,
         mut batches: Vec<FlushBatch>,
-        still_held: Vec<KafkaOffset>,
         buffers: &mut BufferManager,
         pending: &mut PendingSchemaBuffer,
     ) {
+        self.discard_revoked(transport, &mut batches, buffers, pending);
+        let still_held = unplaced_offsets(self.unparsed(), buffers, pending);
         if batches.is_empty() {
-            self.discard_revoked(transport, &mut batches, buffers, pending);
             let dead_letters = self.take_queued_dead_letters();
             let dlq_deadline = tokio::time::Instant::now() + DLQ_ROUTE_DEADLINE;
             self.settle_dead_letters(transport, dlq, dead_letters, dlq_deadline)
@@ -2072,16 +1971,14 @@ impl Orchestrator {
             self.forget_ended_ahead(transport);
             let to_commit = if self.commits_at_receipt {
                 self.dlq_placed.clear();
-                self.bounded_commit(Vec::new(), &[])
+                self.ahead.release(Vec::new(), &[])
             } else {
                 self.dlq_commit(still_held)
             };
             self.commit(transport, to_commit).await;
         } else {
-            self.flush_batches_transport(
-                inserter, transport, dlq, batches, still_held, buffers, pending,
-            )
-            .await;
+            self.flush_batches_transport(inserter, transport, dlq, batches, still_held)
+                .await;
         }
     }
 
@@ -2908,9 +2805,10 @@ fn not_read(mut tables: Vec<String>, read: &VecDeque<TableResolutionResult>) -> 
     tables
 }
 
-/// How far back the `errors` and `insert_latency` scaling signals look. Four of
-/// the contract's 15 s KEDA polls, and a batch held for retry fails up to 12
-/// times in it, so `saturation_errors` is about 8 batches failing throughout.
+/// How far back the `errors` and `insert_latency` scaling signals look, on top of
+/// the flush age. Four of the contract's 15 s KEDA polls, and a batch held for
+/// retry fails about 12 times in it, so `saturation_errors` is about 8 batches
+/// failing throughout.
 const SIGNAL_WINDOW: Duration = Duration::from_mins(1);
 
 /// How long the start, or a reload, waits on the listed tables' columns before
@@ -2966,31 +2864,6 @@ fn listed_resolution(schema: crate::clickhouse::TableSchema) -> TableResolutionR
         comment: Some(schema.comment.clone()),
         column_directives: Some(column_directives(schema.column_comments())),
         schema: SchemaResolution::Resolved(schema),
-    }
-}
-
-/// Full pending-schema buffer, as pressure on the inbound gate.
-#[derive(Default)]
-struct SchemaBufferFull(std::sync::atomic::AtomicBool);
-
-impl SchemaBufferFull {
-    fn set(&self, full: bool) {
-        self.0.store(full, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-impl PressureSource for SchemaBufferFull {
-    fn name(&self) -> &'static str {
-        "schema_buffer_full"
-    }
-
-    fn sample(&self) -> Pressure {
-        let full = self.0.load(std::sync::atomic::Ordering::Relaxed);
-        Pressure::new(if full { 1.0 } else { 0.0 })
-    }
-
-    fn is_hard(&self) -> bool {
-        true
     }
 }
 
@@ -3560,69 +3433,6 @@ fn log_schema_pause_edge(
 /// Tables a full pending-schema buffer names when it stops intake.
 const SCHEMA_PAUSE_TABLES_LOGGED: usize = 5;
 
-/// Which of a flush cycle's offsets may actually be committed.
-///
-/// Kafka's commit is a per-PARTITION watermark, not a per-message ack: scalo's
-/// `build_commit_tpl` takes the highest offset per partition and SETS it as
-/// `highest + 1`. A flush batch, though, is per TABLE, and one partition feeds
-/// many tables through `source_to_table`. So committing batch by batch buries
-/// whatever a sibling table withheld:
-///
-/// ```text
-/// partition 0: offset 100 -> dfe.foo, 101 -> dfe.bar, 102 -> dfe.foo
-/// batch dfe.foo [100, 102] succeeds -> commits partition 0 at 103
-/// batch dfe.bar [101]      withheld -> unreachable, in neither CH nor the DLQ
-/// ```
-///
-/// The watermark is therefore computed once for the whole cycle: on each
-/// partition, everything at or above the LOWEST withheld offset is dropped from
-/// the commit, so the stored watermark can never pass a row that still needs to
-/// come back. Rows above it re-deliver as duplicates, which is what at-least-
-/// once buys.
-///
-/// This also settles a second hazard: `BufferManager::get_ready_for_flush`
-/// iterates an `FxHashMap`, so batch order is nondeterministic and a low-offset
-/// batch committing after a high one would rewind the watermark. One commit
-/// per cycle cannot rewind.
-///
-/// `withheld` carries every offset whose row is not placed yet: rows in a buffer
-/// that was not ready to flush or waiting on a schema, and rows held for another
-/// attempt -- a batch whose insert failed, or a dead letter the DLQ refused.
-/// All of them bound the watermark, because the consumer never reads any of
-/// them again, so only an uncommitted offset brings one back after a crash.
-///
-/// `withheld` may name partitions absent from `committable` and vice versa;
-/// both are handled.
-fn committable_offsets(
-    committable: Vec<KafkaOffset>,
-    withheld: &[KafkaOffset],
-) -> Vec<KafkaOffset> {
-    if withheld.is_empty() {
-        return committable;
-    }
-
-    let mut floor: rustc_hash::FxHashMap<(&str, i32), i64> = rustc_hash::FxHashMap::default();
-    for off in withheld {
-        floor
-            .entry((&*off.topic, off.partition))
-            .and_modify(|lowest| {
-                if off.offset < *lowest {
-                    *lowest = off.offset;
-                }
-            })
-            .or_insert(off.offset);
-    }
-
-    committable
-        .into_iter()
-        .filter(|off| {
-            floor
-                .get(&(&*off.topic, off.partition))
-                .is_none_or(|lowest| off.offset < *lowest)
-        })
-        .collect()
-}
-
 /// Commit `offsets`, trying again for [`COMMIT_RETRY_WINDOW`] because scalo
 /// hands back a commit sent under a generation the group has left, and dropping
 /// one for written rows lets the partition's next owner write them again.
@@ -3727,36 +3537,37 @@ fn dlq_accepts(dlq: Option<&Arc<Dlq>>) -> bool {
     dlq.is_some_and(|d| d.is_enabled())
 }
 
-/// Surface a batch's permanently rejected rows: a metric per row and one
-/// security event for the batch.
-fn note_permanent_rejects(metrics: &Option<Metrics>, table: &str, failed: &[FailedRow]) {
-    let Some(first) = failed.first() else {
-        return;
-    };
-    if let Some(m) = metrics {
-        for row in failed {
-            m.record_permanent_reject(table, row.code);
-        }
-    }
-    let summary = format!(
-        "clickhouse_permanent_reject table={table}: {}",
-        first.reason
-    );
-    super::coordinator::record_dlq_routed(
-        "clickhouse_permanent_reject",
-        &summary,
-        &format!("table={table}"),
-    );
-}
-
-/// Give each rejected row the offset of its row in the batch, which the
-/// inserter cannot: the flush path hands it the batch without its offsets.
-fn attach_row_offsets(failed: &mut [FailedRow], offsets: &[KafkaOffset]) {
+/// Count a batch's permanently rejected rows by the server's code, `none` where
+/// the loader refused the row itself, and raise one security event for the batch.
+fn note_permanent_rejects(
+    metrics: Option<&Metrics>,
+    table: &str,
+    failed: &[FailedRow],
+) -> BTreeMap<String, u64> {
+    let mut codes: BTreeMap<Option<i32>, u64> = BTreeMap::new();
     for row in failed {
-        if row.offset.is_none() {
-            row.offset = offsets.get(row.row_index).cloned();
+        *codes.entry(row.code).or_default() += 1;
+    }
+    let codes: BTreeMap<String, u64> = codes
+        .into_iter()
+        .map(|(code, rows)| (code.map_or_else(|| "none".into(), |c| c.to_string()), rows))
+        .collect();
+    if let Some(m) = metrics {
+        for (code, rows) in &codes {
+            m.record_permanent_rejects(table, code, *rows);
         }
     }
+    if let Some(first) = failed.first() {
+        super::coordinator::record_dlq_routed(
+            "clickhouse_permanent_reject",
+            &format!(
+                "clickhouse_permanent_reject table={table}: {}",
+                first.reason
+            ),
+            &format!("table={table}"),
+        );
+    }
+    codes
 }
 
 /// The DLQ entry for one permanently rejected row, or `None` when there are
@@ -4517,26 +4328,31 @@ mod tests {
         ServerState::new(Metrics::new(&manager), scaling)
     }
 
+    #[test_case::test_case(5 ; "the default flush age")]
+    #[test_case::test_case(3_600 ; "a flush age past the window alone")]
     #[tokio::test(start_paused = true)]
-    async fn the_load_signals_fall_back_to_zero_on_a_recovered_loader() {
-        let config = Config::default();
+    async fn the_load_signals_fall_back_to_zero_on_a_recovered_loader(flush_age: u64) {
+        let mut config = Config::default();
+        config.buffer.flush_age_secs = flush_age;
         let scaling = Arc::new(ScalingPressure::new(
             scalo::scaling::ScalingPressureConfig::default(),
             config.scaling.components(),
         ));
         let mut orchestrator = Orchestrator::new(config).with_scaling(Arc::clone(&scaling));
+        let window = orchestrator.signal_window().as_secs();
+        assert!(window > flush_age, "a signal ages out before the next tick");
 
         // Each step: seconds since the last, inserts failing then, the seconds an
-        // insert took, rows buffered, and the depth, latency and errors read.
+        // insert took, the most rows buffered, and the depth, latency and errors read.
         for (step, (wait, failed, took, rows, read)) in [
             (0, 0, None, 0, [0.0, 0.0, 0.0]),
             (0, 3, Some(2.0), 40, [40.0, 2.0, 3.0]),
             (30, 2, None, 7, [7.0, 2.0, 5.0]),
-            (29, 0, None, 0, [0.0, 2.0, 5.0]),
+            (window - 31, 0, None, 0, [0.0, 2.0, 5.0]),
             (1, 0, None, 0, [0.0, 0.0, 2.0]),
             (30, 0, Some(0.5), 0, [0.0, 0.5, 0.0]),
-            (600, 1, None, 0, [0.0, 0.0, 1.0]),
-            (60, 0, None, 0, [0.0, 0.0, 0.0]),
+            (10 * window, 1, None, 0, [0.0, 0.0, 1.0]),
+            (window, 0, None, 0, [0.0, 0.0, 0.0]),
         ]
         .into_iter()
         .enumerate()
@@ -4548,7 +4364,8 @@ mod tests {
             if let Some(seconds) = took {
                 orchestrator.last_insert = Some((tokio::time::Instant::now(), seconds));
             }
-            orchestrator.feed_load_signals(rows);
+            orchestrator.peak_buffered = rows;
+            orchestrator.feed_load_signals();
             let components = scaling.snapshot().components;
             let signals = ["buffer_depth", "insert_latency", "errors"].map(|name| {
                 components
@@ -6187,39 +6004,29 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_row_takes_its_offset_from_the_batch_by_index() {
-        // The inserter sees the batch without offsets, so every row it rejects
-        // arrives naming none; without one a refused dead letter bounds nothing.
-        let mut failed: Vec<FailedRow> = [1, 3, 9]
-            .into_iter()
-            .map(|row_index| FailedRow {
-                row_index,
-                offset: None,
-                code: None,
-                reason: "code 469".to_string(),
-                row_json: None,
-            })
-            .collect();
-        failed.push(FailedRow {
-            row_index: 0,
-            offset: Some(offset("other", 2, 5)),
-            code: None,
-            reason: "code 469".to_string(),
-            row_json: None,
-        });
-        let batch: Vec<KafkaOffset> = (40..44).map(|off| offset("dfe-events", 0, off)).collect();
+    fn a_rejected_batch_is_counted_by_code_and_names_the_rows_with_none() {
+        let mut failed = rejected_rows(4, "refused");
+        failed[0].code = Some(469);
+        failed[1].code = Some(117);
+        failed[3].code = Some(469);
+        let manager =
+            scalo::metrics::MetricsManager::with_config(scalo::metrics::MetricsConfig::offline(""));
+        let metrics = Metrics::new(&manager);
+        let recorder = crate::metrics::counting::CountingRecorder::default();
+        let _local = metrics::set_default_local_recorder(&recorder);
 
-        attach_row_offsets(&mut failed, &batch);
+        let logged = note_permanent_rejects(Some(&metrics), "dfe.main", &failed);
 
-        let named: Vec<Option<i64>> = failed
-            .iter()
-            .map(|row| row.offset.as_ref().map(|o| o.offset))
-            .collect();
+        let want = [("117", 1), ("469", 2), ("none", 1)];
         assert_eq!(
-            named,
-            vec![Some(41), Some(43), None, Some(5)],
-            "each row names its own batch offset, and one it already had stays"
+            logged,
+            want.map(|(code, rows)| (code.to_string(), rows)).into()
         );
+        let counter = crate::metrics::names::PERMANENT_REJECT_TOTAL;
+        for (code, rows) in want {
+            assert_eq!(recorder.labelled(counter, "code", code), rows, "{code}");
+        }
+        assert_eq!(recorder.labelled(counter, "table", "dfe.main"), 4);
     }
 
     /// Rows 0 and 2 carry payloads; row 1 carries neither a raw payload nor a
@@ -6231,16 +6038,17 @@ mod tests {
             Bytes::from_static(b"{\"n\":2}"),
         ];
         let batch: Vec<KafkaOffset> = (40..43).map(|off| offset("dfe-events", 0, off)).collect();
-        let mut failed: Vec<FailedRow> = (0..3)
-            .map(|row_index| FailedRow {
+        let failed: Vec<FailedRow> = batch
+            .iter()
+            .enumerate()
+            .map(|(row_index, offset)| FailedRow {
                 row_index,
-                offset: None,
+                offset: Some(offset.clone()),
                 code: None,
                 reason: "code 117".to_string(),
                 row_json: None,
             })
             .collect();
-        attach_row_offsets(&mut failed, &batch);
         (payloads, batch, failed)
     }
 
@@ -6850,6 +6658,19 @@ mod tests {
     // ========================================================================
     // Cycle-wide commit watermark
     // ========================================================================
+
+    /// The offsets of one cycle that wrote `written` its commit covers, less any
+    /// the ledger adds for the row just below a held one.
+    fn committable_offsets(
+        written: Vec<KafkaOffset>,
+        withheld: &[KafkaOffset],
+    ) -> Vec<KafkaOffset> {
+        let commit = WrittenAhead::default().release(written.clone(), withheld);
+        written
+            .into_iter()
+            .filter(|off| commit.iter().any(|c| c.place() == off.place()))
+            .collect()
+    }
 
     #[tokio::test]
     async fn a_withheld_offset_is_never_buried_by_a_committed_one() {

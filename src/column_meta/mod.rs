@@ -199,8 +199,8 @@ impl ColumnMetaCache {
     }
 
     /// Number of tables with a DDL layer.
-    #[must_use]
-    pub fn ddl_tables(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn ddl_tables(&self) -> usize {
         self.ddl.read().len()
     }
 

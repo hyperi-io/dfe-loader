@@ -67,7 +67,7 @@ fn parse_and_route(messages: &[&[u8]], router: &Router) -> Vec<(String, Value)> 
         .iter()
         .map(|&payload| {
             let value: Value = sonic_rs::from_slice(payload).expect("parse");
-            let route = router.route_value(&value);
+            let route = router.route_value_on_topic(&value, "").0;
             let destination = match &route {
                 RouteResult::Table(t) => t.clone(),
                 RouteResult::Dlq(r) => r.clone(),
@@ -87,7 +87,7 @@ fn full_pipeline(
         .iter()
         .map(|&payload| {
             let value: Value = sonic_rs::from_slice(payload).expect("parse");
-            let route = router.route_value(&value);
+            let route = router.route_value_on_topic(&value, "").0;
             let destination = match &route {
                 RouteResult::Table(t) => t.clone(),
                 RouteResult::Dlq(r) => r.clone(),

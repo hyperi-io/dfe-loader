@@ -111,7 +111,6 @@ fn test_schema_cache_invalidation() {
 fn test_schema_cache_with_config() {
     let config = SchemaCacheConfig {
         ttl_secs: 300,
-        auto_refresh: true,
         refresh_interval_secs: 60,
         refresh_headroom_secs: 30,
     };
@@ -131,7 +130,6 @@ fn test_schema_cache_ttl_expiry() {
     // Use a very short TTL for testing
     let config = SchemaCacheConfig {
         ttl_secs: 1, // 1 second TTL
-        auto_refresh: false,
         refresh_interval_secs: 60,
         refresh_headroom_secs: 0,
     };
@@ -156,7 +154,6 @@ fn test_schema_cache_ttl_expiry() {
 fn test_schema_cache_needs_refresh() {
     let config = SchemaCacheConfig {
         ttl_secs: 5,
-        auto_refresh: true,
         refresh_interval_secs: 60,
         refresh_headroom_secs: 3, // Refresh when 3 seconds left
     };
@@ -312,7 +309,6 @@ async fn test_schema_cache_background_refresh_keeps_warm() {
     // Short timings — proves the background refresh actually ran
     let config = SchemaCacheConfig {
         ttl_secs: 2,
-        auto_refresh: true,
         refresh_interval_secs: 1, // wake every 1s
         refresh_headroom_secs: 1, // refresh when 1s left → triggers around t=1s
     };
@@ -409,8 +405,6 @@ async fn test_schema_cache_background_refresh_keeps_warm() {
 fn test_schema_cache_config_defaults() {
     let config = SchemaCacheConfig::default();
     assert_eq!(config.ttl_secs, 300);
-    // auto_refresh on by default — see issue #25 (silent extractor→transformer fallback on TTL expiry).
-    assert!(config.auto_refresh);
     assert_eq!(config.refresh_interval_secs, 60);
     assert_eq!(config.refresh_headroom_secs, 30);
 }

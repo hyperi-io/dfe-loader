@@ -19,8 +19,8 @@
 //!   - Server overloaded, memory limits, network timeouts
 //! - **Data**: Salvage to isolate bad rows, DLQ those rows only
 //!   - Type mismatches, corrupt data, value out of range
-//! - **Fatal**: Don't retry, fail the batch
-//!   - Auth failures, unknown table, syntax errors
+//! - **Fatal**: Don't retry, hand the batch back to be held
+//!   - A column type the client cannot represent
 
 use std::borrow::Cow;
 
@@ -66,9 +66,6 @@ pub enum ErrorCategory {
 
     /// Fatal error - don't retry, fail immediately.
     Fatal,
-
-    /// Unknown error - treat as transient (conservative).
-    Unknown,
 }
 
 /// Returns true if the error message suggests the RowBinary schema may be stale.
@@ -96,14 +93,11 @@ pub fn is_max_dynamic_paths_error(err: &str) -> bool {
         || (err.contains("LOGICAL_ERROR") && err.contains("dynamic path"))
 }
 
-/// Classify a dynamic-insert (`RowBinary` encode) failure, transient first.
+/// Classify a dynamic-insert (`RowBinary` encode) failure by its variant, never
+/// its words.
 ///
-/// Permanent means one thing only: this payload can never encode. An encoding
-/// message naming a network or resource fault is never a verdict on the
-/// payload, so it is tested first -- the message alone, never the column name
-/// beside it, which is the customer's (`timeout_ms`, `connection_id`).
-///
-/// Of the variants, only [`EncodingError`](DynamicError::EncodingError) is a
+/// Permanent means one thing only: this payload can never encode. Of the
+/// variants, only [`EncodingError`](DynamicError::EncodingError) is a
 /// payload verdict -- the encoder held a schema, read the value against it,
 /// and could not represent it, which the next delivery repeats exactly. Every
 /// other variant clears without the payload changing:
@@ -127,13 +121,7 @@ pub fn classify_dynamic_error(err: &DynamicError) -> ErrorCategory {
         {
             ErrorCategory::Fatal
         }
-        DynamicError::EncodingError { message, .. } => {
-            if classify_from_message(message) == ErrorCategory::Transient {
-                ErrorCategory::Transient
-            } else {
-                ErrorCategory::Data
-            }
-        }
+        DynamicError::EncodingError { .. } => ErrorCategory::Data,
         _ => ErrorCategory::Transient,
     }
 }
@@ -146,51 +134,46 @@ pub fn is_server_refusal(err: &DynamicError) -> bool {
     matches!(err, DynamicError::EncodingError { column, .. } if column.is_empty())
 }
 
-/// Server codes that leave the rows retryable, beyond the driver's own
-/// [`is_retriable_code`](dfe_clickhouse::Error::is_retriable_code): the same
-/// rows land once the condition clears. Any code on neither list is a refusal
-/// of the rows, dead-lettered row by row after salvage unless the table changed
-/// under them.
+/// Server codes that hold a batch for another attempt, beyond the driver's own
+/// [`is_retriable_code`](dfe_clickhouse::Error::is_retriable_code) less
+/// [`ROW_CODES`].
 ///
-/// Names from `src/Common/ErrorCodes.cpp` of the server the tests pin. A code a
-/// value can raise stays off the list, so one bad row can't hold its table: a function in a
-/// materialized view raises `OPENSSL_ERROR`, `UDF_EXECUTION_FAILED` or
-/// `WASM_ERROR` on what one row holds. So does a limit on the size of the batch,
-/// which salvage clears by splitting it.
+/// A code is listed only where no value in a row can raise it, through the
+/// insert itself or a view, because a hold stops the table and a dead letter
+/// keeps the row. A code that could be either is off the list, and so is a limit
+/// on the batch's size, which salvage clears by splitting.
+///
+/// The exception is a server short of time or memory (159, 173 and 241): every
+/// batch raises those while it lasts, though one very large row can too.
+///
+/// Names and throw sites are from the source of the server the tests pin. A
+/// code its source never throws is listed only where it is ClickHouse Cloud's.
 const RETRY_CODES: &[i32] = &[
     // Stopped on purpose, or cut short by a restart, and the insert is still wanted.
     394,  // QUERY_WAS_CANCELLED
     667,  // NOT_INITIALIZED
     668,  // INVALID_STATE
-    677,  // THREAD_WAS_CANCELED
     694,  // ASYNC_LOAD_CYCLE
     695,  // ASYNC_LOAD_FAILED
     696,  // ASYNC_LOAD_CANCELED
     722,  // ASYNC_LOAD_WAIT_FAILED
     735,  // QUERY_WAS_CANCELLED_BY_CLIENT
     1004, // STARTUP_SCRIPTS_ERROR
-    // A server fault that names no row. A row that trips a server bug raises these
-    // too: holding its table keeps the rows in order and shows the fault, where
-    // dead letters would hide it.
-    49,   // LOGICAL_ERROR
-    263,  // CANNOT_COMPILE_CODE
-    710,  // FAULT_INJECTED
-    734,  // CANNOT_WRITE_AFTER_BUFFER_CANCELED
-    1000, // POCO_EXCEPTION -- any Poco library error the server did not wrap
-    1001, // STD_EXCEPTION
-    1002, // UNKNOWN_EXCEPTION
-    // The OS, or the disk under the table.
+    // A server fault that names no row. `LOGICAL_ERROR` and the catch-alls for an
+    // exception the server did not wrap are off the list, since one row can trip a bug.
+    263, // CANNOT_COMPILE_CODE
+    710, // FAULT_INJECTED
+    734, // CANNOT_WRITE_AFTER_BUFFER_CANCELED
+    // The OS, or the disk under the table. `file()` in a view opens a path a row
+    // names, and an executable function a row crashes breaks its pipe, so the codes
+    // for opening, reading and writing a file are off the list.
     23,  // CANNOT_READ_FROM_ISTREAM
     24,  // CANNOT_WRITE_TO_OSTREAM
-    74,  // CANNOT_READ_FROM_FILE_DESCRIPTOR
-    75,  // CANNOT_WRITE_TO_FILE_DESCRIPTOR
-    76,  // CANNOT_OPEN_FILE
     77,  // CANNOT_CLOSE_FILE
     83,  // DIRECTORY_DOESNT_EXIST
     84,  // DIRECTORY_ALREADY_EXISTS
     87,  // CANNOT_SEEK_THROUGH_FILE
     88,  // CANNOT_TRUNCATE_FILE
-    107, // FILE_DOESNT_EXIST
     109, // CANNOT_BLOCK_SIGNAL
     110, // CANNOT_UNBLOCK_SIGNAL
     111, // CANNOT_MANIPULATE_SIGSET
@@ -215,7 +198,6 @@ const RETRY_CODES: &[i32] = &[
     304, // CANNOT_WAITPID
     361, // SEEK_POSITION_OUT_OF_BOUND
     363, // CANNOT_CREATE_IO_BUFFER
-    375, // CANNOT_DLOPEN
     380, // CANNOT_KILL
     400, // CANNOT_STAT
     402, // CANNOT_IOSETUP
@@ -245,7 +227,6 @@ const RETRY_CODES: &[i32] = &[
     573, // EPOLL_ERROR
     586, // CANNOT_CREATE_FILE
     590, // CANNOT_SYSCONF
-    592, // DATA_ENCRYPTION_ERROR
     615, // CANNOT_ADVISE
     625, // IO_SETUP_ERROR
     631, // UNKNOWN_FILE_SIZE
@@ -256,25 +237,11 @@ const RETRY_CODES: &[i32] = &[
     678, // IO_URING_INIT_FAILED
     679, // IO_URING_SUBMIT_ERROR
     757, // CANNOT_GET_THREAD_PRIORITY
-    // Compressed bytes damaged on the disk or in transit, never a value.
+    // Bytes damaged on the disk or in transit. No function decompresses a value
+    // or decrypts one as a file.
     40,  // CHECKSUM_DOESNT_MATCH
-    246, // CORRUPTED_DATA
-    270, // CANNOT_COMPRESS
     271, // CANNOT_DECOMPRESS
-    354, // ZLIB_INFLATE_FAILED
-    355, // ZLIB_DEFLATE_FAILED
-    448, // BROTLI_READ_FAILED
-    449, // BROTLI_WRITE_FAILED
-    553, // LZMA_STREAM_ENCODER_FAILED
-    554, // LZMA_STREAM_DECODER_FAILED
-    560, // ZSTD_ENCODER_FAILED
-    561, // ZSTD_DECODER_FAILED
-    594, // BZIP2_STREAM_DECODER_FAILED
-    595, // BZIP2_STREAM_ENCODER_FAILED
-    617, // LZ4_ENCODER_FAILED
-    618, // LZ4_DECODER_FAILED
-    638, // SNAPPY_UNCOMPRESS_FAILED
-    639, // SNAPPY_COMPRESS_FAILED
+    592, // DATA_ENCRYPTION_ERROR
     // A part, a replica or a Distributed table's shard.
     91,   // SIZES_OF_MARKS_FILES_ARE_INCONSISTENT
     218,  // TABLE_IS_DROPPED
@@ -301,14 +268,12 @@ const RETRY_CODES: &[i32] = &[
     415,  // ALL_REPLICAS_LOST
     519,  // NO_REMOTE_SHARD_AVAILABLE
     564,  // INTERSERVER_SCHEME_DOESNT_MATCH
-    567,  // DUPLICATED_PART_UUIDS
     568,  // RAFT_ERROR
     571,  // DATABASE_REPLICATION_FAILED
     587,  // CONCURRENT_ACCESS_NOT_SUPPORTED
     588,  // DISTRIBUTED_BROKEN_BATCH_INFO
     589,  // DISTRIBUTED_BROKEN_BATCH_FILES
     593,  // ZERO_COPY_REPLICATION_ERROR
-    650,  // SERIALIZATION_ERROR
     692,  // TOO_MANY_MUTATIONS
     701,  // CLUSTER_DOESNT_EXIST
     709,  // CANNOT_GET_REPLICATED_DATABASE_SNAPSHOT
@@ -320,9 +285,7 @@ const RETRY_CODES: &[i32] = &[
     775,  // STATELESS_WORKER_DISCOVERY_ERROR
     780,  // SW_SERVER_NO_WORKERS_AVAILABLE
     1010, // UNIQUE_KEY_DENSE_INDEX_UNREADABLE
-    1014, // TRANSACTION_ROLLBACK_PARTIAL_FAILURE
     // The network, a session, or a peer server that answered badly.
-    86,   // RECEIVED_ERROR_FROM_REMOTE_IO_SERVER
     99,   // UNKNOWN_PACKET_FROM_CLIENT
     100,  // UNKNOWN_PACKET_FROM_SERVER
     101,  // UNEXPECTED_PACKET_FROM_CLIENT
@@ -352,7 +315,6 @@ const RETRY_CODES: &[i32] = &[
     707,  // GCP_ERROR
     711,  // FILECACHE_ACCESS_DENIED
     736,  // DATALAKE_DATABASE_ERROR
-    737,  // GOOGLE_CLOUD_ERROR
     747,  // FILECACHE_CANNOT_WRITE_THROUGH_CACHE_WITH_CONCURRENT_READS
     771,  // CACHE_CANNOT_WRITE_TO_CACHE_DISK
     900,  // DISTRIBUTED_CACHE_ERROR
@@ -373,12 +335,7 @@ const RETRY_CODES: &[i32] = &[
     // A dictionary or an external store a materialized view or a default reads.
     156, // DICTIONARIES_WAS_NOT_LOADED
     281, // DICTIONARY_IS_EMPTY
-    293, // MONGODB_CANNOT_AUTHENTICATE
-    391, // EXTERNAL_LIBRARY_ERROR
     484, // INTERNAL_REDIS_ERROR
-    510, // CACHE_DICTIONARY_UPDATE_FAIL
-    528, // CASSANDRA_INTERNAL_ERROR
-    634, // MONGODB_ERROR
     // An operator fix: true of every row, and the same rows land once fixed.
     60,  // UNKNOWN_TABLE
     81,  // UNKNOWN_DATABASE
@@ -392,7 +349,6 @@ const RETRY_CODES: &[i32] = &[
     193, // WRONG_PASSWORD
     194, // REQUIRED_PASSWORD
     195, // IP_ADDRESS_NOT_ALLOWED
-    291, // DATABASE_ACCESS_DENIED
     318, // INVALID_CONFIG_PARAMETER
     344, // SUPPORT_IS_DISABLED
     347, // CANNOT_LOAD_CONFIG
@@ -401,7 +357,6 @@ const RETRY_CODES: &[i32] = &[
     471, // INVALID_SETTING_VALUE
     472, // READONLY_SETTING
     478, // UNKNOWN_POLICY
-    479, // UNKNOWN_DISK
     482, // DICTIONARY_ACCESS_DENIED
     492, // ACCESS_ENTITY_NOT_FOUND
     495, // ACCESS_STORAGE_READONLY
@@ -420,7 +375,6 @@ const RETRY_CODES: &[i32] = &[
     673, // RESOURCE_ACCESS_DENIED
     702, // CLIENT_INFO_DOES_NOT_MATCH
     720, // USER_EXPIRED
-    759, // LICENSING_EXCEPTION
     763, // SESSION_REFUSED
     764, // DEDUPLICATION_IS_NOT_POSSIBLE
     767, // REQUIRED_SECOND_FACTOR
@@ -432,10 +386,17 @@ pub fn is_missing_table_code(code: i32) -> bool {
     matches!(code, 60 | 81)
 }
 
+/// Codes the driver retries and one row can raise, so its batch is salvaged.
+const ROW_CODES: &[i32] = &[
+    160, // TOO_SLOW -- a sequence match over its iteration limit
+    290, // LIMIT_EXCEEDED -- a function's limit on what one value expands to
+];
+
 /// Whether a failure with the server code `code` leaves the rows retryable.
 #[must_use]
 pub fn is_retry_code(code: i32) -> bool {
-    dfe_clickhouse::Error::is_retriable_code(code) || RETRY_CODES.contains(&code)
+    RETRY_CODES.contains(&code)
+        || (dfe_clickhouse::Error::is_retriable_code(code) && !ROW_CODES.contains(&code))
 }
 
 /// `TOO_MANY_PARTS`, which the server also raises for one INSERT spanning more
@@ -477,30 +438,13 @@ pub fn retries(code: i32, message: &str) -> bool {
 /// insert failure at all.
 ///
 /// A server code decides: one that [`retries`] retries, any other is the
-/// server's refusal of the rows. Only a failure with no code -- a transport
-/// fault, an unreadable body -- falls through to the message patterns, with
-/// `Data` downgraded out of them, so a string can still pick between fatal
-/// and transient (neither loses a row) but can never DLQ one.
+/// server's refusal of the rows. A failure with no code -- a transport fault, a
+/// proxy's page, an unreadable body -- decided nothing about them, so it retries.
 #[must_use]
 pub fn classify_json_insert_error(err: &clickhouse::error::Error) -> ErrorCategory {
-    use clickhouse::error::Error as ChError;
-
-    // The transport failed. Nothing was decided about the payload.
-    if matches!(err, ChError::Network(_) | ChError::TimedOut) {
-        return ErrorCategory::Transient;
-    }
-
-    if let Some(exception) = ServerException::parse(err) {
-        return if retries(exception.code, &exception.message) {
-            ErrorCategory::Transient
-        } else {
-            ErrorCategory::Data
-        };
-    }
-
-    match classify_from_message(&with_causes(err)) {
-        ErrorCategory::Data => ErrorCategory::Transient,
-        category => category,
+    match ServerException::parse(err) {
+        Some(exception) if !retries(exception.code, &exception.message) => ErrorCategory::Data,
+        _ => ErrorCategory::Transient,
     }
 }
 
@@ -595,60 +539,6 @@ pub fn server_code(msg: &str) -> Option<i32> {
     after[..end].parse().ok()
 }
 
-/// Classify error from HTTP response message.
-#[must_use]
-pub fn classify_from_message(msg: &str) -> ErrorCategory {
-    let msg_lower = msg.to_lowercase();
-
-    // Transient patterns
-    if msg_lower.contains("overload")
-        || msg_lower.contains("memory limit")
-        || msg_lower.contains("timeout")
-        || msg_lower.contains("too many")
-        || msg_lower.contains("network")
-        || msg_lower.contains("connection")
-        || msg_lower.contains("socket")
-    {
-        return ErrorCategory::Transient;
-    }
-
-    // Data error patterns. ClickHouse error code 117 is INCORRECT_DATA and the
-    // JSON-column rejections below are deterministic for a given payload, so
-    // they must never be retried.
-    if msg_lower.contains("type mismatch")
-        || msg_lower.contains("incorrect data")
-        || msg_lower.contains("code: 117")
-        || msg_lower.contains("code 117")
-        || msg_lower.contains("cannot insert data into json column")
-        || msg_lower.contains("cannot read json object")
-        || msg_lower.contains("corrupt")
-        || msg_lower.contains("out of range")
-        || msg_lower.contains("cannot parse")
-        || msg_lower.contains("invalid value")
-        || msg_lower.contains("value is too big")
-        || msg_lower.contains("too large value")
-        || msg_lower.contains("overflow")
-        || msg_lower.contains("invalid ipv")
-        || msg_lower.contains("cannot parse uuid")
-        || msg_lower.contains("unknown element")
-        || msg_lower.contains("too long for type")
-    {
-        return ErrorCategory::Data;
-    }
-
-    // Fatal patterns
-    if msg_lower.contains("unknown table")
-        || msg_lower.contains("unknown database")
-        || msg_lower.contains("syntax error")
-        || msg_lower.contains("access denied")
-        || msg_lower.contains("authentication")
-    {
-        return ErrorCategory::Fatal;
-    }
-
-    ErrorCategory::Unknown
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,51 +587,6 @@ mod tests {
     }
 
     #[test]
-    fn test_json_column_rejection_is_a_data_error() {
-        // ClickHouse code 117 on a JSON column is deterministic for the payload,
-        // so it must never be retried.
-        assert_eq!(
-            classify_from_message(
-                "server error code 117: Cannot insert data into JSON column: \
-                 Cannot read JSON object from JSON element"
-            ),
-            ErrorCategory::Data
-        );
-    }
-
-    #[test]
-    fn test_connection_reset_stays_transient() {
-        assert_eq!(
-            classify_from_message("connection reset by peer"),
-            ErrorCategory::Transient
-        );
-    }
-
-    #[test]
-    fn test_classify_from_message_overload() {
-        assert_eq!(
-            classify_from_message("Server overloaded, too many requests"),
-            ErrorCategory::Transient
-        );
-    }
-
-    #[test]
-    fn test_classify_from_message_type_mismatch() {
-        assert_eq!(
-            classify_from_message("Type mismatch for column 'x'"),
-            ErrorCategory::Data
-        );
-    }
-
-    #[test]
-    fn test_classify_from_message_unknown_table() {
-        assert_eq!(
-            classify_from_message("Unknown table 'foo.bar'"),
-            ErrorCategory::Fatal
-        );
-    }
-
-    #[test]
     fn test_is_schema_drift_error() {
         assert!(super::is_schema_drift_error(
             "Cannot parse JSON object here"
@@ -757,24 +602,6 @@ mod tests {
         assert!(!super::is_schema_drift_error("Network timeout"));
         assert!(!super::is_schema_drift_error("Authentication failed"));
         assert!(!super::is_schema_drift_error("Server overloaded"));
-    }
-
-    #[test]
-    fn test_classify_from_message_unknown() {
-        assert_eq!(
-            classify_from_message("Something weird happened"),
-            ErrorCategory::Unknown
-        );
-    }
-
-    #[test_case::test_case("Decimal value is too big: 21 digits" ; "decimal overflow")]
-    #[test_case::test_case("String too long for type FixedString(16)" ; "fixedstring too long")]
-    #[test_case::test_case("DateTime64 convert overflow" ; "datetime overflow")]
-    #[test_case::test_case("Invalid IPv4 value" ; "invalid ipv4")]
-    #[test_case::test_case("Cannot parse UUID from string" ; "invalid uuid")]
-    #[test_case::test_case("Unknown element 'foo' for type Enum8" ; "enum unknown element")]
-    fn test_classify_from_message_data_patterns(msg: &str) {
-        assert_eq!(classify_from_message(msg), ErrorCategory::Data);
     }
 
     // ========================================================================
@@ -856,18 +683,6 @@ mod tests {
     }
 
     #[test]
-    fn an_encoding_failure_that_names_a_network_fault_stays_transient() {
-        // Transient patterns are tested before the variant is, so a wrapped
-        // transport fault never reads as "this payload can never encode".
-        let err = DynamicError::EncodingError {
-            code: None,
-            column: "_json".to_string(),
-            message: "connection reset by peer".to_string(),
-        };
-        assert_eq!(classify_dynamic_error(&err), ErrorCategory::Transient);
-    }
-
-    #[test]
     fn a_column_named_like_a_network_fault_does_not_hold_its_bad_rows() {
         for column in ["timeout_ms", "connection_id", "socket_state"] {
             let err = DynamicError::EncodingError {
@@ -919,50 +734,48 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn only_a_listed_code_leaves_the_rows_retryable() {
-        // The driver's list: the server was busy or short of a resource, the
-        // network or Keeper failed, or a replica was not ready.
-        let driver = [
-            95, 96, 159, 160, 173, 198, 201, 202, 203, 209, 210, 225, 236, 241, 242, 244, 252, 254,
-            279, 285, 286, 289, 290, 319, 364, 369, 384, 416, 439, 473, 529, 574, 659, 700, 733,
-            738, 745, 749, 762, 904, 999,
-        ];
-        for &retry in &driver {
-            assert!(
-                is_retry_code(retry),
-                "code {retry} was refused as the rows'"
-            );
-        }
-        // A value, the batch's size or a function in a view raises each of the
-        // first two lines, a table that changed the third, and 12345 is unused.
-        for refused in [
-            6, 26, 27, 33, 36, 38, 41, 69, 70, 72, 117, 128, 131, 153, 306, 321, 349, 376, 395,
-            407, 454, 467, 469, 632, 675, 676, 691, 754, 770, 39, 158, 307, 396, 565, //
-            7, 8, 16, 47, 53, 12_345,
-        ] {
-            assert!(
-                !is_retry_code(refused),
-                "code {refused} would retry for ever"
-            );
-        }
-    }
+    /// Every code that holds a batch, the driver's among them. Each was checked
+    /// against where the server throws it: no value in a row can raise it, or it is
+    /// a server short of time or memory.
+    #[rustfmt::skip]
+    const HELD: &[i32] = &[
+            23, 24, 40, 60, 77, 81, 83, 84, 87, 88, 91, 95, 96, 99, 100, 101, 102, 109, 110, 111,
+            112, 113, 114, 115, 137, 138, 139, 156, 159, 164, 172, 173, 180, 192, 193, 194, 195,
+            198, 199, 201, 202, 203, 204, 209, 210, 214, 216, 217, 218, 221, 224, 225, 226, 227,
+            228, 230, 231, 232, 234, 235, 236, 239, 240, 241, 242, 243, 244, 251, 252, 254, 255,
+            263, 265, 266, 271, 272, 273, 274, 275, 279, 281, 285, 286, 289, 294, 295, 297, 298,
+            299, 300, 301, 303, 304, 308, 318, 319, 341, 342, 344, 345, 347, 361, 363, 364, 369,
+            371, 372, 373, 380, 384, 392, 394, 400, 402, 410, 411, 412, 413, 415, 416, 423, 424,
+            425, 429, 430, 439, 445, 452, 458, 459, 460, 461, 463, 466, 468, 471, 472, 473, 478,
+            481, 482, 483, 484, 492, 495, 496, 497, 499, 500, 502, 504, 511, 512, 516, 519, 521,
+            523, 525, 529, 530, 531, 532, 548, 555, 564, 566, 568, 571, 573, 574, 576, 581, 586,
+            587, 588, 589, 590, 592, 593, 614, 615, 620, 625, 629, 631, 635, 641, 659, 660, 661,
+            662, 665, 667, 668, 669, 673, 674, 678, 679, 692, 693, 694, 695, 696, 700, 701, 702,
+            706, 707, 709, 710, 711, 713, 714, 720, 722, 733, 734, 735, 736, 738, 740, 741, 745,
+            747, 749, 751, 757, 762, 763, 764, 767, 771, 774, 775, 776, 777, 778, 780, 900, 901,
+            902, 903, 904, 905, 999, 1003, 1004, 1008, 1009, 1010, 1015, 1021,
+    ];
 
     #[test]
-    fn each_listed_code_holds_the_batch_on_both_formats() {
+    fn only_a_named_code_holds_the_batch_on_both_formats() {
         // Worded like a payload fault, so only the code can keep the rows.
         let message = "Cannot parse input: incorrect data";
-        for (at, &code) in RETRY_CODES.iter().enumerate() {
-            assert!(!RETRY_CODES[..at].contains(&code), "code {code} is twice");
+        for code in 0..=2000 {
+            let holds = HELD.contains(&code);
             let row_binary = format!(
                 "RowBinary insert: {}",
                 error_text(&server_exception(code, message))
             );
             assert_eq!(server_code(&row_binary), Some(code));
-            assert!(retries(code, &row_binary), "code {code} on RowBinary");
             assert_eq!(
-                classify_json_insert_error(&server_exception(code, message)),
-                ErrorCategory::Transient,
+                retries(code, &row_binary),
+                holds,
+                "code {code} on RowBinary"
+            );
+            assert_eq!(
+                classify_json_insert_error(&server_exception(code, message))
+                    == ErrorCategory::Transient,
+                holds,
                 "code {code} on JSONEachRow"
             );
         }
@@ -978,30 +791,6 @@ mod tests {
         clickhouse::error::Error::BadResponse(format!(
             "Code: {code}. DB::Exception: {message} (version 26.3.42.3 (official build))"
         ))
-    }
-
-    #[test_case::test_case(198 ; "dns_error")]
-    #[test_case::test_case(416 ; "replica_status_changed")]
-    #[test_case::test_case(529 ; "not_a_leader")]
-    #[test_case::test_case(733 ; "table_is_being_restarted")]
-    fn a_cluster_network_or_storage_fault_holds_the_batch_on_both_paths(code: i32) {
-        // Worded like a payload fault, so only the code can keep the rows.
-        let message = "Cannot parse input: incorrect data";
-        assert!(
-            is_retry_code(code),
-            "code {code} would dead-letter rows a retry lands"
-        );
-        let row_binary = format!(
-            "RowBinary insert: {}",
-            error_text(&server_exception(code, message))
-        );
-        assert_eq!(server_code(&row_binary), Some(code));
-        assert!(retries(code, &row_binary), "code {code} on RowBinary");
-        assert_eq!(
-            classify_json_insert_error(&server_exception(code, message)),
-            ErrorCategory::Transient,
-            "code {code} on JSONEachRow"
-        );
     }
 
     // Bodies a ClickHouse server returned over HTTP, captured by
@@ -1140,19 +929,13 @@ mod tests {
 
     #[test]
     fn an_echoed_payload_cannot_talk_its_way_out_of_a_rejection() {
-        // ClickHouse quotes the offending row into its message, so a payload
-        // carrying a transport keyword reads as retryable under
-        // transient-first and the partition never moves again. The code is 27
-        // either way.
+        // ClickHouse quotes the offending row into its message, and a payload
+        // carrying a transport keyword read as retryable would come back for
+        // ever. The code is 27 either way.
         let err = server_exception(
             27,
             "Cannot parse input: expected ',' before: \
              '{\"bad\":1},\"name\":\"connection reset by peer\",\"value\":1.0}': (at row 1)",
-        );
-        assert_eq!(
-            classify_from_message(&err.to_string()),
-            ErrorCategory::Transient,
-            "the echoed row fools the string classifier"
         );
         assert_eq!(classify_json_insert_error(&err), ErrorCategory::Data);
     }
@@ -1181,8 +964,6 @@ mod tests {
     fn an_operator_fix_withholds_instead_of_shredding_the_table() {
         // A missing table or a missing GRANT is true of every row, and those
         // same rows land once it is fixed, so neither may reach the DLQ.
-        // Whether they read as fatal or transient only decides how many
-        // backoffs are burnt on the way to withholding.
         for err in [
             server_exception(
                 60,
@@ -1215,8 +996,7 @@ mod tests {
     #[test]
     fn an_unparseable_response_never_reaches_a_payload_verdict() {
         // A proxy mangled the body, or the server predates the structured
-        // exception. The message still picks between fatal and transient --
-        // neither loses a row -- but it may not DLQ one.
+        // exception. Nothing was decided about the rows, so none may be DLQ'd.
         assert_eq!(
             classify_json_insert_error(&clickhouse::error::Error::BadResponse(
                 "500 Internal Server Error: cannot parse input".to_string()
@@ -1227,7 +1007,7 @@ mod tests {
             classify_json_insert_error(&clickhouse::error::Error::BadResponse(
                 "403 Forbidden: authentication failed".to_string()
             )),
-            ErrorCategory::Fatal
+            ErrorCategory::Transient
         );
         // A bare number is a proxy or status body, not the server's code.
         let bare = clickhouse::error::Error::BadResponse("117".to_string());

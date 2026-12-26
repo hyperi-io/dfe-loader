@@ -106,7 +106,7 @@ async fn test_full_pipeline_e2e() {
 
         let parsed: serde_json::Value = sonic_rs::from_slice(&payload).unwrap();
 
-        let destination = match router.route_value(&parsed) {
+        let destination = match router.route_value_on_topic(&parsed, "").0 {
             RouteResult::Table(t) => t,
             RouteResult::Dlq(reason) => {
                 panic!("Unexpected DLQ routing: {reason}");
@@ -219,7 +219,7 @@ async fn test_pipeline_multi_table_routing() {
     ];
 
     for (msg, expected_dest) in &messages {
-        let destination = match router.route_value(msg) {
+        let destination = match router.route_value_on_topic(msg, "").0 {
             RouteResult::Table(t) => t,
             RouteResult::Dlq(reason) => {
                 panic!("Unexpected DLQ: {reason}");
@@ -424,7 +424,7 @@ async fn test_pipeline_dlq_routing() {
     let router = Router::new(&routing_config);
 
     let msg = json!({"id": 1, "data": "test"});
-    let result = router.route_value(&msg);
+    let result = router.route_value_on_topic(&msg, "").0;
 
     match result {
         RouteResult::Dlq(reason) => {

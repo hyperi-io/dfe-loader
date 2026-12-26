@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 
-use crate::buffer::{KafkaOffset, Purged};
+use crate::buffer::{KafkaOffset, Purged, lowest_per_partition};
 use crate::clickhouse::SchemaCache;
 use crate::config::DlqLoadConfig;
 use crate::kafka::KafkaMessage;
@@ -199,18 +199,7 @@ impl PendingSchemaBuffer {
             .flatten()
             .map(|p| &p.msg)
             .chain(self.evicted.iter().map(|(msg, _)| msg));
-        let mut lowest: FxHashMap<(&str, i32), &KafkaMessage> = FxHashMap::default();
-        for msg in held {
-            lowest
-                .entry((&*msg.topic, msg.partition))
-                .and_modify(|low| {
-                    if msg.offset < low.offset {
-                        *low = msg;
-                    }
-                })
-                .or_insert(msg);
-        }
-        lowest
+        lowest_per_partition(held, |msg| (&*msg.topic, msg.partition, msg.offset))
             .into_values()
             .map(KafkaMessage::kafka_offset)
             .collect()

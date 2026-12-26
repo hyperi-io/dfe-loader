@@ -1110,7 +1110,7 @@ async fn dead_letters_with_no_table_leave_the_other_tables_landing() {
 const LOAD_SIGNALS: [&str; 3] = ["buffer_depth", "insert_latency", "errors"];
 
 /// What `scaling` last read for each of [`LOAD_SIGNALS`].
-fn load_signals(scaling: &ScalingPressure) -> [f64; 3] {
+pub(super) fn load_signals(scaling: &ScalingPressure) -> [f64; 3] {
     let components = scaling.snapshot().components;
     LOAD_SIGNALS.map(|name| {
         components
@@ -1121,7 +1121,7 @@ fn load_signals(scaling: &ScalingPressure) -> [f64; 3] {
 }
 
 /// The pressure KEDA reads rises with batches and failed inserts, and is back at
-/// 0 once the loader has been idle for the signals' minute.
+/// 0 once the loader has been idle for the signals' window.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_scaling_pressure_of_an_idle_loader_falls_back_to_its_floor() {
     let infra = TestInfrastructure::new(test_name!(), true, true).await;
@@ -1195,6 +1195,75 @@ async fn the_scaling_pressure_of_an_idle_loader_falls_back_to_its_floor() {
         idle,
         ([0.0; 3], 0.0),
         "{LOAD_SIGNALS:?} and the pressure of an idle loader"
+    );
+}
+
+/// Rows that flush on their count, and an insert that failed and then landed, are
+/// all in what the next flush tick reads, though it comes over a minute later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_tick_reads_the_load_since_the_one_before() {
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let proxy = OutageProxy::start(clickhouse.clone()).await;
+    let table = unique_table_name("kafka_tick_load");
+    create_id_table(&direct, &table, "").await;
+    let topic = format!("tick-{table}");
+    let group = format!("dfe-{table}");
+    ensure_topic(&bootstrap, &topic).await;
+
+    let mut config = kafka_loader(&bootstrap, &topic, &group, proxy.address(), &table);
+    config.buffer.flush_rows = 1;
+    config.buffer.flush_age_secs = 80;
+    let scaling = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        config.scaling.components(),
+    ));
+    let manager = MetricsManager::new("loader_tick_load_it");
+    let metrics = Metrics::new(&manager);
+    let state = readiness_state(metrics.clone());
+    let orchestrator = governed(config, 1 << 30, metrics).with_scaling(Arc::clone(&scaling));
+    let (shutdown, loader) = start_ready(orchestrator, &state);
+    let producer = make_producer(&bootstrap);
+    wait_for_loader(&producer, &topic, &clickhouse, &table).await;
+
+    proxy.down();
+    produce(&producer, &topic, r#"{"id":1}"#).await;
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    while counter_value(&manager, "clickhouse_insert_errors_total", "") == 0.0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    proxy.up();
+    let sent = BTreeSet::from([0, 1]);
+    let landed = wait_landed(&clickhouse, &table, &sent, BUDGET).await;
+    let quiet_since = tokio::time::Instant::now();
+    let before = load_signals(&scaling);
+
+    let mut read = before;
+    while read.iter().all(|&signal| signal == 0.0) && quiet_since.elapsed() < BUDGET {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        read = load_signals(&scaling);
+    }
+    let waited = quiet_since.elapsed();
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+
+    assert!(landed.is_superset(&sent), "records were lost: {landed:?}");
+    assert_eq!(before, [0.0; 3], "a tick ran before the loader went quiet");
+    assert!(
+        waited > Duration::from_secs(60),
+        "the tick came after {waited:?}, so it proves nothing about a long flush age"
+    );
+    assert!(
+        read.iter().all(|&signal| signal > 0.0),
+        "{LOAD_SIGNALS:?} read {read:?}"
     );
 }
 

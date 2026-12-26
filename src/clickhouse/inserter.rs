@@ -75,11 +75,9 @@ pub struct InserterConfig {
     pub base_retry_delay_ms: u64,
     /// Cap no geometric backoff wait passes
     pub max_retry_delay_ms: u64,
-    /// Enable batch salvage on data errors
-    pub enable_salvage: bool,
     /// Maximum depth for binary-split salvage (prevents infinite recursion)
     pub max_salvage_depth: u32,
-    /// Maximum concurrent inserts (0 = unlimited)
+    /// Maximum concurrent inserts
     pub max_concurrent_inserts: usize,
 }
 
@@ -89,7 +87,6 @@ impl Default for InserterConfig {
             max_retries: 5,
             base_retry_delay_ms: 100,
             max_retry_delay_ms: 30_000,
-            enable_salvage: true,
             max_salvage_depth: 20,
             max_concurrent_inserts: 8,
         }
@@ -132,14 +129,15 @@ pub enum BatchDisposition {
 /// Result of a batch insert with salvage
 #[derive(Debug)]
 pub struct InsertResult {
+    /// The batch, whole on a `Retry` so it can be held and inserted again. Once
+    /// `Settled` its rows are dropped, and its offsets and raw payloads stay.
+    pub batch: FlushBatch,
     /// Number of rows successfully inserted
     pub inserted: usize,
     /// Rows `ClickHouse` can never accept, with their Kafka offsets and reason
     pub failed: Vec<FailedRow>,
     /// Whether the batch's offsets may be committed.
     pub disposition: BatchDisposition,
-    /// The batch itself on a `Retry`, for a transport with nothing to re-deliver.
-    pub unsettled: Option<FlushBatch>,
     /// Whether `ClickHouse` itself answered any attempt for this batch.
     answered: bool,
     /// Whether the batch came back because its table does not exist.
@@ -147,46 +145,30 @@ pub struct InsertResult {
 }
 
 impl InsertResult {
-    pub fn success(count: usize) -> Self {
+    /// A batch whose rows are all in `ClickHouse` or in `failed`.
+    pub fn settled(mut batch: FlushBatch, inserted: usize, failed: Vec<FailedRow>) -> Self {
+        // A flush cycle keeps every result until its last table is done.
+        batch.rows = Vec::new();
         Self {
-            inserted: count,
-            failed: Vec::new(),
-            disposition: BatchDisposition::Settled,
-            unsettled: None,
-            answered: count > 0,
-            table_missing: false,
-        }
-    }
-
-    pub fn with_failures(inserted: usize, failed: Vec<FailedRow>) -> Self {
-        Self {
+            batch,
             inserted,
             failed,
             disposition: BatchDisposition::Settled,
-            unsettled: None,
             answered: inserted > 0,
             table_missing: false,
         }
     }
 
-    /// A batch whose offsets must be withheld so Kafka re-delivers it.
-    pub fn retry(inserted: usize, reason: impl Into<String>) -> Self {
+    /// A batch whose offsets must be withheld, because rows of it can still land.
+    pub fn retry(batch: FlushBatch, inserted: usize, reason: impl Into<String>) -> Self {
         Self {
+            batch,
             inserted,
             failed: Vec::new(),
             disposition: BatchDisposition::Retry(reason.into()),
-            unsettled: None,
             answered: inserted > 0,
             table_missing: false,
         }
-    }
-
-    /// Hand the batch back with a `Retry`, so a caller whose transport cannot
-    /// re-deliver it can hold it and insert it again.
-    #[must_use]
-    pub fn returning(mut self, batch: FlushBatch) -> Self {
-        self.unsettled = Some(batch);
-        self
     }
 
     /// Whether the flush path may commit this batch's offsets once the failed
@@ -347,10 +329,9 @@ pub struct Inserter {
     max_retries: u32,
     base_retry_delay_ms: u64,
     max_retry_delay_ms: u64,
-    enable_salvage: bool,
     max_salvage_depth: u32,
     /// Semaphore for limiting concurrent inserts
-    semaphore: Option<Arc<Semaphore>>,
+    semaphore: Arc<Semaphore>,
     /// Schema cache invalidated on a schema-drift insert error
     schema_cache: Option<Arc<SchemaCache>>,
     /// Whether a schema-drift insert error drops the cached schema
@@ -375,12 +356,6 @@ impl Inserter {
         ch_client: impl Into<ChClient>,
         config: InserterConfig,
     ) -> Self {
-        let semaphore = if config.max_concurrent_inserts > 0 {
-            Some(Arc::new(Semaphore::new(config.max_concurrent_inserts)))
-        } else {
-            None
-        };
-
         Self {
             read_bound: http_client.read_bound(),
             database: Arc::from(http_client.database()),
@@ -392,9 +367,8 @@ impl Inserter {
             max_retries: config.max_retries,
             base_retry_delay_ms: config.base_retry_delay_ms,
             max_retry_delay_ms: config.max_retry_delay_ms,
-            enable_salvage: config.enable_salvage,
             max_salvage_depth: config.max_salvage_depth,
-            semaphore,
+            semaphore: Arc::new(Semaphore::new(config.max_concurrent_inserts)),
             schema_cache: None,
             refresh_on_error: true,
             timeouts: Timeouts::default(),
@@ -940,41 +914,33 @@ impl Inserter {
                 warn!(table = %table, error = %text, "Insert timed out, returning the batch to be held");
                 return Err(crate::Error::ClickHouse(message));
             }
-            match classify_json_insert_error(&e) {
-                ErrorCategory::Data => {
-                    debug!(
-                        table = %table,
-                        error = %text,
-                        "Server rejected the payload, returning for salvage"
-                    );
-                    return Err(crate::Error::ClickHousePermanent(message));
-                }
-                ErrorCategory::Fatal => {
-                    error!(table = %table, error = %text, "Fatal error, not retrying");
-                    return Err(crate::Error::ClickHouse(message));
-                }
-                ErrorCategory::Transient | ErrorCategory::Unknown => {
-                    last_error = Some(crate::Error::ClickHouse(message));
-                    if attempt < self.max_retries {
-                        let delay = self.backoff_delay(attempt);
-                        warn!(
-                            table = %table,
-                            attempt,
-                            delay_ms = delay.as_millis(),
-                            error = %text,
-                            "Transient error, backing off"
-                        );
-                        sleep(delay).await;
-                        continue;
-                    }
-                    error!(
-                        table = %table,
-                        attempts = self.max_retries + 1,
-                        error = %text,
-                        "Max retries exhausted for transient error"
-                    );
-                }
+            if classify_json_insert_error(&e) == ErrorCategory::Data {
+                debug!(
+                    table = %table,
+                    error = %text,
+                    "Server rejected the payload, returning for salvage"
+                );
+                return Err(crate::Error::ClickHousePermanent(message));
             }
+            last_error = Some(crate::Error::ClickHouse(message));
+            if attempt < self.max_retries {
+                let delay = self.backoff_delay(attempt);
+                warn!(
+                    table = %table,
+                    attempt,
+                    delay_ms = delay.as_millis(),
+                    error = %text,
+                    "Transient error, backing off"
+                );
+                sleep(delay).await;
+                continue;
+            }
+            error!(
+                table = %table,
+                attempts = self.max_retries + 1,
+                error = %text,
+                "Max retries exhausted for transient error"
+            );
         }
 
         Err(last_error.unwrap_or_else(|| crate::Error::Buffer("Max retries exceeded".into())))
@@ -987,18 +953,20 @@ impl Inserter {
     /// - **Data errors**: Binary-split salvage to isolate bad rows for DLQ
     /// - **Fatal errors**: Fail entire batch (no salvage, no DLQ)
     pub async fn insert_with_salvage(&self, batch: FlushBatch) -> InsertResult {
-        let table = batch.table;
-        let rows = batch.rows;
-        let offsets = batch.offsets;
-        let raw_payloads = batch.raw_payloads;
-        let reserved = batch.reserved;
+        let FlushBatch {
+            table,
+            rows,
+            offsets,
+            raw_payloads,
+            ..
+        } = &batch;
         let num_rows = rows.len();
 
         // Pass raw_payloads for zero-copy _json splice (json_primary path);
         // salvage sub-batches keep their slice of it.
-        let first_answered = match self.insert_rows(&table, &rows, &raw_payloads).await {
+        let first_answered = match self.insert_rows(table, rows, raw_payloads).await {
             Ok(count) => {
-                return InsertResult::success(count);
+                return InsertResult::settled(batch, count, Vec::new());
             }
             Err(e) => {
                 // insert_rows has already classified this, so a permanent
@@ -1044,20 +1012,13 @@ impl Inserter {
                         error = %e,
                         "Insert failed, returning the batch for retry"
                     );
-                    let mut result = InsertResult::retry(0, e.to_string())
-                        .with_server_answer(answered)
-                        .returning(FlushBatch {
-                            table,
-                            rows,
-                            offsets,
-                            raw_payloads,
-                            reserved,
-                        });
+                    let mut result =
+                        InsertResult::retry(batch, 0, e.to_string()).with_server_answer(answered);
                     result.table_missing = names_missing_table(&e);
                     return result;
                 }
 
-                if !self.enable_salvage || num_rows <= 1 {
+                if num_rows <= 1 {
                     let reason = e.to_string();
                     let failed: Vec<FailedRow> = (0..num_rows)
                         .map(|i| FailedRow {
@@ -1068,7 +1029,7 @@ impl Inserter {
                             row_json: rejected_row_bytes(raw_payloads.get(i), rows.get(i)),
                         })
                         .collect();
-                    return InsertResult::with_failures(0, failed).with_server_answer(answered);
+                    return InsertResult::settled(batch, 0, failed).with_server_answer(answered);
                 }
 
                 info!(
@@ -1087,7 +1048,7 @@ impl Inserter {
             ..Salvage::default()
         };
 
-        self.salvage_batch(&table, &rows, &offsets, &raw_payloads, 0, 0, &mut salvage)
+        self.salvage_batch(table, rows, offsets, raw_payloads, 0, 0, &mut salvage)
             .await;
 
         info!(
@@ -1103,18 +1064,10 @@ impl Inserter {
         match salvage.retry_reason {
             // The whole batch goes back, so rows salvage already landed arrive
             // twice on a retry: duplicates, never loss.
-            Some(reason) => InsertResult::retry(salvage.inserted, reason)
-                .with_server_answer(salvage.answered)
-                .returning(FlushBatch {
-                    table,
-                    rows,
-                    offsets,
-                    raw_payloads,
-                    reserved,
-                }),
-            None => InsertResult::with_failures(salvage.inserted, salvage.failed)
-                .with_server_answer(salvage.answered),
+            Some(reason) => InsertResult::retry(batch, salvage.inserted, reason),
+            None => InsertResult::settled(batch, salvage.inserted, salvage.failed),
         }
+        .with_server_answer(salvage.answered)
     }
 
     /// Recursively salvage a batch using binary split.
@@ -1251,51 +1204,29 @@ impl Inserter {
         })
     }
 
-    /// Insert multiple batches concurrently with salvage.
-    ///
-    /// Uses semaphore to limit concurrent inserts if configured.
-    /// Each spawn gets a clone of `self` with `semaphore: None` — the permit
-    /// is acquired in the outer scope before spawning, so the inner inserter
-    /// must not try to acquire it again.
-    pub async fn insert_batches_with_salvage(
-        &self,
-        batches: Vec<FlushBatch>,
-    ) -> Vec<(String, InsertResult)> {
-        let mut handles = Vec::with_capacity(batches.len());
-
-        for batch in batches {
-            let table = batch.table.to_string();
-            let semaphore = self.semaphore.clone();
-            let inserter = Self {
-                semaphore: None,
-                ..self.clone()
-            };
-
-            handles.push(tokio::spawn(async move {
-                let _permit = match &semaphore {
-                    Some(sem) => sem.acquire().await.ok(),
-                    None => None,
-                };
-                let result = inserter.insert_with_salvage(batch).await;
-                (table, result)
-            }));
-        }
+    /// Insert multiple batches with salvage, `max_concurrent_inserts` at a time,
+    /// and hand each back with its result, in order.
+    pub async fn insert_batches_with_salvage(&self, batches: Vec<FlushBatch>) -> Vec<InsertResult> {
+        let handles: Vec<_> = batches
+            .into_iter()
+            .map(|batch| {
+                let inserter = self.clone();
+                tokio::spawn(async move {
+                    // Never closed, so a permit always comes.
+                    let _permit = inserter.semaphore.acquire().await;
+                    inserter.insert_with_salvage(batch).await
+                })
+            })
+            .collect();
 
         let mut results = Vec::with_capacity(handles.len());
         for handle in handles {
             match handle.await {
-                Ok((table, result)) => results.push((table, result)),
-                Err(e) => {
-                    // A panicked task proves nothing about the payload, so the
-                    // offsets stay withheld rather than being DLQ'd blind.
-                    results.push((
-                        "unknown".to_string(),
-                        InsertResult::retry(0, format!("Insert task panicked: {e}")),
-                    ));
-                }
+                Ok(result) => results.push(result),
+                // The batch went with the task, so carrying on would lose it.
+                Err(e) => std::panic::resume_unwind(e.into_panic()),
             }
         }
-
         results
     }
 }
@@ -1350,59 +1281,34 @@ fn write_row_with_json(body: &mut Vec<u8>, row: &Map<String, Value>, raw: &[u8])
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_inserter_config_default() {
-        let config = InserterConfig::default();
-        assert_eq!(config.max_retries, 5);
-        assert_eq!(config.base_retry_delay_ms, 100);
-        assert!(config.enable_salvage);
-        assert_eq!(config.max_salvage_depth, 20);
+    /// A two-row batch for `default.t`, at offsets 100 and 101.
+    fn two_rows() -> FlushBatch {
+        FlushBatch {
+            table: "default.t".into(),
+            rows: vec![
+                serde_json::json!({ "id": 1 }).as_object().unwrap().clone(),
+                serde_json::json!({ "id": 2 }).as_object().unwrap().clone(),
+            ],
+            offsets: vec![
+                KafkaOffset::new("events", 0, 100),
+                KafkaOffset::new("events", 0, 101),
+            ],
+            raw_payloads: vec![Bytes::from_static(b"{}"); 2],
+            reserved: vec![16, 16],
+        }
     }
 
     #[test]
-    fn test_insert_result_success() {
-        let result = InsertResult::success(100);
-        assert_eq!(result.inserted, 100);
-        assert!(result.failed.is_empty());
-    }
-
-    #[test]
-    fn test_insert_result_with_failures() {
-        let failed = vec![
-            FailedRow {
-                row_index: 5,
-                offset: None,
-                code: None,
-                reason: "Schema mismatch".to_string(),
-                row_json: None,
-            },
-            FailedRow {
-                row_index: 10,
-                offset: None,
-                code: None,
-                reason: "Invalid data".to_string(),
-                row_json: None,
-            },
-        ];
-        let result = InsertResult::with_failures(98, failed);
-        assert_eq!(result.inserted, 98);
-        assert_eq!(result.failed.len(), 2);
-        assert_eq!(result.failed[0].row_index, 5);
-        assert_eq!(result.failed[1].row_index, 10);
-        assert!(result.is_settled());
-    }
-
-    #[test]
-    fn a_retry_disposition_carries_no_dlq_rows() {
-        // Withholding is the safe direction: the payload is still in Kafka, so
-        // nothing may be DLQ'd and nothing may be committed.
-        let result = InsertResult::retry(0, "connection reset by peer");
-        assert!(!result.is_settled());
-        assert!(result.failed.is_empty());
-        assert_eq!(
-            result.disposition,
-            BatchDisposition::Retry("connection reset by peer".to_string())
-        );
+    fn a_settled_batch_drops_its_rows_alone_and_a_retry_keeps_them() {
+        let settled = InsertResult::settled(two_rows(), 2, Vec::new());
+        let retry = InsertResult::retry(two_rows(), 0, "connection reset by peer");
+        assert!(settled.is_settled() && !retry.is_settled());
+        for (result, rows) in [(settled, 0), (retry, 2)] {
+            assert_eq!(result.batch.rows.len(), rows, "{:?}", result.disposition);
+            assert_eq!(result.batch.offsets.len(), 2);
+            assert_eq!(result.batch.raw_payloads.len(), 2);
+            assert_eq!(result.batch.reserved_bytes(), 32);
+        }
     }
 
     #[test_case::test_case(
@@ -1435,24 +1341,20 @@ mod tests {
         assert_eq!(answered_by_server(&err), answered, "{err}");
     }
 
-    #[test_case::test_case(InsertResult::success(3), true ; "rows_landed")]
-    #[test_case::test_case(InsertResult::success(0), false ; "nothing_to_send")]
-    #[test_case::test_case(InsertResult::with_failures(2, Vec::new()), true ; "salvage_landed_some")]
+    #[test_case::test_case(InsertResult::settled(two_rows(), 3, Vec::new()), true ; "rows_landed")]
+    #[test_case::test_case(InsertResult::settled(two_rows(), 0, Vec::new()), false ; "nothing_landed")]
+    #[test_case::test_case(InsertResult::settled(two_rows(), 2, Vec::new()), true ; "salvage_landed_some")]
     #[test_case::test_case(
-        InsertResult::with_failures(0, Vec::new()), false
-        ; "rows_refused_before_sending"
-    )]
-    #[test_case::test_case(
-        InsertResult::with_failures(0, Vec::new()).with_server_answer(true), true
+        InsertResult::settled(two_rows(), 0, Vec::new()).with_server_answer(true), true
         ; "rows_refused_by_the_server"
     )]
-    #[test_case::test_case(InsertResult::retry(0, "connection reset by peer"), false ; "connection_reset")]
+    #[test_case::test_case(InsertResult::retry(two_rows(), 0, "connection reset by peer"), false ; "connection_reset")]
     #[test_case::test_case(
-        InsertResult::retry(0, "connection reset by peer").with_server_answer(true), true
+        InsertResult::retry(two_rows(), 0, "connection reset by peer").with_server_answer(true), true
         ; "salvage_saw_an_answer_before_the_reset"
     )]
     #[test_case::test_case(
-        InsertResult::retry(0, "server error code 252").with_server_answer(false), false
+        InsertResult::retry(two_rows(), 0, "server error code 252").with_server_answer(false), false
         ; "a_reason_alone_is_no_evidence"
     )]
     fn only_an_answer_from_the_server_reads_as_reached(result: InsertResult, reached: bool) {
@@ -1556,19 +1458,8 @@ mod tests {
     async fn an_insert_the_server_never_answers_comes_back_to_be_held_within_its_bound() {
         for format in [InsertFormat::RowBinary, InsertFormat::JsonEachRow] {
             let inserter = inserter_with_short_bounds(server_that_never_answers().await, format);
-            let batch = FlushBatch {
-                table: "default.t".into(),
-                rows: vec![
-                    serde_json::json!({ "id": 1 }).as_object().unwrap().clone(),
-                    serde_json::json!({ "id": 2 }).as_object().unwrap().clone(),
-                ],
-                offsets: vec![
-                    KafkaOffset::new("events", 0, 100),
-                    KafkaOffset::new("events", 0, 101),
-                ],
-                raw_payloads: Vec::new(),
-                reserved: vec![16, 16],
-            };
+            let mut batch = two_rows();
+            batch.raw_payloads.clear();
 
             let started = std::time::Instant::now();
             let result =
@@ -1586,9 +1477,7 @@ mod tests {
                 panic!("{format}: expected a retry, got {:?}", result.disposition);
             };
             assert!(reason.contains("time"), "{format}: reason {reason}");
-            let held = result
-                .unsettled
-                .unwrap_or_else(|| panic!("{format}: the batch was not handed back to hold"));
+            let held = result.batch;
             assert_eq!(
                 held.rows.len(),
                 2,
@@ -1622,21 +1511,6 @@ mod tests {
 
         // An exact-length split leaves an empty right half, not a panic.
         assert_eq!(split_parallel(&full, 4), (&full[..], &empty[..]));
-    }
-
-    #[test]
-    fn test_inserter_config_semaphore() {
-        let config = InserterConfig {
-            max_concurrent_inserts: 4,
-            ..Default::default()
-        };
-        assert_eq!(config.max_concurrent_inserts, 4);
-
-        let unlimited = InserterConfig {
-            max_concurrent_inserts: 0,
-            ..Default::default()
-        };
-        assert_eq!(unlimited.max_concurrent_inserts, 0);
     }
 
     /// A jittered delay lies within 20% of `step`.
@@ -1951,7 +1825,6 @@ mod tests {
         assert_eq!(config.max_retries, 5);
         assert_eq!(config.base_retry_delay_ms, 100);
         assert_eq!(config.max_retry_delay_ms, 30_000);
-        assert!(config.enable_salvage);
         assert_eq!(config.max_salvage_depth, 20);
         assert_eq!(config.max_concurrent_inserts, 8);
     }
@@ -1969,51 +1842,6 @@ mod tests {
         // 100 * 2^9 = 51200 > 30000, cap applies
         assert_jittered(config.backoff_delay(9), 30_000);
         assert_jittered(config.backoff_delay(100), 30_000);
-    }
-
-    // ============================================================
-    // InsertResult — counts and failure lists
-    // ============================================================
-
-    #[test]
-    fn test_insert_result_success_zero() {
-        let result = InsertResult::success(0);
-        assert_eq!(result.inserted, 0);
-        assert!(result.failed.is_empty());
-    }
-
-    #[test]
-    fn test_insert_result_success_large() {
-        let result = InsertResult::success(usize::MAX);
-        assert_eq!(result.inserted, usize::MAX);
-        assert!(result.failed.is_empty());
-    }
-
-    #[test]
-    fn test_insert_result_with_empty_failures() {
-        // with_failures passing empty vec should yield a behaviourally-successful result
-        let result = InsertResult::with_failures(50, Vec::new());
-        assert_eq!(result.inserted, 50);
-        assert_eq!(result.failed.len(), 0);
-    }
-
-    #[test]
-    fn test_insert_result_all_failed() {
-        // Zero inserted, many failed — simulates a complete batch failure
-        let failed: Vec<FailedRow> = (0..100)
-            .map(|i| FailedRow {
-                row_index: i,
-                offset: None,
-                code: None,
-                reason: format!("Error at row {i}"),
-                row_json: None,
-            })
-            .collect();
-        let result = InsertResult::with_failures(0, failed);
-        assert_eq!(result.inserted, 0);
-        assert_eq!(result.failed.len(), 100);
-        assert_eq!(result.failed[42].row_index, 42);
-        assert!(result.failed[42].reason.contains("row 42"));
     }
 
     // ============================================================

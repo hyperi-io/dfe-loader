@@ -1191,7 +1191,7 @@
       "type": "object",
       "properties": {
         "pipeline_mode": {
-          "description": "Pipeline processing mode.\n\n- `\"json_primary\"` (default): Schema-guided SIMD extraction + zero-copy `_json` splice.\n  Only schema-matching columns are extracted; everything else is captured via `_json`.\n  Requires schema resolution before per-column extraction works; messages arriving\n  before schema is resolved fall back to the legacy path.\n\n- `\"legacy_flatten\"`: Existing full-flatten + transform path. All fields are promoted\n  to the top level; `_json` is injected as a UTF-8 string copy of the raw payload.",
+          "description": "Pipeline processing mode.\n\n- `\"json_primary\"` (default): Schema-guided SIMD extraction + zero-copy `_json` splice.\n  Only schema-matching columns are extracted; everything else is captured via `_json`.\n  A record that arrives before its table's schema is read waits for it.\n\n- `\"legacy_flatten\"`: Existing full-flatten + transform path. All fields are promoted\n  to the top level; `_json` is injected as a UTF-8 string copy of the raw payload.",
           "type": "string",
           "default": "json_primary"
         }
@@ -1573,19 +1573,19 @@
           "default": 100000.0
         },
         "saturation_buffer_depth": {
-          "description": "Rows buffered at a flush tick that count in full.",
+          "description": "Rows buffered at once that count in full: the most since the last flush tick.",
           "type": "number",
           "format": "double",
           "default": 10000.0
         },
         "saturation_insert_latency": {
-          "description": "Seconds the last insert took that count in full. It reads 0 after a minute\nwith no insert.",
+          "description": "Seconds the last insert took that count in full. It reads 0 after a minute\nand `buffer.flush_age_secs` with no insert.",
           "type": "number",
           "format": "double",
           "default": 5.0
         },
         "saturation_errors": {
-          "description": "Failed inserts in the last minute that count in full.",
+          "description": "Failed inserts that count in full, over the last minute and\n`buffer.flush_age_secs`.",
           "type": "number",
           "format": "double",
           "default": 100.0

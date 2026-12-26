@@ -160,27 +160,10 @@ impl BatchCoordinator<'_> {
     /// For each `Err(e)`: a dead letter in the outcome, memory release.
     ///
     /// Returns counters for the orchestrator to update its own stats.
-    pub fn apply_results(
+    pub fn apply_results<'a>(
         &mut self,
         results: Vec<crate::Result<ProcessedMessage>>,
-        messages: &[KafkaMessage],
-    ) -> BatchOutcome {
-        self.apply_results_inner(results, messages.iter())
-    }
-
-    /// Apply results when the batch was pre-route filtered (references to original messages).
-    pub fn apply_results_refs(
-        &mut self,
-        results: Vec<crate::Result<ProcessedMessage>>,
-        messages: &[&KafkaMessage],
-    ) -> BatchOutcome {
-        self.apply_results_inner(results, messages.iter().copied())
-    }
-
-    fn apply_results_inner<'a>(
-        &mut self,
-        results: Vec<crate::Result<ProcessedMessage>>,
-        messages: impl Iterator<Item = &'a KafkaMessage>,
+        messages: impl IntoIterator<Item = &'a KafkaMessage>,
     ) -> BatchOutcome {
         let mut outcome = BatchOutcome::default();
         // Aggregated per table so the counter is touched once per batch, not
@@ -194,7 +177,7 @@ impl BatchCoordinator<'_> {
             rustc_hash::FxHashMap::default();
 
         let mut causes = DlqCauses::default();
-        for (msg, result) in messages.zip(results) {
+        for (msg, result) in messages.into_iter().zip(results) {
             match result {
                 Ok(mut processed) => {
                     if processed.routed_by_topic {
@@ -919,42 +902,6 @@ mod tests {
             50,
             "all the failed message was tracked as must be released"
         );
-    }
-
-    #[test]
-    fn apply_results_refs_works_like_apply_results() {
-        let guard = MemoryGuard::new(MemoryGuardConfig {
-            limit_bytes: 1_073_741_824,
-            ..Default::default()
-        });
-        let mut buffer_manager = BufferManager::new(&BufferConfig::default());
-        let mut capture_overrides = CaptureOverrides::new(&MetadataConfig::default());
-        let mut field_mapping_cache = None;
-        let mut computed_column_cache = ComputedColumnCache::new(ComputedColumnsConfig::default());
-        let mut pending = make_pending();
-
-        let mut coord = make_coordinator(
-            &mut buffer_manager,
-            &mut capture_overrides,
-            &mut field_mapping_cache,
-            &mut computed_column_cache,
-            &None,
-            &guard,
-            &mut pending,
-        );
-
-        let msg1 = make_kafka_message(b"ref1", "topic", 0, 1);
-        let msg2 = make_kafka_message(b"ref2", "topic", 0, 2);
-        let messages: Vec<&KafkaMessage> = vec![&msg1, &msg2];
-        let results: Vec<crate::Result<ProcessedMessage>> = vec![
-            Ok(make_processed("dfe.events")),
-            Err(crate::Error::Transform("parse fail".to_string())),
-        ];
-
-        let outcome = coord.apply_results_refs(results, &messages);
-        assert_eq!(outcome.processed, 1);
-        assert_eq!(outcome.errors, 1);
-        assert_eq!(outcome.dead_letters.len(), 1);
     }
 
     #[test]

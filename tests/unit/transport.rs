@@ -100,7 +100,7 @@ fn test_routing_from_json() {
         .iter()
         .map(|msg| {
             let value: serde_json::Value = sonic_rs::from_slice(&msg.payload).unwrap();
-            router.route_value(&value)
+            router.route_value_on_topic(&value, "").0
         })
         .collect();
 
@@ -142,7 +142,7 @@ fn test_routing_with_nested_fields() {
 
     let messages = received("nested-routing", &[event]);
     let value: serde_json::Value = sonic_rs::from_slice(&messages[0].payload).unwrap();
-    let route = router.route_value(&value);
+    let route = router.route_value_on_topic(&value, "").0;
 
     // Should find org_id and category in nested tags
     assert!(matches!(route, RouteResult::Table(t) if t == "nested_org.nested_cat"));
@@ -166,7 +166,7 @@ fn test_routing_fallback_to_defaults() {
 
     let messages = received("default-routing", &[event]);
     let value: serde_json::Value = sonic_rs::from_slice(&messages[0].payload).unwrap();
-    let route = router.route_value(&value);
+    let route = router.route_value_on_topic(&value, "").0;
 
     // Should use defaults
     assert!(matches!(route, RouteResult::Table(t) if t == "fallback_db.fallback_table"));
@@ -297,14 +297,14 @@ fn test_buffer_accumulates_messages() {
     for msg in &messages {
         let value: serde_json::Value = sonic_rs::from_slice(&msg.payload).unwrap();
 
-        let route = match router.route_value(&value) {
+        let route = match router.route_value_on_topic(&value, "").0 {
             RouteResult::Table(t) => t,
             RouteResult::Dlq(_) => panic!("Unexpected DLQ"),
         };
 
         let result = transformer.transform_with_raw(value, None, None).unwrap();
 
-        let offset = KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
+        let offset = KafkaOffset::new(msg.topic.clone(), msg.partition, msg.offset);
 
         let raw = msg.payload.clone();
         buffer_manager.push(&route, result.data, Some(offset), Some(raw));
@@ -351,17 +351,14 @@ fn test_buffer_flush_on_threshold() {
     let messages = received("flush-test", &events);
     for msg in &messages {
         let value: serde_json::Value = sonic_rs::from_slice(&msg.payload).unwrap();
-        let route = match router.route_value(&value) {
+        let route = match router.route_value_on_topic(&value, "").0 {
             RouteResult::Table(t) => t,
             RouteResult::Dlq(_) => panic!("Unexpected DLQ"),
         };
         let result = transformer.transform_with_raw(value, None, None).unwrap();
-        let offset = KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
+        let offset = KafkaOffset::new(msg.topic.clone(), msg.partition, msg.offset);
         buffer_manager.push(&route, result.data, Some(offset), None);
     }
-
-    // Should have triggered flush condition
-    assert!(buffer_manager.should_flush());
 
     // Get ready batches
     let batches = buffer_manager.get_ready_for_flush();
@@ -453,7 +450,7 @@ fn test_full_message_flow_without_clickhouse() {
         let value: serde_json::Value = sonic_rs::from_slice(&msg.payload).unwrap();
 
         // Route
-        let table = match router.route_value(&value) {
+        let table = match router.route_value_on_topic(&value, "").0 {
             RouteResult::Table(t) => t,
             RouteResult::Dlq(reason) => panic!("Unexpected DLQ: {reason}"),
         };
@@ -463,7 +460,7 @@ fn test_full_message_flow_without_clickhouse() {
         let result = transformer.transform_with_raw(value, None, None).unwrap();
 
         // Buffer
-        let offset = KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
+        let offset = KafkaOffset::new(msg.topic.clone(), msg.partition, msg.offset);
         buffer_manager.push(&table, result.data, Some(offset), None);
     }
 
@@ -530,22 +527,18 @@ fn test_high_volume_message_processing() {
     for messages in received("high-volume-test", &events).chunks(100) {
         for msg in messages {
             let value: serde_json::Value = sonic_rs::from_slice(&msg.payload).unwrap();
-            let table = match router.route_value(&value) {
+            let table = match router.route_value_on_topic(&value, "").0 {
                 RouteResult::Table(t) => t,
                 RouteResult::Dlq(_) => continue,
             };
             let result = transformer.transform_with_raw(value, None, None).unwrap();
-            let offset =
-                KafkaOffset::with_shared_topic(msg.topic.clone(), msg.partition, msg.offset);
+            let offset = KafkaOffset::new(msg.topic.clone(), msg.partition, msg.offset);
             buffer_manager.push(&table, result.data, Some(offset), None);
             total_processed += 1;
         }
 
         // Check for flush
-        if buffer_manager.should_flush() {
-            let batches = buffer_manager.get_ready_for_flush();
-            flush_count += batches.len();
-        }
+        flush_count += buffer_manager.get_ready_for_flush().len();
     }
 
     // Final flush

@@ -40,14 +40,6 @@ pub struct ColumnInfo {
     pub is_in_sorting_key: bool,
 }
 
-impl ColumnInfo {
-    /// Check if this column is nullable.
-    #[must_use]
-    pub fn is_nullable(&self) -> bool {
-        self.parsed_type.nullable
-    }
-}
-
 /// Table schema with all column information.
 #[derive(Debug, Clone)]
 pub struct TableSchema {
@@ -76,18 +68,6 @@ impl TableSchema {
     #[must_use]
     pub fn column(&self, name: &str) -> Option<&ColumnInfo> {
         self.columns.iter().find(|c| c.name == name)
-    }
-
-    /// Get column names.
-    #[must_use]
-    pub fn column_names(&self) -> Vec<&str> {
-        self.columns.iter().map(|c| c.name.as_str()).collect()
-    }
-
-    /// Check if a column exists.
-    #[must_use]
-    pub fn has_column(&self, name: &str) -> bool {
-        self.columns.iter().any(|c| c.name == name)
     }
 }
 
@@ -148,69 +128,7 @@ mod tests {
         assert!(schema.column("anything").is_none());
     }
 
-    #[test]
-    fn table_schema_column_names_preserves_order() {
-        let schema = make_schema(vec![
-            make_column("_timestamp", "DateTime64(3)"),
-            make_column("_org_id", "LowCardinality(String)"),
-            make_column("_raw", "Nullable(String)"),
-            make_column("_json", "JSON"),
-        ]);
-
-        let names = schema.column_names();
-        assert_eq!(names, vec!["_timestamp", "_org_id", "_raw", "_json"]);
-    }
-
-    #[test]
-    fn table_schema_column_names_empty() {
-        let schema = make_schema(vec![]);
-        let names = schema.column_names();
-        assert_eq!(names, [] as [&str; 0]);
-    }
-
-    #[test]
-    fn table_schema_has_column_true() {
-        let schema = make_schema(vec![
-            make_column("_timestamp", "DateTime64(3)"),
-            make_column("user_id", "String"),
-        ]);
-        assert!(schema.has_column("_timestamp"));
-        assert!(schema.has_column("user_id"));
-    }
-
-    #[test]
-    fn table_schema_has_column_false() {
-        let schema = make_schema(vec![make_column("_timestamp", "DateTime64(3)")]);
-        assert!(!schema.has_column("missing"));
-        assert!(!schema.has_column("")); // empty name
-        assert!(!schema.has_column("_Timestamp")); // case sensitive
-    }
-
-    #[test]
-    fn table_schema_has_column_empty_schema() {
-        let schema = make_schema(vec![]);
-        assert!(!schema.has_column("anything"));
-    }
-
     // ---- NEW: ColumnInfo tests ----
-
-    #[test]
-    fn column_info_is_nullable_true() {
-        let col = make_column("_raw", "Nullable(String)");
-        assert!(col.is_nullable());
-    }
-
-    #[test]
-    fn column_info_is_nullable_false() {
-        let col = make_column("_timestamp", "DateTime64(3)");
-        assert!(!col.is_nullable());
-    }
-
-    #[test]
-    fn column_info_is_nullable_lc_nullable() {
-        let col = make_column("status", "LowCardinality(Nullable(String))");
-        assert!(col.is_nullable());
-    }
 
     #[test]
     fn column_info_with_default_kind() {

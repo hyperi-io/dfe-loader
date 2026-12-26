@@ -41,6 +41,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::kafka_offset_floor::load_signals;
 use crate::common::containers::{
     TestInfrastructure, restart_clickhouse, start_clickhouse_on, stop_container,
 };
@@ -779,6 +780,45 @@ pub(super) async fn wait_metric(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A row a short flush age takes within 200 ms is still in the depth the next
+/// flush tick reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_flushed_early_counts_as_buffered() {
+    let infra = TestInfrastructure::new(test_name!(), true, false).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let direct = query_client(&clickhouse);
+    let table = unique_table_name("grpc_early_depth");
+    create_id_table(&direct, &table, "").await;
+
+    let port = free_port();
+    let mut config = grpc_loader(port, clickhouse.clone(), &table);
+    config.buffer.flush_age_secs = 5;
+    let scaling = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        config.scaling.components(),
+    ));
+    let orchestrator = Orchestrator::new(config).with_scaling(Arc::clone(&scaling));
+    let (shutdown, loader, client) = start(orchestrator, port).await;
+    wait_for_loader(&client, &clickhouse, &table).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut depth = 0.0;
+    while depth == 0.0 && tokio::time::Instant::now() < deadline {
+        depth = load_signals(&scaling)[0];
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+    assert_eq!(
+        depth, 1.0,
+        "the row was gone before the tick read the depth"
+    );
 }
 
 /// The gRPC code a raw Push of `body` is answered with, `None` for OK.

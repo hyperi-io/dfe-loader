@@ -1069,8 +1069,7 @@ $defs:
 
           - `"json_primary"` (default): Schema-guided SIMD extraction + zero-copy `_json` splice.
             Only schema-matching columns are extracted; everything else is captured via `_json`.
-            Requires schema resolution before per-column extraction works; messages arriving
-            before schema is resolved fall back to the legacy path.
+            A record that arrives before its table's schema is read waits for it.
 
           - `"legacy_flatten"`: Existing full-flatten + transform path. All fields are promoted
             to the top level; `_json` is injected as a UTF-8 string copy of the raw payload.
@@ -1436,19 +1435,21 @@ $defs:
         format: double
         default: 100000.0
       saturation_buffer_depth:
-        description: Rows buffered at a flush tick that count in full.
+        description: "Rows buffered at once that count in full: the most since the last flush tick."
         type: number
         format: double
         default: 10000.0
       saturation_insert_latency:
         description: |-
           Seconds the last insert took that count in full. It reads 0 after a minute
-          with no insert.
+          and `buffer.flush_age_secs` with no insert.
         type: number
         format: double
         default: 5.0
       saturation_errors:
-        description: Failed inserts in the last minute that count in full.
+        description: |-
+          Failed inserts that count in full, over the last minute and
+          `buffer.flush_age_secs`.
         type: number
         format: double
         default: 100.0

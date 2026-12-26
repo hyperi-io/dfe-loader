@@ -22,7 +22,7 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use serde_json::{Map, Value, json};
 
-use dfe_loader::buffer::FlushBatch;
+use dfe_loader::buffer::{FlushBatch, KafkaOffset};
 use dfe_loader::clickhouse::client_http::build_client;
 use dfe_loader::clickhouse::config::{ClickHouseConfig, InsertFormat, Transport};
 use dfe_loader::clickhouse::{
@@ -172,7 +172,6 @@ fn fast_fail_config() -> InserterConfig {
         max_retries: 1,
         base_retry_delay_ms: 10,
         max_retry_delay_ms: 100,
-        enable_salvage: true,
         max_salvage_depth: 20,
         max_concurrent_inserts: 8,
     }
@@ -1044,7 +1043,7 @@ async fn a_point_no_form_reads_is_dead_lettered_alone() {
     assert_eq!(result.failed.len(), 1, "failed: {:?}", result.failed);
     assert_eq!(result.failed[0].row_index, 2);
     assert!(
-        result.failed[0].reason.contains("geohash"),
+        result.failed[0].code.is_none() && result.failed[0].reason.contains("geohash"),
         "the reason does not say why: {}",
         result.failed[0].reason
     );
@@ -1069,7 +1068,6 @@ async fn test_inserter_batch_salvage() {
     create_simple_table(&client, &table).await;
 
     let config = InserterConfig {
-        enable_salvage: true,
         max_salvage_depth: 10,
         max_retries: 0, // fail fast so salvage kicks in immediately
         base_retry_delay_ms: 10,
@@ -1587,7 +1585,7 @@ async fn a_row_a_constraint_refuses_is_dead_lettered_alone(transport: Transport)
         .insert_with_salvage(FlushBatch {
             table: CompactString::from(table.as_str()),
             rows: simple_rows(5),
-            offsets: Vec::new(),
+            offsets: (40..45).map(|at| KafkaOffset::new("t", 0, at)).collect(),
             raw_payloads: Vec::new(),
             reserved: Vec::new(),
         })
@@ -1601,6 +1599,8 @@ async fn a_row_a_constraint_refuses_is_dead_lettered_alone(transport: Transport)
     assert_eq!(result.inserted, 4, "the good rows did not land");
     assert_eq!(result.failed.len(), 1, "failed: {:?}", result.failed);
     assert_eq!(result.failed[0].row_index, 2);
+    assert_eq!(result.failed[0].code, Some(469));
+    assert_eq!(result.failed[0].offset.as_ref().map(|o| o.offset), Some(42));
     assert!(
         ["Code: 469", "server error code 469"]
             .iter()
@@ -1978,8 +1978,6 @@ async fn test_inserter_huge_batch() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_inserter_with_offset_commit() {
-    use dfe_loader::buffer::KafkaOffset;
-
     let (_infra, client, ch) = spin_up(test_name!()).await;
     let table = unique_table_name("tc_offsets");
     create_simple_table(&client, &table).await;
@@ -2103,7 +2101,7 @@ async fn test_client_http_create_table() {
         .find(|c| c.name == "maybe")
         .expect("maybe column");
     assert!(
-        maybe.is_nullable(),
+        maybe.parsed_type.nullable,
         "Nullable(Float64) must be detected as nullable"
     );
 }

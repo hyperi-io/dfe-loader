@@ -285,24 +285,12 @@ impl Router {
         replaced
     }
 
-    /// Route a parsed record to its `db.table`.
-    #[inline]
-    pub fn route_value(&self, value: &Value) -> RouteResult {
-        self.route_value_traced(value).0
-    }
-
-    /// Route an already-parsed JSON Value and report how the table was chosen.
+    /// Route an already-parsed JSON Value and report how the table was chosen,
+    /// letting a source's own topic name the table when the record does not.
     ///
     /// The default-table fallback is otherwise silent, so a source whose records
-    /// stopped carrying the routing field reads as landing traffic (#159).
-    #[inline]
-    pub fn route_value_traced(&self, value: &Value) -> (RouteResult, TableChoice) {
-        // An empty topic strips no suffix, so it never names a source.
-        self.route_value_on_topic(value, "")
-    }
-
-    /// Route an already-parsed JSON Value, letting a source's own topic name the
-    /// table when the record does not.
+    /// stopped carrying the routing field reads as landing traffic (#159). An
+    /// empty `topic` never names a source.
     ///
     /// A transform emits ECS, which carries no DFE routing field, so on
     /// `{source}_load` the topic name is the only thing that names the source
@@ -541,7 +529,9 @@ mod tests {
 
     /// The route the pipeline takes for a record: parse it, then route the value.
     fn route(router: &Router, payload: &[u8]) -> RouteResult {
-        router.route_value(&serde_json::from_slice(payload).unwrap())
+        router
+            .route_value_on_topic(&serde_json::from_slice(payload).unwrap(), "")
+            .0
     }
 
     fn test_config() -> RoutingConfig {
@@ -653,7 +643,7 @@ mod tests {
         );
         let value: Value = serde_json::from_slice(sender).unwrap();
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("dfe.events_auth".to_string())
         );
 
@@ -697,7 +687,11 @@ mod tests {
         ] {
             let value: Value = serde_json::from_slice(payload).unwrap();
             let expected = RouteResult::Table("shared_default.auth".to_string());
-            assert_eq!(router.route_value(&value), expected, "{value}");
+            assert_eq!(
+                router.route_value_on_topic(&value, "").0,
+                expected,
+                "{value}"
+            );
         }
     }
 
@@ -711,7 +705,7 @@ mod tests {
         });
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("acme.login".to_string())
         );
     }
@@ -726,7 +720,7 @@ mod tests {
         });
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("acme.events_auth".to_string())
         );
     }
@@ -741,7 +735,7 @@ mod tests {
         });
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("tenant1.events_api".to_string())
         );
     }
@@ -752,7 +746,7 @@ mod tests {
         let value = serde_json::json!({"user_id": 123});
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("dfe.main".to_string())
         );
     }
@@ -980,7 +974,7 @@ mod tests {
         let value = serde_json::json!({"event_category": "", "tags": {"event_category": "api"}});
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("dfe.events_api".to_string())
         );
     }
@@ -993,7 +987,7 @@ mod tests {
 
         let named = serde_json::json!({"_org_id": "acme", "event_category": "login"});
         assert_eq!(
-            router.route_value_traced(&named),
+            router.route_value_on_topic(&named, ""),
             (
                 RouteResult::Table("acme.login".to_string()),
                 TableChoice::Named
@@ -1003,27 +997,12 @@ mod tests {
         // The elastic case: the transform emitted no routing field at all.
         let unnamed = serde_json::json!({"_org_id": "acme", "message": "no source here"});
         assert_eq!(
-            router.route_value_traced(&unnamed),
+            router.route_value_on_topic(&unnamed, ""),
             (
                 RouteResult::Table("acme.main".to_string()),
                 TableChoice::DefaultFallback
             )
         );
-    }
-
-    #[test]
-    fn traced_route_matches_route_value() {
-        let router = Router::new(&test_config());
-        for payload in [
-            serde_json::json!({"_org_id": "acme", "event_category": "auth"}),
-            serde_json::json!({"tags": {"event_category": "login"}}),
-            serde_json::json!({"message": "nothing routable"}),
-        ] {
-            assert_eq!(
-                router.route_value_traced(&payload).0,
-                router.route_value(&payload)
-            );
-        }
     }
 
     #[test]
@@ -1190,7 +1169,9 @@ mod tests {
             );
         }
         assert_eq!(
-            router.route_value_traced(&json!({"_source": "auth"})).1,
+            router
+                .route_value_on_topic(&json!({"_source": "auth"}), "")
+                .1,
             TableChoice::Named,
             "a route with no topic is never pinned"
         );
@@ -1332,7 +1313,7 @@ mod tests {
         ];
         for (name, table, choice) in cases {
             assert_eq!(
-                router.route_value_traced(&json!({ "_source": name })),
+                router.route_value_on_topic(&json!({ "_source": name }), ""),
                 (RouteResult::Table(format!("dfe.{table}")), choice),
                 "{name:?}"
             );

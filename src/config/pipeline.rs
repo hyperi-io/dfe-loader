@@ -24,8 +24,7 @@ pub struct PayloadConfig {
     ///
     /// - `"json_primary"` (default): Schema-guided SIMD extraction + zero-copy `_json` splice.
     ///   Only schema-matching columns are extracted; everything else is captured via `_json`.
-    ///   Requires schema resolution before per-column extraction works; messages arriving
-    ///   before schema is resolved fall back to the legacy path.
+    ///   A record that arrives before its table's schema is read waits for it.
     ///
     /// - `"legacy_flatten"`: Existing full-flatten + transform path. All fields are promoted
     ///   to the top level; `_json` is injected as a UTF-8 string copy of the raw payload.
@@ -1167,12 +1166,13 @@ pub struct ScalingConfig {
     pub weight_errors: f64,
     // Component saturation points
     pub saturation_kafka_lag: f64,
-    /// Rows buffered at a flush tick that count in full.
+    /// Rows buffered at once that count in full: the most since the last flush tick.
     pub saturation_buffer_depth: f64,
     /// Seconds the last insert took that count in full. It reads 0 after a minute
-    /// with no insert.
+    /// and `buffer.flush_age_secs` with no insert.
     pub saturation_insert_latency: f64,
-    /// Failed inserts in the last minute that count in full.
+    /// Failed inserts that count in full, over the last minute and
+    /// `buffer.flush_age_secs`.
     pub saturation_errors: f64,
 }
 

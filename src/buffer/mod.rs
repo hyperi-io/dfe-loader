@@ -27,3 +27,4 @@
 pub mod manager;
 
 pub use manager::{BufferManager, BufferStats, FlushBatch, KafkaOffset, Purged};
+pub(crate) use manager::{lowest_offsets, lowest_per_partition};

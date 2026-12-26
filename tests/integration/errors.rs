@@ -57,7 +57,7 @@ fn test_error_missing_routing_fields() {
         "other_field": "value"
     });
 
-    let result = router.route_value(&msg);
+    let result = router.route_value_on_topic(&msg, "").0;
     match result {
         RouteResult::Dlq(reason) => {
             eprintln!("✓ DLQ routing for missing fields: {reason}");
@@ -89,7 +89,7 @@ fn test_error_null_routing_fields() {
         "data": "test"
     });
 
-    let result = router.route_value(&msg);
+    let result = router.route_value_on_topic(&msg, "").0;
     match result {
         RouteResult::Table(t) => {
             assert_eq!(t, "default.common");
@@ -122,7 +122,7 @@ fn test_error_non_string_routing_fields() {
         "data": "test"
     });
 
-    let result = router.route_value(&msg);
+    let result = router.route_value_on_topic(&msg, "").0;
     match result {
         RouteResult::Table(t) => {
             eprintln!("✓ Non-string fields handled: {t}");

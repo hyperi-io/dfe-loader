@@ -24,7 +24,7 @@ use scalo::dlq::DlqEntry;
 use scalo::transport::KafkaToken;
 use tokio::time::Instant;
 
-use crate::buffer::{FlushBatch, KafkaOffset, Purged};
+use crate::buffer::{FlushBatch, KafkaOffset, Purged, lowest_offsets};
 
 /// First wait before a held row's insert is attempted again.
 const HOLD_RETRY_BASE: Duration = Duration::from_millis(100);
@@ -146,24 +146,6 @@ pub(crate) fn purge_dead_letters(
     });
 }
 
-/// The lowest of `offsets` on each topic partition.
-fn lowest_per_partition<'a>(
-    offsets: impl IntoIterator<Item = &'a KafkaOffset>,
-) -> Vec<KafkaOffset> {
-    let mut lowest: FxHashMap<(&str, i32), &KafkaOffset> = FxHashMap::default();
-    for off in offsets {
-        lowest
-            .entry((&*off.topic, off.partition))
-            .and_modify(|held| {
-                if off.offset < held.offset {
-                    *held = off;
-                }
-            })
-            .or_insert(off);
-    }
-    lowest.into_values().cloned().collect()
-}
-
 impl Unsettled {
     /// An empty hold whose attempts are never further apart than `max_delay`.
     pub(crate) fn new(max_delay: Duration) -> Self {
@@ -239,7 +221,7 @@ impl Unsettled {
     /// Keep the commit below `offsets` for as long as this process runs: their
     /// rows are gone from memory, so only Kafka still has them.
     pub(crate) fn await_reread(&mut self, offsets: &[KafkaOffset]) {
-        self.awaiting_reread = lowest_per_partition(self.awaiting_reread.iter().chain(offsets));
+        self.awaiting_reread = lowest_offsets(self.awaiting_reread.iter().chain(offsets));
     }
 
     /// Whether nothing is held for another attempt, which is when intake may
@@ -262,7 +244,7 @@ impl Unsettled {
             .iter()
             .filter_map(DeadLetter::kafka_offset)
             .collect();
-        lowest_per_partition(
+        lowest_offsets(
             self.batches
                 .iter()
                 .flat_map(|batch| &batch.offsets)

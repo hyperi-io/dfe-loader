@@ -117,13 +117,13 @@ fn bench_timestamp_validation(c: &mut Criterion) {
     // Unix timestamp (seconds)
     let unix_secs: i64 = 1735041600;
     group.bench_function("validate_unix_secs", |b| {
-        b.iter(|| validator.validate_unix(black_box(unix_secs)));
+        b.iter(|| validator.validate_unix_with_now(black_box(unix_secs), jiff::Timestamp::now()));
     });
 
     // Unix timestamp (milliseconds)
     let unix_ms: i64 = 1735041600000;
     group.bench_function("validate_unix_ms", |b| {
-        b.iter(|| validator.validate_unix(black_box(unix_ms)));
+        b.iter(|| validator.validate_unix_with_now(black_box(unix_ms), jiff::Timestamp::now()));
     });
 
     // Invalid timestamp

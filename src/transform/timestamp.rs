@@ -64,11 +64,6 @@ impl TimestampValidator {
         }
     }
 
-    /// Validate a Unix timestamp, its unit told by size
-    pub fn validate_unix(&self, ts: i64) -> TimestampResult {
-        self.validate_unix_with_now(ts, Timestamp::now())
-    }
-
     /// Validate Unix timestamp with a pre-cached current time (avoids syscall in hot path)
     ///
     /// The unit is told by size, as [`crate::datetime::epoch_instant`] tells it.
@@ -195,7 +190,7 @@ mod tests {
     #[test]
     fn test_unix_milliseconds() {
         let validator = TimestampValidator::default();
-        let result = validator.validate_unix(1703412600000); // Dec 24, 2024
+        let result = validator.validate_unix_with_now(1703412600000, Timestamp::now()); // Dec 24, 2024
         match result {
             TimestampResult::Valid(_) | TimestampResult::Corrected(_, _) => {}
             TimestampResult::Invalid(e) => panic!("Expected valid: {e}"),
@@ -205,7 +200,7 @@ mod tests {
     #[test]
     fn test_unix_seconds() {
         let validator = TimestampValidator::default();
-        let result = validator.validate_unix(1703412600);
+        let result = validator.validate_unix_with_now(1703412600, Timestamp::now());
         match result {
             TimestampResult::Valid(_) | TimestampResult::Corrected(_, _) => {}
             TimestampResult::Invalid(e) => panic!("Expected valid: {e}"),
@@ -426,10 +421,9 @@ mod tests {
 
     #[test]
     fn test_unix_seconds_helper() {
-        // validate_unix with small epoch (seconds)
         let validator = TimestampValidator::default();
         // Seconds epoch for 2024-01-01
-        let r = validator.validate_unix(1704067200);
+        let r = validator.validate_unix_with_now(1704067200, Timestamp::now());
         assert!(
             matches!(
                 r,

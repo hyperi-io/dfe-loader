@@ -45,11 +45,10 @@ struct CachedSchema {
 pub struct SchemaCacheConfig {
     /// TTL for cached schemas (default: 300 seconds)
     pub ttl_secs: u64,
-    /// Enable automatic refresh of expiring schemas
-    pub auto_refresh: bool,
     /// Refresh interval for background task (default: 60 seconds)
     pub refresh_interval_secs: u64,
-    /// Refresh schemas before they expire (headroom in seconds)
+    /// Refresh schemas before they expire (headroom in seconds), so no record of
+    /// a table in use waits on an expired one
     pub refresh_headroom_secs: u64,
 }
 
@@ -57,10 +56,6 @@ impl Default for SchemaCacheConfig {
     fn default() -> Self {
         Self {
             ttl_secs: 300,
-            // Auto-refresh on by default. Without it, expired schemas cause the
-            // pipeline to fall back from extractor to transformer path, dropping
-            // @renamed directive mappings (issue #25).
-            auto_refresh: true,
             refresh_interval_secs: 60,
             refresh_headroom_secs: 30,
         }
@@ -244,11 +239,6 @@ impl SchemaCache {
         let interval = Duration::from_secs(cache.config.refresh_interval_secs);
 
         tokio::spawn(async move {
-            if !cache.config.auto_refresh {
-                info!("Schema cache background refresh disabled by config");
-                return;
-            }
-
             info!(
                 interval_secs = interval.as_secs(),
                 "Starting schema cache background refresh"
@@ -391,9 +381,6 @@ mod tests {
     fn test_config_default() {
         let config = SchemaCacheConfig::default();
         assert_eq!(config.ttl_secs, 300);
-        // auto_refresh on by default — prevents the issue #25 silent fallback
-        // from extractor to transformer path on TTL expiry.
-        assert!(config.auto_refresh);
         assert_eq!(config.refresh_interval_secs, 60);
         assert_eq!(config.refresh_headroom_secs, 30);
     }
@@ -426,7 +413,6 @@ mod tests {
     fn test_with_config_preserves_all_fields() {
         let cfg = SchemaCacheConfig {
             ttl_secs: 99,
-            auto_refresh: false,
             refresh_interval_secs: 11,
             refresh_headroom_secs: 3,
         };
@@ -442,13 +428,11 @@ mod tests {
     fn test_schema_cache_config_clone_preserves_values() {
         let cfg = SchemaCacheConfig {
             ttl_secs: 600,
-            auto_refresh: false,
             refresh_interval_secs: 120,
             refresh_headroom_secs: 15,
         };
         let cloned = cfg.clone();
         assert_eq!(cloned.ttl_secs, 600);
-        assert!(!cloned.auto_refresh);
         assert_eq!(cloned.refresh_interval_secs, 120);
         assert_eq!(cloned.refresh_headroom_secs, 15);
     }

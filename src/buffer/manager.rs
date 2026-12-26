@@ -50,22 +50,11 @@ pub struct KafkaOffset {
 }
 
 impl KafkaOffset {
-    /// Create a new `KafkaOffset` with an owned topic string
+    /// Create a new `KafkaOffset`, sharing the topic where it is given an `Arc`
     #[inline]
     pub fn new(topic: impl Into<Arc<str>>, partition: i32, offset: i64) -> Self {
         Self {
             topic: topic.into(),
-            partition,
-            offset,
-            token: None,
-        }
-    }
-
-    /// Create a new `KafkaOffset` sharing an existing topic Arc
-    #[inline]
-    pub fn with_shared_topic(topic: Arc<str>, partition: i32, offset: i64) -> Self {
-        Self {
-            topic,
             partition,
             offset,
             token: None,
@@ -82,11 +71,47 @@ impl KafkaOffset {
         })
     }
 
+    /// The topic, partition and offset.
+    pub(crate) fn place(&self) -> (&str, i32, i64) {
+        (&self.topic, self.partition, self.offset)
+    }
+
     /// Whether this offset was read from `topic`/`partition`.
     #[inline]
     pub fn is_from(&self, topic: &str, partition: i32) -> bool {
         self.partition == partition && &*self.topic == topic
     }
+}
+
+/// The item with the lowest offset on each topic partition, where `place` names
+/// an item's topic, partition and offset.
+pub(crate) fn lowest_per_partition<'a, T>(
+    items: impl IntoIterator<Item = &'a T>,
+    place: impl Fn(&'a T) -> (&'a str, i32, i64),
+) -> FxHashMap<(&'a str, i32), &'a T> {
+    let mut lowest: FxHashMap<(&str, i32), &T> = FxHashMap::default();
+    for item in items {
+        let (topic, partition, offset) = place(item);
+        lowest
+            .entry((topic, partition))
+            .and_modify(|low| {
+                if offset < place(*low).2 {
+                    *low = item;
+                }
+            })
+            .or_insert(item);
+    }
+    lowest
+}
+
+/// The lowest of `offsets` on each topic partition.
+pub(crate) fn lowest_offsets<'a>(
+    offsets: impl IntoIterator<Item = &'a KafkaOffset>,
+) -> Vec<KafkaOffset> {
+    lowest_per_partition(offsets, KafkaOffset::place)
+        .into_values()
+        .cloned()
+        .collect()
 }
 
 /// What purging one partition took out of the places that hold its rows.
@@ -425,16 +450,9 @@ impl BufferManager {
         self.buffers.insert(table.to_string(), buffer);
     }
 
-    /// Check if any buffer needs flushing
-    pub fn should_flush(&self) -> bool {
-        self.buffers
-            .values()
-            .any(|buf| buf.trigger(&self.thresholds).is_some())
-    }
-
     /// Get batches ready for flush.
     ///
-    /// Single-pass over buffers — no count pre-pass, no `should_flush()` guard needed.
+    /// Single-pass over buffers — no count pre-pass.
     /// Returns an empty Vec when nothing is ready (caller should check `!batches.is_empty()`).
     pub fn get_ready_for_flush(&mut self) -> Vec<FlushBatch> {
         let thresholds = self.thresholds;
@@ -541,20 +559,7 @@ impl BufferManager {
     /// Scans the residual buffers once per flush cycle rather than tracking a
     /// minimum on `push`, keeping the per-message path free of the bookkeeping.
     pub fn lowest_pending_offsets(&self) -> Vec<KafkaOffset> {
-        let mut lowest: FxHashMap<(&str, i32), &KafkaOffset> = FxHashMap::default();
-        for buffer in self.buffers.values() {
-            for off in &buffer.offsets {
-                lowest
-                    .entry((&*off.topic, off.partition))
-                    .and_modify(|held| {
-                        if off.offset < held.offset {
-                            *held = off;
-                        }
-                    })
-                    .or_insert(off);
-            }
-        }
-        lowest.into_values().cloned().collect()
+        lowest_offsets(self.buffers.values().flat_map(|buffer| &buffer.offsets))
     }
 
     /// Remove every buffered row read from `topic`/`partition`, from whichever
@@ -584,15 +589,6 @@ impl BufferManager {
     pub fn clear(&mut self) {
         self.buffers.clear();
     }
-
-    /// Get list of tables with pending data
-    pub fn tables_with_pending(&self) -> Vec<&str> {
-        self.buffers
-            .iter()
-            .filter(|(_, buf)| !buf.is_empty())
-            .map(|(table, _)| table.as_str())
-            .collect()
-    }
 }
 
 impl Default for BufferManager {
@@ -611,6 +607,15 @@ mod tests {
     use crate::config::BufferConfig;
     use serde_json::json;
     use std::sync::Arc;
+
+    impl BufferManager {
+        /// Whether any buffer is due, without taking it.
+        fn should_flush(&self) -> bool {
+            self.buffers
+                .values()
+                .any(|buf| buf.trigger(&self.thresholds).is_some())
+        }
+    }
 
     fn test_config() -> BufferConfig {
         BufferConfig {
@@ -753,8 +758,8 @@ mod tests {
         let mut manager = BufferManager::new(&test_config());
 
         let topic: Arc<str> = Arc::from("test");
-        let offset1 = KafkaOffset::with_shared_topic(topic.clone(), 0, 100);
-        let offset2 = KafkaOffset::with_shared_topic(topic, 0, 101);
+        let offset1 = KafkaOffset::new(topic.clone(), 0, 100);
+        let offset2 = KafkaOffset::new(topic, 0, 101);
 
         let data1 = json!({"id": 1}).as_object().unwrap().clone();
         let data2 = json!({"id": 2}).as_object().unwrap().clone();
@@ -1040,26 +1045,6 @@ mod tests {
     }
 
     #[test]
-    fn test_buffer_manager_tables_with_pending() {
-        let mut m = BufferManager::new(&test_config());
-        m.push(
-            "db.a",
-            json!({"id": 1}).as_object().unwrap().clone(),
-            None,
-            None,
-        );
-        m.push(
-            "db.b",
-            json!({"id": 2}).as_object().unwrap().clone(),
-            None,
-            None,
-        );
-        let tables: std::collections::HashSet<&str> = m.tables_with_pending().into_iter().collect();
-        assert!(tables.contains("db.a"));
-        assert!(tables.contains("db.b"));
-    }
-
-    #[test]
     fn test_buffer_manager_should_flush_flag() {
         let mut m = BufferManager::new(&test_config());
         // Empty → false
@@ -1110,25 +1095,6 @@ mod tests {
         assert_eq!(m.batch_size, 100, "batch_size should be clamped to 100");
     }
 
-    #[test]
-    fn test_buffer_manager_flush_leaves_buffer_empty_but_table_key() {
-        // After flush, the buffer is emptied but the key still exists.
-        // tables_with_pending() should filter out empty buffers.
-        let mut m = BufferManager::new(&test_config());
-        for i in 0..6 {
-            m.push(
-                "db.a",
-                json!({"id": i}).as_object().unwrap().clone(),
-                None,
-                None,
-            );
-        }
-        let _ = m.get_ready_for_flush();
-        // Buffer exists but empty
-        let pending_tables = m.tables_with_pending();
-        assert_eq!(pending_tables, [] as [&str; 0]);
-    }
-
     // ========================================================================
     // lowest_pending_offsets — the floor a Kafka commit must not pass
     // ========================================================================
@@ -1147,7 +1113,7 @@ mod tests {
             m.push(
                 "db.a",
                 json!({"id": off}).as_object().unwrap().clone(),
-                Some(KafkaOffset::with_shared_topic(topic.clone(), 3, off)),
+                Some(KafkaOffset::new(topic.clone(), 3, off)),
                 None,
             );
         }
@@ -1167,19 +1133,19 @@ mod tests {
         m.push(
             "db.foo",
             json!({"id": 1}).as_object().unwrap().clone(),
-            Some(KafkaOffset::with_shared_topic(topic.clone(), 0, 102)),
+            Some(KafkaOffset::new(topic.clone(), 0, 102)),
             None,
         );
         m.push(
             "db.bar",
             json!({"id": 2}).as_object().unwrap().clone(),
-            Some(KafkaOffset::with_shared_topic(topic.clone(), 0, 101)),
+            Some(KafkaOffset::new(topic.clone(), 0, 101)),
             None,
         );
         m.push(
             "db.bar",
             json!({"id": 3}).as_object().unwrap().clone(),
-            Some(KafkaOffset::with_shared_topic(topic, 1, 7)),
+            Some(KafkaOffset::new(topic, 1, 7)),
             None,
         );
 
@@ -1230,14 +1196,14 @@ mod tests {
             m.push(
                 "db.ready",
                 json!({"id": off}).as_object().unwrap().clone(),
-                Some(KafkaOffset::with_shared_topic(topic.clone(), 0, off)),
+                Some(KafkaOffset::new(topic.clone(), 0, off)),
                 None,
             );
         }
         m.push(
             "db.waiting",
             json!({"id": 99}).as_object().unwrap().clone(),
-            Some(KafkaOffset::with_shared_topic(topic, 0, 99)),
+            Some(KafkaOffset::new(topic, 0, 99)),
             None,
         );
 
@@ -1420,7 +1386,7 @@ mod tests {
         let mut m = BufferManager::new(&test_config());
         let topic: Arc<str> = Arc::from("t");
         for i in 0..5 {
-            let off = KafkaOffset::with_shared_topic(topic.clone(), 0, i * 10);
+            let off = KafkaOffset::new(topic.clone(), 0, i * 10);
             m.push(
                 "db.a",
                 json!({"id": i}).as_object().unwrap().clone(),

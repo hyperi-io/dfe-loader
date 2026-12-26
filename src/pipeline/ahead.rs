@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use crate::buffer::KafkaOffset;
+use crate::buffer::{KafkaOffset, lowest_per_partition};
 
 /// One partition's offsets still to be committed.
 struct Ahead {
@@ -29,40 +29,53 @@ pub(crate) struct WrittenAhead {
 }
 
 impl WrittenAhead {
-    /// Take in the offsets just written and add to `to_commit` what the rows
-    /// still `withheld` now allow.
+    /// Take in the offsets just `written` and return what to commit while the rows
+    /// at `withheld` are placed nowhere durable yet.
     ///
-    /// Every offset below a partition's lowest withheld one is done with, so
-    /// the commit reaches the highest written offset or the one below the
-    /// lowest withheld, whichever is lower.
+    /// A Kafka commit is a per-PARTITION watermark: scalo sets the highest offset
+    /// handed to it, plus one. A flush batch is per TABLE, and one partition feeds
+    /// many tables, so a commit per batch buries what a sibling table withheld:
+    ///
+    /// ```text
+    /// partition 0: offset 100 -> dfe.foo, 101 -> dfe.bar, 102 -> dfe.foo
+    /// batch dfe.foo [100, 102] succeeds -> commits partition 0 at 103
+    /// batch dfe.bar [101]      withheld -> unreachable, in neither CH nor the DLQ
+    /// ```
+    ///
+    /// So the caller asks once a flush cycle, and each partition's commit stays
+    /// below its lowest withheld offset. That covers a row in a buffer not ready to
+    /// flush, one waiting on a schema, and one held for another attempt: the
+    /// consumer reads none of them again, so only an uncommitted offset brings one
+    /// back after a crash. Rows above it re-deliver as duplicates.
+    ///
+    /// Everything below a partition's lowest withheld offset is done with, so the
+    /// commit also takes in what an earlier cycle wrote ahead of a row that has
+    /// since landed. One commit a cycle can't rewind either, whatever order the
+    /// batches finished in.
     pub(crate) fn release(
         &mut self,
-        written: &[KafkaOffset],
+        written: Vec<KafkaOffset>,
         withheld: &[KafkaOffset],
-        to_commit: &mut Vec<KafkaOffset>,
-    ) {
+    ) -> Vec<KafkaOffset> {
         if withheld.is_empty() && self.partitions.is_empty() {
-            return;
+            return written;
         }
-        let mut floor: FxHashMap<(&str, i32), i64> = FxHashMap::default();
-        for off in withheld {
-            floor
-                .entry((&*off.topic, off.partition))
-                .and_modify(|lowest| *lowest = off.offset.min(*lowest))
-                .or_insert(off.offset);
+        let floor = lowest_per_partition(withheld, KafkaOffset::place);
+        let floor_of = |topic: &str, partition: i32| {
+            floor.get(&(topic, partition)).map(|lowest| lowest.offset)
+        };
+        let (below, above): (Vec<KafkaOffset>, Vec<KafkaOffset>) =
+            written.into_iter().partition(|off| {
+                floor_of(&off.topic, off.partition).is_none_or(|lowest| off.offset < lowest)
+            });
+        for off in &above {
+            self.hold(off);
         }
-        for off in written {
-            if floor
-                .get(&(&*off.topic, off.partition))
-                .is_some_and(|lowest| off.offset >= *lowest)
-            {
-                self.hold(off);
-            }
-        }
+        let mut to_commit = Vec::with_capacity(self.partitions.len() + below.len());
         self.partitions.retain(|(topic, partition), ahead| {
             let offset_of = |offset| KafkaOffset::new(Arc::clone(topic), *partition, offset);
-            match floor.get(&(&**topic, *partition)) {
-                Some(&lowest) if ahead.highest >= lowest => {
+            match floor_of(topic, *partition) {
+                Some(lowest) if ahead.highest >= lowest => {
                     if lowest - 1 > ahead.sent {
                         ahead.sent = lowest - 1;
                         to_commit.push(offset_of(ahead.sent));
@@ -75,6 +88,8 @@ impl WrittenAhead {
                 }
             }
         });
+        to_commit.extend(below);
+        to_commit
     }
 
     /// Take back a commit that failed, so the next [`Self::release`] sends it
@@ -122,11 +137,20 @@ mod tests {
             .collect()
     }
 
-    /// The offsets one cycle's `release` adds.
+    /// The offsets one cycle's `release` adds to those it wrote below every
+    /// withheld one.
     fn release(ahead: &mut WrittenAhead, written: &[i64], withheld: &[i64]) -> Vec<i64> {
-        let mut to_commit = Vec::new();
-        ahead.release(&offsets(written), &offsets(withheld), &mut to_commit);
-        to_commit.iter().map(|off| off.offset).collect()
+        let below = written
+            .iter()
+            .filter(|&&off| withheld.iter().all(|&held| off < held))
+            .count();
+        let mut to_commit: Vec<i64> = ahead
+            .release(offsets(written), &offsets(withheld))
+            .iter()
+            .map(|off| off.offset)
+            .collect();
+        to_commit.truncate(to_commit.len() - below);
+        to_commit
     }
 
     /// What a cycle writes, what it withholds and what it then commits.
