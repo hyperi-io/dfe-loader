@@ -17,6 +17,6 @@ The deployment contract (`Config::deployment_contract` in `src/config/loader.rs`
 | Target (request) | `200m` | `256Mi` |
 | Fail limit (limit) | `1` | `512Mi` |
 
-No peak memory measurement is recorded in this repo and no test checks memory against these figures.
+`tests/integration/record_memory.rs` holds peak memory to the fail limit, under jemalloc with a pod's budget. No measured peak is recorded in this repo.
 
 [operations.md](operations.md#memory-pressure) covers what the loader does as memory runs short.
