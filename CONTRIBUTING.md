@@ -141,8 +141,8 @@ server's exception code out of an HTTP rejection so the inserter can classify it
 make check                                  # hyperi-ci check -- the full local gate
 cargo nextest run --lib                     # unit, no infra
 cargo nextest run --test smoke              # startup smoke, no infra
-cargo nextest run --features testcontainers # core, Docker for the shared ClickHouse and Kafka
-cargo nextest run --features testcontainers --run-ignored all --ignore-default-filter  # full
+cargo nextest run --features jemalloc,testcontainers  # core, Docker for the shared ClickHouse and Kafka
+cargo nextest run --features jemalloc,testcontainers --run-ignored all --ignore-default-filter  # full
 ```
 
 A passing run lies three ways. `require_clickhouse!()` returns early, and the test passes, when no ClickHouse is set and the build lacks `--features testcontainers`, or when a configured one does not answer outside CI. The e2e and other tests that need a server run only in the full tier. And `default = []` compiles a feature-gated test out and the run still reports a pass. `ci.yml` sets `paths-ignore` for `docs/**` and `**.md`, so a docs-only push runs no jobs, though its pull request still runs CI.

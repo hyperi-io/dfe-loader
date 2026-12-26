@@ -6,11 +6,11 @@ The general rules are hyperi-ai's testing standard (`standards/universal/testing
 
 | Level | Runs | Command |
 |---|---|---|
-| core | locally, every push and PR | `cargo nextest run --features testcontainers` |
-| full | nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`) | `cargo nextest run --features testcontainers --run-ignored all --ignore-default-filter` |
-
-CI runs each tier once per feature set `.hyperi-ci.yaml` lists under `quality.rust.features`, so `jemalloc` is covered as well as `testcontainers`.
+| core | locally, every push and PR | `cargo nextest run --features jemalloc,testcontainers` |
+| full | nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`) | `cargo nextest run --features jemalloc,testcontainers --run-ignored all --ignore-default-filter` |
 | stack | dfe-infra's post-deploy acceptance, not this repo | - |
+
+CI runs each tier once per feature set `.hyperi-ci.yaml` lists under `quality.rust.features`. The container tests run on jemalloc, the allocator the release ships.
 
 Core is nextest's default selection. The `default-filter` in `.config/nextest.toml` holds every test that needs a real ClickHouse or Kafka out of it, bar the two in `tests/integration/shared_services.rs`. The `#[ignore]` tests in `tests/e2e/` run only under full, against the shared ClickHouse and Kafka (`require_e2e_services`). A missing service fails them, it never skips them. hyperi-ci runs core on push and PR, and full on the schedule, on a release, or on a dispatch with `test-tier: full`.
 
@@ -21,7 +21,7 @@ Core holds:
 - `integration::shared_services::clickhouse_main_cases`: schema fetch, a RowBinary insert, the count back and a missing table, over HTTP, native, HTTPS and native TLS
 - `integration::shared_services::kafka_main_cases`: records produced before the consumer starts arrive in order, and a commit holds for the group
 
-Full adds every other real-server test: the autoparse, inserter, readiness, data type, DLQ, offset, rebalance, outage, gRPC and hot-reload suites, the TLS trust-store matrix, the container hygiene checks and the live check of the error fixtures. The decision rule for a new test: if the server changed how it behaves, is this the test that should catch it? Yes means a real server, in full unless it is one of the main cases. No means a captured fixture, in core.
+Full adds every other real-server test: the autoparse, inserter, readiness, data type, DLQ, offset, rebalance, topic, outage, gRPC, record memory, raw capture and hot-reload suites, the TLS trust-store matrix, the container hygiene checks and the live check of the error fixtures. The decision rule for a new test: if the server changed how it behaves, is this the test that should catch it? Yes means a real server, in full unless it is one of the main cases. No means a captured fixture, in core.
 
 ## Services, one instance each per run
 

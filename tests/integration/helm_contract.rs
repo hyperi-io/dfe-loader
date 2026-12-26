@@ -79,6 +79,6 @@ fn test_ci_config_covers_test_gating_features() {
         covered("testcontainers"),
         "cargo feature 'testcontainers' gates test code but no .hyperi-ci.yaml \
          feature set enables it, so those tests are compiled out of every CI \
-         run. Add \"default,testcontainers\" to quality.rust.features."
+         run. Add \"default,jemalloc,testcontainers\" to quality.rust.features."
     );
 }
