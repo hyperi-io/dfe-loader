@@ -77,7 +77,7 @@ config:
 ---
 flowchart LR
     accTitle: L4 Detail -- Loader layers
-    accDescr: Orchestration holds the Orchestrator and the MessageProcessor. It calls the transform layer, the Router, the HeaderExtractor and the EnrichmentPipeline, and the buffer and insert layer, the BufferManager and the Inserter. Both call the ClickHouse layer, the query client, the schema cache, the dynamic insert and the ChClient.
+    accDescr: Orchestration holds the Orchestrator and the MessageProcessor. It calls the transform layer, the Router, the HeaderExtractor and the EnrichmentPipeline, and the buffer and insert layer, the BufferManager and the Inserter. The buffer and insert layer calls the ClickHouse layer, the query client, the schema cache, the dynamic insert and the ChClient.
 
     subgraph orchestration["1 Orchestration"]
         direction TB
@@ -99,7 +99,6 @@ flowchart LR
     end
     orchestration --> transform
     orchestration --> insertlayer
-    orchestration --> chlayer
     insertlayer --> chlayer
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
@@ -119,7 +118,7 @@ flowchart LR
   style chlayer fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail -- Loader layers. Each layer calls only the layers to its right.* Up: [L3 Components -- dfe-loader](docs/architecture.md).
+*Figure 1. L4 Detail -- Loader layers. Each layer calls only the layers to its right, and orchestration also calls the ClickHouse layer directly.* Up: [L3 Components -- dfe-loader](docs/architecture.md).
 
 | Component | What it does |
 |---|---|
