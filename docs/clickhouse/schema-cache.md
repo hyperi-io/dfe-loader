@@ -137,20 +137,29 @@ tables) and bounds how long a stale schema can persist after a benign
 
 The loader keeps a second cache of the same read, `SchemaCache` in `src/clickhouse/schema.rs`, which decides the fields the header extractor promotes. Its entries live for `schema.cache_ttl_secs` as well, and every 60 s a background task hands each entry within 30 s of expiry to the schema resolver, which re-reads its columns and comments together.
 
-With `routing.table_schema_versions` present, the loader fills `SchemaCache` with every listed table in `routing.default_db` before its first receive, and again on a reload for a table whose version moved or whose entry is not fresh ([../pipeline/routing.md](../pipeline/routing.md)). A table ClickHouse does not answer for is read when a record first names it.
+With `routing.table_schema_versions` present, the loader fills `SchemaCache` from one bulk read before its first receive and on a reload ([routing](../pipeline/routing.md#a-routing-edit-applies-without-a-restart)). It waits up to 5 s for that read, then receives without it. The default table and a `source_to_table` target it missed are retried in the background for `schema.pre_warm_retry_secs`. Any other is read when a record first names it.
 
 ## Mismatch recovery
 
-A TTL does not cover a schema change that happens mid-batch, so the insert path recovers on error as well. `dfe-clickhouse` reads a drift code, such as `TYPE_MISMATCH`, `NO_SUCH_COLUMN_IN_TABLE` or `INCORRECT_DATA`, as `SchemaMismatch`, and reads the message for drift wording only when the error has no code. The table's cache entry is invalidated, and the retry re-fetches from `system.columns` and re-encodes against the current schema. A non-drift error (network, auth, server down) is returned unchanged, so an outage is not mistaken for schema drift.
+A TTL doesn't cover a schema change that happens mid-batch so the insert path recovers on error as well. `dfe-clickhouse` reports a code that says the table changed, such as `NO_SUCH_COLUMN_IN_TABLE`, as `SchemaMismatch`. It reports `INCORRECT_DATA` that way only when the server names a column type in the RowBinary header. The table's cache entry is invalidated and the retry re-fetches from `system.columns` and re-encodes against the current schema. A non-drift error (network, auth, server down) is returned unchanged so an outage is not mistaken for schema drift.
 
-A row the server can never accept draws the same signals: an integer no ClickHouse integer type holds, in a JSON column, comes back as code 117 whatever the schema. So the server's code decides, never the words beside it, which echo the row. A code on the retry list in `src/clickhouse/error.rs` (`RETRY_CODES`: a busy or overloaded server, the network, replication and Keeper, the disk or object store under the table, and operator fixes such as a missing table or a refused login) holds the batch for another attempt. Any other code re-reads `system.columns`. A table unchanged since the rows were encoded puts the refusal on the rows: the insert returns it as permanent, salvage isolates the bad row for the DLQ, and the rest land. A changed table is drift, recovered as above. `TOO_MANY_PARTS` for one INSERT over `max_partitions_per_insert_block` is a refusal, not a retry, because salvage's split is what lands it. A server failure with no code never reaches the DLQ. The encoder's refusal of a value does, since it holds the schema it read the value against.
+A column dropped or retyped by an out-of-band `ALTER` fails one attempt. An added column fails nothing, since the INSERT names its columns and it fills once the cached schema refreshes.
 
-A column dropped or retyped by an out-of-band `ALTER` fails one attempt: the rejection clears the stale entry and the retry succeeds against the altered schema. An added column fails nothing, since the INSERT names its columns, and it fills once the cached schema refreshes.
+`schema.refresh_on_error` (default `true`) switches this recovery. With `false` a drift error leaves both the encoder's entry and the loader's cached schema in place until they expire so the retries run against the stale schema. A schema fetch that failed is still discarded either way.
 
-`schema.refresh_on_error` (default `true`) switches this recovery. With `false`
-a drift error leaves both the encoder's entry and the loader's cached schema in
-place until they expire, so the retries run against the stale schema. A schema
-fetch that failed is still discarded either way.
+## Which codes hold a batch
+
+The loader reads the server's code and not the message, because the message echoes the row.
+
+`dfe-clickhouse` lists the codes that hold the batch for another attempt, and the loader asks it through `retries` in `src/clickhouse/error.rs`. They're a busy or overloaded server, the network, replication, Keeper, the OS, an object store, a part or replica, a quota, a restart and faults an operator fixes, such as a missing table or a rejected login. A batch over the partition limit isn't held either (252 with that message), since it lands once salvage splits it.
+
+A code about a row's value, from the insert or a view, dead-letters that row. A server bug (`LOGICAL_ERROR`, `STD_EXCEPTION`) can dead-letter good rows that way and [this is what to do then](../operations.md#dead-letters-piling-up-under-one-code). A server short of time, memory or disk (159, 173, 241, 243, 74 to 76) holds its batches, because dead-lettering through an overload would empty the queue into the DLQ. [A table that stays held](../operations.md#a-table-that-stays-held) has what to do.
+
+The code is in the dead letter's reason, the error log and the `code` label of `dfe_loader_permanent_reject_total` so a code a new server release brings shows up. With `allow_custom_error_code_in_throwif` on, keep a view's `throwIf` to codes that dead-letter the row.
+
+Any other code on a RowBinary insert re-reads `system.columns`. A table unchanged since the rows were encoded puts the rejection on the rows: the insert returns it as permanent, salvage isolates the bad row for the DLQ and the rest land. A changed table is drift. JSONEachRow encodes against no cached types so its insert goes to salvage with no re-read.
+
+`TOO_MANY_PARTS` for one INSERT over `max_partitions_per_insert_block` goes to salvage, because the split is what lands it. A server failure with no code never reaches the DLQ. A value the encoder rejects does, since the encoder holds the schema it read the value against.
 
 ## Where it lives
 

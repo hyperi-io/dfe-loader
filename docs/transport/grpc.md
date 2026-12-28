@@ -86,10 +86,6 @@ flowchart TB
   class transform xform
   class loader load
   class clickhouse store
-  class receiver ingest
-  class transform xform
-  class loader load
-  class clickhouse store
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
   classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
@@ -112,13 +108,13 @@ The gRPC response is the acknowledgement. There is no protocol on top of it.
 
 With `grpc.acknowledgements.enabled` (the default) the listener answers a Push only once every row built from it is in ClickHouse, in the DLQ with the DLQ's confirmation, or dropped. A failed insert answers `UNAVAILABLE` and the sender retries from its copy. Rows a sender waits on flush at 200 ms (`EARLY_FLUSH_AGE` in `src/pipeline/orchestrator.rs`) rather than at `buffer.flush_age_secs`. A Push still unanswered after `grpc.max_hold_ms`, shortened by the sender's deadline, is answered `UNAVAILABLE` as well. Its rows may still land, so the retry can write them twice.
 
-Rows ClickHouse rejects for good go to the DLQ, and their Push is answered once the DLQ confirms that write (`Dlq::write_confirmed`). A Push with every row landed is answered before that write. A refused write is retried with jittered backoff, 100 ms to 1 s, each retry counted in `pipeline_retries_total{stage="dlq"}`, and the Pushes it holds wait as intake stops. The retry ends 1 s (`HOLD_ANSWER_MARGIN`) before the earliest of their hold deadlines, and they are answered `UNAVAILABLE`, as they are at once when the DLQ or the loader shuts down. Records that fail processing (unparseable, unroutable, a pre-route reject) take the same path.
+Rows ClickHouse rejects for good go to the DLQ and their Push is answered once the DLQ confirms that write (`Dlq::write_confirmed`). A Push with every row landed is answered before that write. A rejected write is retried with jittered backoff, 100 ms to 1 s, each retry counted in `pipeline_retries_total{stage="dlq"}`, and the Pushes it holds wait as intake stops. The retry ends 1 s (`HOLD_ANSWER_MARGIN`) before the earliest of their hold deadlines and they are answered `UNAVAILABLE`. When the DLQ or the loader shuts down they are answered that at once. Records that fail processing (unparseable, unroutable, a pre-route reject) take the same path.
 
 A row no DLQ backend can ever hold is answered as a drop, since a retry would fail the same way at every hop: no working DLQ at all (`reason="dead_letter"`), or larger than a Kafka-only DLQ's ceiling (`reason="too_large"`). It is logged at `error` and counted in `pipeline_dead_letters_dropped_total{reason}` and `dfe_loader_rows_lost_total`.
 
-A message with a table schema not yet cached waits in the pending-schema buffer (`src/pipeline/pending_schema.rs`). On gRPC a full buffer (`schema.pending_max_per_table`, `schema.pending_max_total`) stops intake rather than shedding to the DLQ, and a message past `schema.pending_max_age_secs` is answered `UNAVAILABLE`.
+A message with a table schema not yet cached waits in the pending-schema buffer (`src/pipeline/pending_schema.rs`). The caps and what happens at the age limit are in [routing](../pipeline/routing.md#records-that-wait-for-a-table).
 
-With `grpc.acknowledgements.enabled: false` a Push is answered once queued and the loader holds the only copy. A failed insert or refused DLQ write is retried as intake stops (`src/pipeline/unsettled.rs`), and a loader stopped as it holds a batch loses it.
+With `grpc.acknowledgements.enabled: false` a Push is answered once queued and the loader holds the only copy. A failed insert or rejected DLQ write is retried as intake stops (`src/pipeline/unsettled.rs`). A stop tries a held batch once more and one that still fails is lost.
 
 The listener rejects a Push before it reaches the pipeline in three cases (`src/transport/grpc/mod.rs` in scalo-rs):
 
@@ -150,7 +146,7 @@ The loader's `grpc` block is `GrpcConfig` in `src/config/kafka.rs`, which `GrpcT
 | `listen_tls` | TLS for `listen`, scalo's server `tls` section: `profile`, `cert_file`, `key_file`, `ca_files`, `client_auth` and the rest in scalo-rs `docs/api/tls.md`. Unset, the listener serves plaintext |
 | `allow_insecure_transport` | Default `false`. In production (`APP_ENV=production`) a `listen` off loopback with no `listen_tls` fails startup unless this is `true`. Env `DFE_LOADER_GRPC__ALLOW_INSECURE_TRANSPORT` |
 | `recv_buffer_size` | Messages buffered from incoming RPCs before a Push is refused |
-| `recv_timeout_ms` | How long a receive waits for messages, 0 for non-blocking |
+| `recv_timeout_ms` | How long a receive waits for a first message. The load rejects 0, which would keep a whole core busy on an idle listener |
 | `max_message_size` | Largest message in bytes, sent or received |
 | `default_topic` | Routing key for a Push that names no topic |
 | `acknowledgements.enabled` | Answer a Push when its rows land (`true`) or when they are queued (`false`) |
@@ -160,4 +156,4 @@ The listener reads every codec scalo compiles in, so the block takes no `compres
 
 The deployment contract (`src/config/loader.rs`) declares the `push` port 6000 only when `config.transport` is `grpc`, bound from `grpc.listen`, with `appProtocol: kubernetes.io/h2c`. Liveness and readiness are scalo's `/livez` and `/readyz` on the metrics port, not the gRPC health protocol. The contract's KEDA block is scalo's `KedaContract` defaults with the Kafka lag trigger off, because raw consumer-group lag rises when a downstream stage breaks.
 
-The listener's behaviour is tested in `src/kafka/transport.rs`, `tests/unit/transport.rs`, `tests/integration/grpc_startup.rs` and `tests/integration/grpc_outage.rs`.
+The listener's behaviour is tested in `src/kafka/transport.rs`, `tests/integration/grpc_startup.rs` and `tests/integration/grpc_outage.rs`.

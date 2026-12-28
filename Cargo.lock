@@ -1163,9 +1163,9 @@ dependencies = [
 
 [[package]]
 name = "dfe-clickhouse"
-version = "0.1.13"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11cc884d483547e2c20bde2f10e061720ff6442b2e1e706e6fb2acc9f6f340c0"
+checksum = "4304303006d65f8f974ac76893db00bdf644bb0cc8f17d979aacd1b1d6436abb"
 dependencies = [
  "backon",
  "bytes",
@@ -1223,10 +1223,10 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "time",
  "tokio",
- "tokio-test",
  "tokio-util",
  "tonic",
  "tower-service",
@@ -5409,17 +5409,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
-]
-
-[[package]]
-name = "tokio-test"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12bc5db7778a8e08ee255090861e0e7aac55e784300077e7ed293c7be36168b2"
-dependencies = [
- "futures-core",
- "tokio",
- "tokio-stream",
 ]
 
 [[package]]

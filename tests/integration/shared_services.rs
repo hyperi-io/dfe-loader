@@ -763,7 +763,7 @@ async fn receive(adapter: &TransportAdapter, want: usize) -> Vec<dfe_loader::kaf
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let mut got = Vec::with_capacity(want);
     while got.len() < want && std::time::Instant::now() < deadline {
-        if let Ok(batch) = adapter.recv(want - got.len()).await {
+        if let Ok(batch) = adapter.recv(want - got.len(), u64::MAX).await {
             got.extend(batch.messages);
         }
     }

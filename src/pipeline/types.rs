@@ -21,6 +21,8 @@ pub struct ProcessedMessage {
     pub table: String,
     /// Transformed field map ready for ClickHouse insertion.
     pub data: serde_json::Map<String, Value>,
+    /// Memory the values in `data` take until the row's insert.
+    pub cost: u64,
     /// Raw payload bytes for zero-copy `_json` splice (json_primary path only).
     pub raw_payload: Option<Bytes>,
     /// Kafka offset for commit tracking.
@@ -83,7 +85,7 @@ pub enum AbsentOutcome {
     /// Already known absent, whether still tracked or just re-resolved.
     Refreshed,
     /// The cap is full. The table is untracked, so its messages keep buffering
-    /// until the pending-schema age cap routes them to the DLQ.
+    /// until a slot frees or the pending-schema age cap retires them.
     Rejected,
 }
 

@@ -46,7 +46,7 @@ dfe-loader reads records off Kafka or a direct gRPC listener, works out which Cl
 
 | Stage | What happens |
 |-------|--------------|
-| Parse | JSON only. SIMD parse, payload kept as reference-counted `Bytes`. A record that is not JSON is dead-lettered |
+| Parse | JSON, or text on a topic with [autoparse](docs/pipeline/routing.md#autoparse) on. SIMD parse, payload kept as reference-counted `Bytes`. Any other record goes to the DLQ, or is dropped and counted with no DLQ working |
 | Route | `db.table` from configured fields, resolved BEFORE flattening |
 | Promote | Schema read from `system.columns`, matching fields become typed columns, the rest stays in `_json` |
 | Enrich | Optional GeoIP, reputation and risk columns |
@@ -54,7 +54,7 @@ dfe-loader reads records off Kafka or a direct gRPC listener, works out which Cl
 | Insert | RowBinary by default, so ClickHouse parses no row text. JSONEachRow is the fallback |
 | Commit | Kafka offsets commit once per flush cycle, never past a row not yet in ClickHouse or the DLQ -- at-least-once |
 
-JSON is the only payload format. MessagePack, which DFE/XDR 2.0 and 2.1 accepted, was removed in DFE 2.2, and a MessagePack record is dead-lettered as not JSON: the JSON path (SIMD parsing with sonic-rs, zstd on the wire) is fast enough that MessagePack gave no CPU saving.
+JSON is the only payload format and autoparse turns text into it. A MessagePack record is dead-lettered as not JSON: the JSON path (SIMD parsing with sonic-rs, zstd on the wire) is fast enough that MessagePack gave no CPU saving.
 
 A batch with a bad row is binary-split so only the bad rows are dead-lettered. A failed insert's batch is held and retried with backoff, with its offsets uncommitted. A schema drift error invalidates the cached schema before the retry.
 
@@ -70,7 +70,7 @@ Environment overrides use the `DFE_LOADER` prefix in two forms, and the differen
 | `clickhouse.protocol` | `http` | `native` (9000, 9440 with TLS) works for `rowbinary` inserts |
 | `clickhouse.database` | `dfe` | The connection database, separate from `routing.default_db` |
 | `clickhouse.insert_format` | `rowbinary` | `jsoneachrow` is the fallback |
-| `clickhouse.tls.enabled` | unset | `true` turns TLS on. With no `clickhouse.tls` section it's on for ports 8443 and 9440 and `clickhouse.cloud` hosts. For a private CA see [docs/clickhouse/tls.md](docs/clickhouse/tls.md) |
+| `clickhouse.tls.enabled` | unset | `true` turns TLS on. With no `clickhouse.tls` section it's on for ports 8443 and 9440 and hosts under `.clickhouse.cloud`. For a private CA see [docs/clickhouse/tls.md](docs/clickhouse/tls.md) |
 | `kafka.group` | `dfe-loader` | |
 | `routing.default_db` / `default_table` | `dfe` / `main` | Where a record lands when neither a routing field nor its topic names a table, or the table it names does not exist |
 | `buffer.flush_rows` / `flush_bytes` / `flush_age_secs` | `20000` / `67108864` (64 MiB) / `5` | Per-table flush triggers, each greater than 0 |

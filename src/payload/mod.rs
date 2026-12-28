@@ -3,6 +3,7 @@
 
 //! Payload parsing. JSON is the only payload format.
 
+pub mod cost;
 pub mod depth;
 pub mod header_keys;
 pub mod parse;

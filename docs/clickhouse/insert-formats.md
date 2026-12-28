@@ -144,8 +144,7 @@ and [types.md](types.md) for per-type encoding.
 ## When the schema drifts
 
 An insert can fail because the cached schema no longer matches the table: a column dropped or retyped by `ALTER`. An added column fails nothing, since the INSERT names its columns. The crate classifies the server
-error: a drift code (`TYPE_MISMATCH`, `NO_SUCH_COLUMN_IN_TABLE`, `CANNOT_PARSE_TEXT`, code
-117, and friends) surfaces as `DynamicError::SchemaMismatch`, and the cache is
+error: a code that says the table changed, such as `NO_SUCH_COLUMN_IN_TABLE`, surfaces as `DynamicError::SchemaMismatch`, and the cache is
 invalidated so the next attempt re-fetches from `system.columns` and re-encodes.
 A non-drift error (network, auth) is returned as-is. See
 [schema-cache.md](schema-cache.md).

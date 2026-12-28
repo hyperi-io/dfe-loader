@@ -199,8 +199,8 @@ impl ColumnMetaCache {
     }
 
     /// Number of tables with a DDL layer.
-    #[must_use]
-    pub fn ddl_tables(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn ddl_tables(&self) -> usize {
         self.ddl.read().len()
     }
 
@@ -1134,6 +1134,14 @@ mod tests {
 
         let result = cache.get("db.t", "col1");
         assert!(result.skip);
+
+        let other = ColumnMetaCache::new(ColumnDirectivesConfig::default());
+        other.apply_ddl("db.t", FxHashMap::default());
+        assert_ne!(
+            cache.ddl_version(),
+            other.ddl_version(),
+            "a plan built from one cache would read as current for the other"
+        );
     }
 
     #[test]

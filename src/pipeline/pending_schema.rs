@@ -5,23 +5,24 @@
 //!
 //! Holds messages whose destination table's schema is not yet cached.
 //! Drained when the background resolver populates the schema. Age limits route
-//! stale messages to the DLQ with security events. A full buffer either routes
-//! its overflow to the DLQ or admits it and reports itself full, so the caller
-//! stops intake -- see [`OnFull`].
+//! stale messages to the DLQ with security events. A full buffer still admits
+//! messages and reports itself full, so the caller stops intake.
 //!
-//! `last_requested_at` drives three things: the first-request signal
-//! (`EnqueueOutcome::NeedsResolution`) so the caller kicks off resolution,
-//! periodic re-requests so a table whose resolution failed — e.g. a transient
-//! ClickHouse outage — is retried instead of silently ageing out to the DLQ,
-//! and the per-table cap, which overflows to the DLQ only once a resolution
-//! has answered, so a new table's first poll batch waits for its schema.
+//! A read `ClickHouse` never answered says nothing about the table, so a
+//! message ages only while reads get answers -- see
+//! [`PendingSchemaBuffer::hold_unread`].
+//!
+//! `requests` holds each table's request to the resolver. A table is asked for
+//! at once, and again while its messages wait. One the resolver's full queue
+//! refuses stays due, ahead of any repeat.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
+use tokio::sync::mpsc;
 
-use crate::buffer::{KafkaOffset, Purged};
+use crate::buffer::{KafkaOffset, Purged, lowest_per_partition};
 use crate::clickhouse::SchemaCache;
 use crate::config::DlqLoadConfig;
 use crate::kafka::KafkaMessage;
@@ -36,44 +37,31 @@ pub(crate) struct PendingSchemaConfig {
     pub max_per_table: usize,
     pub max_total: usize,
     pub max_age: Duration,
-    pub on_full: OnFull,
 }
 
 impl PendingSchemaConfig {
-    pub fn from_schema_config(c: &crate::config::SchemaConfig, on_full: OnFull) -> Self {
+    pub fn from_schema_config(c: &crate::config::SchemaConfig) -> Self {
         Self {
             max_per_table: c.pending_max_per_table,
             max_total: c.pending_max_total,
             max_age: Duration::from_secs(c.pending_max_age_secs),
-            on_full,
         }
     }
-}
-
-/// What a message does when the buffer has hit a cap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OnFull {
-    /// Route the overflow to the DLQ and keep taking messages.
-    DeadLetter,
-    /// Take the message anyway; the caller stops intake while
-    /// [`PendingSchemaBuffer::is_full`] holds, which is the only answer where
-    /// the buffer is a message's last copy.
-    Backpressure,
 }
 
 /// Outcome of a successful `enqueue` call.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EnqueueOutcome {
-    /// Enqueued; resolution has already been requested for this table.
+    /// Enqueued beside messages already held for this table.
     Enqueued,
-    /// Enqueued; caller must push the table to the resolver channel.
-    NeedsResolution,
+    /// Enqueued, the first message held for this table.
+    FirstForTable,
 }
 
-/// Error returned by `enqueue` when caps are hit.
+/// Error returned by `enqueue` for a message it did not take.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PendingOverflow {
-    /// Per-table cap exceeded for this table.
+    /// A dead letter over the cap of this table, which doesn't exist.
     PerTable(String),
 }
 
@@ -81,7 +69,6 @@ pub(crate) enum PendingOverflow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExpireReason {
     AgeExceeded { age_ms: u128, table: String },
-    GlobalCapEviction { table: String },
     Shutdown { table: String },
 }
 
@@ -91,38 +78,46 @@ struct PendingMsg {
     enqueued_at: Instant,
 }
 
-/// A table's resolution request, and whether any resolution has answered it.
+/// A table's resolution request, and what has come back for it.
 struct Request {
-    at: Instant,
-    answered: bool,
+    /// When the resolver is next asked. A request its queue refuses stays due.
+    due: Instant,
+    /// Since when every read has got an answer from `ClickHouse`, `None` while
+    /// the last one failed or none has finished.
+    told_since: Option<Instant>,
 }
 
 pub(crate) struct PendingSchemaBuffer {
     per_table: FxHashMap<String, VecDeque<PendingMsg>>,
-    /// Each held table's resolution request. Drives the first-request signal,
-    /// periodic re-requests and the per-table cap. Cleared for a table when
-    /// `take_ready` drains it.
-    last_requested_at: FxHashMap<String, Request>,
+    /// Each held table's resolution request, removed with its last message.
+    requests: FxHashMap<String, Request>,
     total_count: usize,
-    /// Messages evicted by global-cap overflow, drained on the next
-    /// `expire()` call.
-    evicted: VecDeque<(KafkaMessage, ExpireReason)>,
     config: PendingSchemaConfig,
     /// The table dead letters load into, whose messages wait for it even once
     /// it is absent.
     dlq_load: Option<DlqLoadConfig>,
+    /// Whether a message keeps its age while its table can't be read.
+    hold_unread: bool,
 }
 
 impl PendingSchemaBuffer {
     pub fn new(config: PendingSchemaConfig) -> Self {
         Self {
             per_table: FxHashMap::default(),
-            last_requested_at: FxHashMap::default(),
+            requests: FxHashMap::default(),
             total_count: 0,
-            evicted: VecDeque::new(),
             config,
             dlq_load: None,
+            hold_unread: false,
         }
+    }
+
+    /// Count a message's age only from when reads of its table get answers, so
+    /// no outage ages one out. Off, the age counts from when it was enqueued.
+    #[must_use]
+    pub fn hold_unread(mut self, hold: bool) -> Self {
+        self.hold_unread = hold;
+        self
     }
 
     /// Keep messages for the table `dlq_load` loads into waiting when that
@@ -141,46 +136,54 @@ impl PendingSchemaBuffer {
         self.per_table.get(table).map_or(0, VecDeque::len)
     }
 
-    /// Whether any cap is reached: the global one, or any single table's.
-    pub fn is_full(&self) -> bool {
-        self.total_count >= self.config.max_total
-            || self
-                .per_table
-                .values()
-                .any(|q| q.len() >= self.config.max_per_table)
+    /// Whether `table` holds dead letters, which wait for it even once it is
+    /// absent.
+    fn holds_dead_letters(&self, table: &str) -> bool {
+        self.dlq_load.as_ref().is_some_and(|d| d.loads_into(table))
     }
 
-    /// The lowest offset held on each partition, evictions not yet collected
-    /// included: a Kafka commit must not pass a message whose only copy is here.
+    /// Whether `table` holds dead letters and `ClickHouse` answers that it has
+    /// no such table. Only then is one over the cap dropped, since an outage
+    /// passes.
+    fn sheds_dead_letters(&self, table: &str) -> bool {
+        self.holds_dead_letters(table)
+            && self
+                .requests
+                .get(table)
+                .is_some_and(|request| request.told_since.is_some())
+    }
+
+    /// Whether any cap is reached: the global one, or any single table's. Dead
+    /// letters don't count while their table is missing, or it would stop every
+    /// other table.
+    pub fn is_full(&self) -> bool {
+        let mut waiting = 0;
+        self.per_table.iter().any(|(table, queue)| {
+            if self.sheds_dead_letters(table) {
+                return false;
+            }
+            waiting += queue.len();
+            queue.len() >= self.config.max_per_table || waiting >= self.config.max_total
+        })
+    }
+
+    /// The lowest offset held on each partition: a Kafka commit must not pass a
+    /// message whose only copy is here.
     pub fn lowest_offsets(&self) -> Vec<KafkaOffset> {
-        let held = self
-            .per_table
-            .values()
-            .flatten()
-            .map(|p| &p.msg)
-            .chain(self.evicted.iter().map(|(msg, _)| msg));
-        let mut lowest: FxHashMap<(&str, i32), &KafkaMessage> = FxHashMap::default();
-        for msg in held {
-            lowest
-                .entry((&*msg.topic, msg.partition))
-                .and_modify(|low| {
-                    if msg.offset < low.offset {
-                        *low = msg;
-                    }
-                })
-                .or_insert(msg);
-        }
-        lowest
+        let held = self.per_table.values().flatten().map(|p| &p.msg);
+        lowest_per_partition(held, |msg| (&*msg.topic, msg.partition, msg.offset))
             .into_values()
             .map(KafkaMessage::kafka_offset)
             .collect()
     }
 
-    /// The `limit` tables holding the most messages, deepest first.
+    /// The `limit` tables holding the most messages, deepest first, but no
+    /// table [`Self::is_full`] leaves out.
     pub fn deepest_tables(&self, limit: usize) -> Vec<(&str, usize)> {
         let mut depths: Vec<(&str, usize)> = self
             .per_table
             .iter()
+            .filter(|(table, _)| !self.sheds_dead_letters(table))
             .map(|(table, queue)| (table.as_str(), queue.len()))
             .collect();
         depths.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -190,35 +193,20 @@ impl PendingSchemaBuffer {
 
     /// Enqueue a message awaiting schema resolution.
     ///
-    /// Returns `NeedsResolution` the first time a table is seen (caller must
-    /// push the table to the resolver channel); `Enqueued` otherwise.
+    /// Returns `FirstForTable` when nothing else is held for the table, and
+    /// `Enqueued` otherwise. [`Self::request_due`] asks the resolver for it.
     ///
-    /// Under [`OnFull::DeadLetter`], once [`Self::record_answer`] has run for
-    /// the table, the per-table cap returns `Err(PerTable)` and does NOT
-    /// enqueue -- the caller routes the current message to DLQ. Before that,
-    /// a poll batch larger than the cap waits for its first fetch in the
-    /// buffer's free space, but never evicts another table's message. The
-    /// global cap evicts the oldest message across all tables (queued in
-    /// `evicted`) before inserting. Under [`OnFull::Backpressure`] every
-    /// message is enqueued and neither cap drops anything.
+    /// Neither cap drops a message. Only a dead letter whose table `ClickHouse`
+    /// answers is missing meets the per-table one, and is handed back.
     pub fn enqueue(
         &mut self,
         table: String,
         msg: KafkaMessage,
     ) -> Result<EnqueueOutcome, PendingOverflow> {
-        if self.config.on_full == OnFull::DeadLetter {
-            if self.len_per_table(&table) >= self.config.max_per_table
-                && (self.total_count >= self.config.max_total
-                    || self
-                        .last_requested_at
-                        .get(&table)
-                        .is_some_and(|r| r.answered))
-            {
-                return Err(PendingOverflow::PerTable(table));
-            }
-            if self.total_count >= self.config.max_total {
-                self.evict_oldest();
-            }
+        if self.sheds_dead_letters(&table)
+            && self.len_per_table(&table) >= self.config.max_per_table
+        {
+            return Err(PendingOverflow::PerTable(table));
         }
 
         let queue = self.per_table.entry(table.clone()).or_default();
@@ -229,24 +217,23 @@ impl PendingSchemaBuffer {
         });
         self.total_count += 1;
 
-        // First time we see this table -> caller must request resolution.
-        match self.last_requested_at.entry(table) {
+        match self.requests.entry(table) {
             std::collections::hash_map::Entry::Occupied(_) => Ok(EnqueueOutcome::Enqueued),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(Request {
-                    at: Instant::now(),
-                    answered: false,
+                    due: Instant::now(),
+                    told_since: None,
                 });
-                Ok(EnqueueOutcome::NeedsResolution)
+                Ok(EnqueueOutcome::FirstForTable)
             }
         }
     }
 
-    /// Record that a resolution for `table` has finished, whatever it found,
-    /// so the per-table cap applies to it from here on.
-    pub fn record_answer(&mut self, table: &str) {
-        if let Some(request) = self.last_requested_at.get_mut(table) {
-            request.answered = true;
+    /// Record that a resolution for `table` finished at `now`. `told` is whether
+    /// `ClickHouse` answered the read.
+    pub fn record_answer(&mut self, table: &str, told: bool, now: Instant) {
+        if let Some(request) = self.requests.get_mut(table) {
+            request.told_since = told.then(|| request.told_since.unwrap_or(now));
         }
     }
 
@@ -264,42 +251,53 @@ impl PendingSchemaBuffer {
         absent: &super::types::AbsentTables,
     ) -> Vec<KafkaMessage> {
         let mut out = Vec::new();
-        let waits = |t: &str| self.dlq_load.as_ref().is_some_and(|d| d.loads_into(t));
         let ready_tables: Vec<String> = self
             .per_table
             .keys()
-            .filter(|t| schema_cache.get(t).is_some() || (absent.contains(t) && !waits(t)))
+            .filter(|t| {
+                schema_cache.get(t).is_some() || (absent.contains(t) && !self.holds_dead_letters(t))
+            })
             .cloned()
             .collect();
         for table in ready_tables {
             if let Some(queue) = self.per_table.remove(&table) {
                 self.total_count -= queue.len();
-                self.last_requested_at.remove(&table);
+                self.requests.remove(&table);
                 out.extend(queue.into_iter().map(|p| p.msg));
             }
         }
         out
     }
 
-    /// Return messages older than `config.max_age`, plus any global-cap
-    /// evictions queued since the last call. Caller routes them to DLQ.
+    /// Return messages older than `config.max_age`. Caller routes them to DLQ.
+    /// Under [`Self::hold_unread`] a table whose reads fail gives up none.
     pub fn expire(&mut self, now: Instant) -> Vec<(KafkaMessage, ExpireReason)> {
-        let mut out: Vec<(KafkaMessage, ExpireReason)> = self.evicted.drain(..).collect();
-
+        let mut out = Vec::new();
         let max_age = self.config.max_age;
         let mut empty_tables = Vec::new();
         for (table, queue) in &mut self.per_table {
+            let told_since = self
+                .requests
+                .get(table)
+                .and_then(|request| request.told_since);
+            if self.hold_unread && told_since.is_none() {
+                continue;
+            }
             while let Some(front) = queue.front() {
-                let age = now.saturating_duration_since(front.enqueued_at);
-                if age < max_age {
+                let from = match told_since {
+                    Some(since) if self.hold_unread => since.max(front.enqueued_at),
+                    _ => front.enqueued_at,
+                };
+                if now.saturating_duration_since(from) < max_age {
                     break;
                 }
                 let Some(p) = queue.pop_front() else { break };
                 self.total_count -= 1;
+                let waited = now.saturating_duration_since(p.enqueued_at);
                 out.push((
                     p.msg,
                     ExpireReason::AgeExceeded {
-                        age_ms: age.as_millis(),
+                        age_ms: waited.as_millis(),
                         table: p.table,
                     },
                 ));
@@ -310,14 +308,14 @@ impl PendingSchemaBuffer {
         }
         for t in empty_tables {
             self.per_table.remove(&t);
-            self.last_requested_at.remove(&t);
+            self.requests.remove(&t);
         }
         out
     }
 
     /// Drain all pending messages with `Shutdown` reason. Caller routes to DLQ.
     pub fn drain_all(&mut self) -> Vec<(KafkaMessage, ExpireReason)> {
-        let mut out: Vec<(KafkaMessage, ExpireReason)> = self.evicted.drain(..).collect();
+        let mut out = Vec::new();
         for (table, queue) in self.per_table.drain() {
             for p in queue {
                 out.push((
@@ -329,12 +327,12 @@ impl PendingSchemaBuffer {
             }
         }
         self.total_count = 0;
-        self.last_requested_at.clear();
+        self.requests.clear();
         out
     }
 
-    /// Remove every message read from `topic`/`partition`, evictions not yet
-    /// collected included, adding each to `purged`.
+    /// Remove every message read from `topic`/`partition`, adding each to
+    /// `purged`.
     pub fn purge_partition(&mut self, topic: &str, partition: i32, purged: &mut Purged) {
         let from = |msg: &KafkaMessage| msg.partition == partition && &*msg.topic == topic;
         let mut emptied = Vec::new();
@@ -354,57 +352,31 @@ impl PendingSchemaBuffer {
         }
         for table in emptied {
             self.per_table.remove(&table);
-            self.last_requested_at.remove(&table);
+            self.requests.remove(&table);
         }
-        self.evicted.retain(|(msg, _)| {
-            if from(msg) {
-                purged.record(msg.offset, msg.admitted_bytes());
-                return false;
-            }
-            true
-        });
     }
 
-    /// Tables still pending whose last resolution request is older than
-    /// `interval`. Re-stamps them to `now`. The caller re-sends each to the
-    /// resolver — so a table whose resolution failed (e.g. a transient
-    /// ClickHouse outage) is retried instead of silently ageing out to DLQ.
-    pub fn tables_needing_rerequest(&mut self, now: Instant, interval: Duration) -> Vec<String> {
-        let due: Vec<String> = self
-            .last_requested_at
-            .iter()
-            .filter(|&(_, r)| now.saturating_duration_since(r.at) >= interval)
-            .map(|(t, _)| t.clone())
+    /// Ask the resolver for each held table that is due, the longest due
+    /// first, and again `interval` after it takes one.
+    ///
+    /// A full queue leaves the rest due, ahead of any repeat.
+    pub fn request_due(
+        &mut self,
+        resolve_tx: &mpsc::Sender<String>,
+        now: Instant,
+        interval: Duration,
+    ) {
+        let mut due: Vec<(&String, &mut Request)> = self
+            .requests
+            .iter_mut()
+            .filter(|(_, request)| request.due <= now)
             .collect();
-        for t in &due {
-            if let Some(request) = self.last_requested_at.get_mut(t) {
-                request.at = now;
+        due.sort_unstable_by_key(|(_, request)| request.due);
+        for (table, request) in due {
+            if resolve_tx.try_send(table.clone()).is_err() {
+                break;
             }
-        }
-        due
-    }
-
-    /// Evict the oldest message across all tables into the eviction queue.
-    /// Drained by `expire()`.
-    fn evict_oldest(&mut self) {
-        let oldest_table = self
-            .per_table
-            .iter()
-            .filter_map(|(t, q)| q.front().map(|m| (t.clone(), m.enqueued_at)))
-            .min_by_key(|(_, ts)| *ts)
-            .map(|(t, _)| t);
-
-        if let Some(table) = oldest_table
-            && let Some(queue) = self.per_table.get_mut(&table)
-            && let Some(p) = queue.pop_front()
-        {
-            self.total_count -= 1;
-            self.evicted
-                .push_back((p.msg, ExpireReason::GlobalCapEviction { table: p.table }));
-            if queue.is_empty() {
-                self.per_table.remove(&table);
-                self.last_requested_at.remove(&table);
-            }
+            request.due = now + interval;
         }
     }
 }
@@ -440,14 +412,6 @@ mod tests {
             max_per_table: 3,
             max_total: 10,
             max_age: Duration::from_secs(30),
-            on_full: OnFull::DeadLetter,
-        }
-    }
-
-    fn backpressure_cfg() -> PendingSchemaConfig {
-        PendingSchemaConfig {
-            on_full: OnFull::Backpressure,
-            ..small_cfg()
         }
     }
 
@@ -472,10 +436,10 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_first_time_needs_resolution() {
+    fn only_a_tables_first_message_is_reported_as_first() {
         let mut buf = PendingSchemaBuffer::new(small_cfg());
         let out = buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
-        assert_eq!(out, EnqueueOutcome::NeedsResolution);
+        assert_eq!(out, EnqueueOutcome::FirstForTable);
         assert_eq!(buf.len(), 1);
         assert_eq!(buf.len_per_table("dfe.t1"), 1);
     }
@@ -506,7 +470,7 @@ mod tests {
 
         // Re-enqueue t1 -> resolution must be requested again.
         let out = buf.enqueue("dfe.t1".into(), make_msg(b"d")).unwrap();
-        assert_eq!(out, EnqueueOutcome::NeedsResolution);
+        assert_eq!(out, EnqueueOutcome::FirstForTable);
     }
 
     #[test]
@@ -550,12 +514,9 @@ mod tests {
         assert_eq!(released.len(), 1);
         assert_eq!(&released[0].payload[..], b"routed");
         assert_eq!(buf.len_per_table("dfe.dlq"), 1);
-        assert!(
-            !buf.tables_needing_rerequest(
-                Instant::now() + Duration::from_secs(3),
-                Duration::from_secs(2)
-            )
-            .is_empty(),
+        assert_eq!(
+            requested(&mut buf, 4, Instant::now()),
+            ["dfe.dlq"],
             "the table the dead letter waits for is still asked about"
         );
 
@@ -576,7 +537,6 @@ mod tests {
             max_per_table: 100,
             max_total: 100,
             max_age: Duration::from_millis(20),
-            on_full: OnFull::DeadLetter,
         };
         let mut buf = PendingSchemaBuffer::new(cfg);
         buf.enqueue("dfe.unreachable".into(), make_msg(b"x"))
@@ -591,11 +551,10 @@ mod tests {
         assert_eq!(buf.len(), 1);
 
         // The re-request loop keeps asking while the buffer holds the message.
-        let later = Instant::now() + Duration::from_secs(3);
-        assert_eq!(
-            buf.tables_needing_rerequest(later, Duration::from_secs(2)),
-            vec!["dfe.unreachable".to_string()]
-        );
+        for later in [0, 3] {
+            let now = Instant::now() + Duration::from_secs(later);
+            assert_eq!(requested(&mut buf, 4, now), ["dfe.unreachable"]);
+        }
 
         std::thread::sleep(Duration::from_millis(40));
         let expired = buf.expire(Instant::now());
@@ -605,87 +564,56 @@ mod tests {
     }
 
     #[test]
-    fn the_per_table_cap_applies_once_a_resolution_has_answered() {
-        // (case, answer after the first message, messages, held, refused)
-        let cases = [
-            ("first fetch still running", false, 5, 5, 0),
-            ("fetch answered, table still missing", true, 5, 3, 2),
-        ];
-        for (case, answered, sent, held, refused) in cases {
-            let mut buf = PendingSchemaBuffer::new(small_cfg()); // max_per_table = 3
-            buf.enqueue("dfe.t1".into(), make_msg(b"0")).unwrap();
-            if answered {
-                buf.record_answer("dfe.t1");
-            }
-            let mut errs = Vec::new();
-            for n in 1..sent {
-                if let Err(e) = buf.enqueue("dfe.t1".into(), make_msg(&[n])) {
-                    errs.push(e);
-                }
-            }
-            assert_eq!(buf.len_per_table("dfe.t1"), held, "{case}");
-            assert_eq!(errs.len(), refused, "{case}");
-            assert!(
-                errs.iter()
-                    .all(|e| *e == PendingOverflow::PerTable("dfe.t1".into())),
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_table_over_its_cap_before_its_answer_never_evicts_another_table() {
-        let mut buf = PendingSchemaBuffer::new(small_cfg()); // max_per_table = 3, max_total = 10
-        for n in 0..3u8 {
-            buf.enqueue("dfe.other".into(), make_msg(&[n])).unwrap();
-        }
-        let mut refused = 0;
-        for n in 0..9u8 {
-            if buf.enqueue("dfe.t1".into(), make_msg(&[n])).is_err() {
-                refused += 1;
-            }
-        }
-        assert_eq!(buf.len_per_table("dfe.t1"), 7, "the free space is used");
-        assert_eq!(refused, 2, "past the free space the overflow is refused");
-        assert_eq!(buf.len_per_table("dfe.other"), 3);
-        assert!(buf.expire(Instant::now()).is_empty(), "nothing was evicted");
-    }
-
-    #[test]
     fn an_answer_for_a_table_not_held_is_forgotten() {
-        let mut buf = PendingSchemaBuffer::new(small_cfg());
-        buf.record_answer("dfe.t1");
+        let mut buf =
+            PendingSchemaBuffer::new(small_cfg()).with_dlq_load(&DlqLoadConfig::default());
+        buf.record_answer("dfe.dlq", true, Instant::now());
         for n in 0..5u8 {
-            buf.enqueue("dfe.t1".into(), make_msg(&[n]))
+            buf.enqueue("dfe.dlq".into(), make_msg(&[n]))
                 .expect("an answer before the table was held does not cap it");
         }
-        assert_eq!(buf.len_per_table("dfe.t1"), 5);
+        assert_eq!(buf.len_per_table("dfe.dlq"), 5);
     }
 
     #[test]
-    fn enqueue_global_overflow_evicts_oldest_across_tables() {
-        let cfg = PendingSchemaConfig {
-            max_per_table: 100,
-            max_total: 3,
-            max_age: Duration::from_secs(30),
-            on_full: OnFull::DeadLetter,
-        };
-        let mut buf = PendingSchemaBuffer::new(cfg);
-        buf.enqueue("a".into(), make_msg(b"1")).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
-        buf.enqueue("b".into(), make_msg(b"2")).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
-        buf.enqueue("a".into(), make_msg(b"3")).unwrap();
-        // Full. Next enqueue evicts the oldest (table "a", payload b"1").
-        buf.enqueue("c".into(), make_msg(b"4")).unwrap();
-        assert_eq!(buf.len(), 3);
-
-        // The eviction is drained via expire().
-        let expired = buf.expire(Instant::now());
-        assert_eq!(expired.len(), 1);
-        let (msg, reason) = &expired[0];
-        assert_eq!(&msg.payload[..], b"1");
-        assert!(matches!(reason, ExpireReason::GlobalCapEviction { table } if table == "a"));
+    fn a_message_ages_only_while_clickhouse_answers_for_its_table() {
+        let sec = Duration::from_secs;
+        // (case, when each read finished and whether ClickHouse answered it,
+        // when the age is checked, expired)
+        let cases: [(&str, &[(u64, bool)], u64, usize); 6] = [
+            ("no read has finished", &[], 600, 0),
+            ("every read failed", &[(1, false), (300, false)], 600, 0),
+            ("missing, inside its age", &[(1, true)], 60, 0),
+            ("missing, past its age", &[(1, true), (40, true)], 61, 1),
+            (
+                "an outage before the answer",
+                &[(1, false), (300, true)],
+                359,
+                0,
+            ),
+            (
+                "an outage after the answer",
+                &[(1, true), (50, false)],
+                600,
+                0,
+            ),
+        ];
+        for (case, answers, at, expired) in cases {
+            for (holds, want) in [(true, expired), (false, 1)] {
+                let mut buf = PendingSchemaBuffer::new(PendingSchemaConfig {
+                    max_age: sec(60),
+                    ..small_cfg()
+                })
+                .hold_unread(holds);
+                buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
+                let start = Instant::now();
+                for &(when, told) in answers {
+                    buf.record_answer("dfe.t1", told, start + sec(when));
+                }
+                let got = buf.expire(start + sec(at)).len();
+                assert_eq!(got, want, "{case}, holds={holds}");
+            }
+        }
     }
 
     #[test]
@@ -694,7 +622,6 @@ mod tests {
             max_per_table: 100,
             max_total: 100,
             max_age: Duration::from_millis(20),
-            on_full: OnFull::DeadLetter,
         };
         let mut buf = PendingSchemaBuffer::new(cfg);
         buf.enqueue("a".into(), make_msg(b"old")).unwrap();
@@ -724,40 +651,37 @@ mod tests {
     }
 
     #[test]
-    fn under_backpressure_a_full_table_takes_every_message_and_reports_full() {
-        let mut buf = PendingSchemaBuffer::new(backpressure_cfg()); // max_per_table = 3
-        for n in 0..5u8 {
-            buf.enqueue("dfe.t1".into(), make_msg(&[n]))
-                .expect("backpressure never refuses a message");
+    fn a_full_buffer_takes_every_message_and_says_so() {
+        // (case, max_per_table, max_total, the table of each message)
+        let cases = [
+            ("one table over its cap", 3, 10, ["a"; 5]),
+            (
+                "every table over the total",
+                100,
+                3,
+                ["a", "b", "c", "d", "e"],
+            ),
+        ];
+        for (case, max_per_table, max_total, tables) in cases {
+            let mut buf = PendingSchemaBuffer::new(PendingSchemaConfig {
+                max_per_table,
+                max_total,
+                ..small_cfg()
+            });
+            for table in tables {
+                buf.enqueue(table.into(), make_msg(b"x"))
+                    .expect("a full buffer refuses nothing");
+                buf.record_answer(table, true, Instant::now());
+            }
+            assert_eq!(buf.len(), 5, "{case}");
+            assert!(buf.is_full(), "{case}: intake must stop");
+            assert!(buf.expire(Instant::now()).is_empty(), "{case}");
         }
-        assert_eq!(buf.len_per_table("dfe.t1"), 5, "nothing was turned away");
-        assert!(buf.is_full(), "a table past its cap must stop intake");
-        assert!(
-            buf.expire(Instant::now()).is_empty(),
-            "nothing was evicted to the DLQ"
-        );
-    }
-
-    #[test]
-    fn under_backpressure_the_global_cap_evicts_nothing() {
-        let cfg = PendingSchemaConfig {
-            max_per_table: 100,
-            max_total: 3,
-            ..backpressure_cfg()
-        };
-        let mut buf = PendingSchemaBuffer::new(cfg);
-        for table in ["a", "b", "c", "d"] {
-            buf.enqueue(table.into(), make_msg(table.as_bytes()))
-                .expect("backpressure never refuses a message");
-        }
-        assert_eq!(buf.len(), 4);
-        assert!(buf.is_full());
-        assert!(buf.expire(Instant::now()).is_empty(), "no eviction queued");
     }
 
     #[test]
     fn a_buffer_drained_below_its_caps_is_no_longer_full() {
-        let mut buf = PendingSchemaBuffer::new(backpressure_cfg());
+        let mut buf = PendingSchemaBuffer::new(small_cfg());
         for n in 0..3u8 {
             buf.enqueue("dfe.t1".into(), make_msg(&[n])).unwrap();
         }
@@ -769,11 +693,59 @@ mod tests {
         assert!(!buf.is_full(), "a drained buffer must let intake run again");
     }
 
+    /// Dead letters over the cap for a table that doesn't exist are dropped, and
+    /// every other table still fills the buffer as before.
     #[test]
-    fn a_dead_letter_buffer_below_its_caps_is_not_full() {
-        let mut buf = PendingSchemaBuffer::new(small_cfg());
-        buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
-        assert!(!buf.is_full());
+    fn dead_letters_waiting_for_a_missing_table_never_stop_intake() {
+        for max_total in [3, 1000] {
+            let mut buf = PendingSchemaBuffer::new(PendingSchemaConfig {
+                max_per_table: 3,
+                max_total,
+                ..small_cfg()
+            })
+            .with_dlq_load(&DlqLoadConfig::default());
+            buf.enqueue("dfe.dlq".into(), make_msg(b"0")).unwrap();
+            buf.record_answer("dfe.dlq", true, Instant::now());
+            let refused = (1..1000)
+                .filter(|_| buf.enqueue("dfe.dlq".into(), make_msg(b"x")).is_err())
+                .count();
+            assert_eq!(buf.len_per_table("dfe.dlq"), 3);
+            assert_eq!(refused, 997);
+            assert_eq!(buf.deepest_tables(3), [] as [(&str, usize); 0]);
+
+            for _ in 0..3 {
+                assert!(!buf.is_full(), "dead letters stopped intake");
+                buf.enqueue("dfe.t1".into(), make_msg(b"y")).unwrap();
+            }
+            assert!(buf.is_full(), "another table at its cap stops intake");
+            assert_eq!(buf.deepest_tables(3), [("dfe.t1", 3)]);
+        }
+    }
+
+    /// A dead letter is dropped over the cap for a missing table, never because
+    /// `ClickHouse` can't be read: until it answers, a full buffer stops intake.
+    #[test]
+    fn dead_letters_over_the_cap_are_kept_while_no_read_gets_an_answer() {
+        let start = Instant::now();
+        let mut buf = PendingSchemaBuffer::new(PendingSchemaConfig {
+            max_per_table: 3,
+            max_total: 5,
+            ..small_cfg()
+        })
+        .with_dlq_load(&DlqLoadConfig::default())
+        .hold_unread(true);
+        for held in 1..=10 {
+            buf.enqueue("dfe.dlq".into(), make_msg(b"x"))
+                .expect("no answer has come, so it is kept");
+            assert_eq!(buf.is_full(), held >= 3, "{held} held");
+            buf.record_answer("dfe.dlq", false, start);
+        }
+        assert_eq!(buf.deepest_tables(1), [("dfe.dlq", 10)]);
+        assert!(buf.expire(start + Duration::from_secs(3600)).is_empty());
+
+        buf.record_answer("dfe.dlq", true, start);
+        assert!(!buf.is_full(), "a missing table stops no other");
+        assert!(buf.enqueue("dfe.dlq".into(), make_msg(b"x")).is_err());
     }
 
     fn msg_at(topic: &str, partition: i32, offset: i64) -> KafkaMessage {
@@ -827,24 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn an_eviction_not_yet_collected_still_holds_its_offset_down() {
-        let mut buf = PendingSchemaBuffer::new(PendingSchemaConfig {
-            max_per_table: 100,
-            max_total: 1,
-            ..small_cfg()
-        });
-        buf.enqueue("dfe.a".into(), msg_at("t", 0, 5)).unwrap();
-        // The global cap evicts offset 5 into the queue `expire` drains.
-        buf.enqueue("dfe.b".into(), msg_at("t", 0, 9)).unwrap();
-        assert_eq!(buf.len(), 1);
-        assert_eq!(floors(&buf), vec![("t".to_string(), 0, 5)]);
-
-        let handed_on = buf.expire(Instant::now());
-        assert_eq!(handed_on.len(), 1);
-        assert_eq!(floors(&buf), vec![("t".to_string(), 0, 9)]);
-    }
-
-    #[test]
     fn a_message_released_by_its_schema_no_longer_holds_the_floor() {
         let mut buf = PendingSchemaBuffer::new(small_cfg());
         buf.enqueue("dfe.t1".into(), msg_at("t", 0, 4)).unwrap();
@@ -881,28 +835,6 @@ mod tests {
     }
 
     #[test]
-    fn purge_partition_takes_an_eviction_not_yet_collected() {
-        let mut buf = PendingSchemaBuffer::new(PendingSchemaConfig {
-            max_per_table: 100,
-            max_total: 1,
-            ..small_cfg()
-        });
-        buf.enqueue("dfe.a".into(), msg_at("t", 0, 5)).unwrap();
-        // The global cap evicts offset 5 into the queue `expire` drains.
-        buf.enqueue("dfe.b".into(), msg_at("t", 1, 9)).unwrap();
-
-        let mut purged = Purged::default();
-        buf.purge_partition("t", 0, &mut purged);
-
-        assert_eq!(purged.records(), 1);
-        assert!(
-            buf.expire(Instant::now()).is_empty(),
-            "a purged eviction still went to the DLQ"
-        );
-        assert_eq!(floors(&buf), vec![("t".to_string(), 1, 9)]);
-    }
-
-    #[test]
     fn a_table_purged_empty_asks_for_its_schema_again() {
         let mut buf = PendingSchemaBuffer::new(small_cfg());
         buf.enqueue("dfe.a".into(), msg_at("t", 0, 5)).unwrap();
@@ -913,7 +845,7 @@ mod tests {
         assert!(!buf.is_full());
         assert_eq!(
             buf.enqueue("dfe.a".into(), msg_at("t", 1, 6)).unwrap(),
-            EnqueueOutcome::NeedsResolution
+            EnqueueOutcome::FirstForTable
         );
     }
 
@@ -936,23 +868,64 @@ mod tests {
         assert_eq!(buf.deepest_tables(0), [] as [(&str, usize); 0]);
     }
 
+    /// The tables a resolver queue with `room` takes at `now`, each asked for
+    /// again after 2 s.
+    fn requested(buf: &mut PendingSchemaBuffer, room: usize, now: Instant) -> Vec<String> {
+        let (tx, mut rx) = mpsc::channel(room);
+        buf.request_due(&tx, now, Duration::from_secs(2));
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
     #[test]
-    fn tables_needing_rerequest_after_interval() {
+    fn a_table_is_asked_for_at_once_and_again_after_the_interval() {
         let mut buf = PendingSchemaBuffer::new(small_cfg());
         buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
-        // Just enqueued -> not yet due.
-        assert_eq!(
-            buf.tables_needing_rerequest(Instant::now(), Duration::from_secs(2)),
-            [] as [std::string::String; 0]
-        );
-        // After the interval -> due, and re-stamped.
-        let later = Instant::now() + Duration::from_secs(3);
-        let due = buf.tables_needing_rerequest(later, Duration::from_secs(2));
-        assert_eq!(due, vec!["dfe.t1".to_string()]);
-        // Immediately asking again at the same instant -> nothing (re-stamped).
-        assert_eq!(
-            buf.tables_needing_rerequest(later, Duration::from_secs(2)),
-            [] as [std::string::String; 0]
-        );
+        let start = Instant::now();
+        // (seconds after the first request, tables asked for)
+        for (after, want) in [(0, 1), (0, 0), (1, 0), (2, 1), (3, 0), (4, 1)] {
+            let now = start + Duration::from_secs(after);
+            assert_eq!(requested(&mut buf, 4, now).len(), want, "after {after} s");
+        }
+    }
+
+    #[test]
+    fn a_request_the_full_queue_refuses_goes_before_any_repeat() {
+        let mut buf = PendingSchemaBuffer::new(small_cfg());
+        let tables: Vec<String> = (0..10).map(|n| format!("dfe.t{n}")).collect();
+        for table in &tables {
+            buf.enqueue(table.clone(), make_msg(b"a")).unwrap();
+        }
+        let start = Instant::now();
+        let mut asked = Vec::new();
+        for (tick, want) in [(0, 4), (1, 4), (2, 2), (3, 0)] {
+            let took = requested(&mut buf, 4, start + Duration::from_millis(tick));
+            assert_eq!(took.len(), want, "tick {tick}");
+            asked.extend(took);
+        }
+        asked.sort_unstable();
+        assert_eq!(asked, tables, "each asked for once before any repeat");
+
+        // Every table falls due again, and a slow queue still reaches each.
+        let mut again = Vec::new();
+        for after in [3, 4, 5] {
+            again.extend(requested(&mut buf, 4, start + Duration::from_secs(after)));
+        }
+        again.sort_unstable();
+        again.dedup();
+        assert_eq!(again, tables, "a table was passed over");
+    }
+
+    #[test]
+    fn a_full_or_closed_queue_leaves_a_table_due() {
+        let mut buf = PendingSchemaBuffer::new(small_cfg());
+        buf.enqueue("dfe.t1".into(), make_msg(b"a")).unwrap();
+        let now = Instant::now();
+        let (full, _rx) = mpsc::channel(1);
+        full.try_send("other".to_string()).expect("room for one");
+        buf.request_due(&full, now, Duration::from_secs(2));
+        let (closed, rx) = mpsc::channel(1);
+        drop(rx);
+        buf.request_due(&closed, now, Duration::from_secs(2));
+        assert_eq!(requested(&mut buf, 4, now), ["dfe.t1"]);
     }
 }

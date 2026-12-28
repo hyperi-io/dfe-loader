@@ -24,7 +24,8 @@ use scalo::dlq::DlqEntry;
 use scalo::transport::KafkaToken;
 use tokio::time::Instant;
 
-use crate::buffer::{FlushBatch, KafkaOffset, Purged};
+use crate::buffer::{FlushBatch, KafkaOffset, Purged, lowest_offsets};
+use crate::payload::cost::rows_cost;
 
 /// First wait before a held row's insert is attempted again.
 const HOLD_RETRY_BASE: Duration = Duration::from_millis(100);
@@ -87,9 +88,11 @@ fn first_row(batch: &FlushBatch) -> Option<FirstRow> {
 /// Held rows and the schedule their next attempt runs on.
 pub(crate) struct Unsettled {
     batches: Vec<FlushBatch>,
-    /// When each held batch was first held, by the offset of its first row,
-    /// which another attempt keeps.
-    first_held: FxHashMap<FirstRow, Instant>,
+    /// Memory the held batches' values take.
+    cost: u64,
+    /// Since when each held batch has failed for a missing table, by the offset
+    /// of its first row. A failure for any other reason starts it over.
+    missing_since: FxHashMap<FirstRow, Instant>,
     dead_letters: Vec<DeadLetter>,
     /// The lowest offset per partition of rows this process no longer holds,
     /// which only a re-read from Kafka after a restart can place.
@@ -144,24 +147,6 @@ pub(crate) fn purge_dead_letters(
     });
 }
 
-/// The lowest of `offsets` on each topic partition.
-fn lowest_per_partition<'a>(
-    offsets: impl IntoIterator<Item = &'a KafkaOffset>,
-) -> Vec<KafkaOffset> {
-    let mut lowest: FxHashMap<(&str, i32), &KafkaOffset> = FxHashMap::default();
-    for off in offsets {
-        lowest
-            .entry((&*off.topic, off.partition))
-            .and_modify(|held| {
-                if off.offset < held.offset {
-                    *held = off;
-                }
-            })
-            .or_insert(off);
-    }
-    lowest.into_values().cloned().collect()
-}
-
 impl Unsettled {
     /// An empty hold whose attempts are never further apart than `max_delay`.
     pub(crate) fn new(max_delay: Duration) -> Self {
@@ -169,7 +154,8 @@ impl Unsettled {
         let backoff = Backoff::new(HOLD_RETRY_BASE, max_delay);
         Self {
             batches: Vec::new(),
-            first_held: FxHashMap::default(),
+            cost: 0,
+            missing_since: FxHashMap::default(),
             dead_letters: Vec::new(),
             awaiting_reread: Vec::new(),
             backoff,
@@ -178,35 +164,48 @@ impl Unsettled {
         }
     }
 
-    /// Hold a batch whose insert failed.
-    pub(crate) fn hold(&mut self, batch: FlushBatch) {
+    /// Hold a batch whose insert failed, `table_missing` where `ClickHouse`
+    /// answered that its table does not exist.
+    pub(crate) fn hold(&mut self, batch: FlushBatch, table_missing: bool) {
         if let Some(first) = first_row(&batch) {
-            self.first_held.entry(first).or_insert_with(Instant::now);
+            if table_missing {
+                self.missing_since.entry(first).or_insert_with(Instant::now);
+            } else {
+                self.missing_since.remove(&first);
+            }
         }
+        self.cost += rows_cost(&batch.rows);
         self.batches.push(batch);
     }
 
-    /// Take every held batch for a table `retires` names that was first held
-    /// at least `max_age` ago. A batch with no Kafka offset is never taken.
-    pub(crate) fn take_held_past(
+    /// Memory the values of the held batches' rows take.
+    pub(crate) fn cost(&self) -> u64 {
+        self.cost
+    }
+
+    /// Take every held batch for a table `retires` names that `ClickHouse` has
+    /// answered is missing for at least `max_age`. A batch with no Kafka offset
+    /// is never taken.
+    pub(crate) fn take_missing_past(
         &mut self,
         max_age: Duration,
         retires: impl Fn(&str) -> bool,
     ) -> Vec<FlushBatch> {
         let now = Instant::now();
-        let first_held = &self.first_held;
+        let missing_since = &self.missing_since;
         let (expired, kept): (Vec<FlushBatch>, Vec<FlushBatch>) = std::mem::take(&mut self.batches)
             .into_iter()
             .partition(|batch| {
                 retires(&batch.table)
                     && first_row(batch)
-                        .and_then(|first| first_held.get(&first))
+                        .and_then(|first| missing_since.get(&first))
                         .is_some_and(|at| now.duration_since(*at) >= max_age)
             });
         self.batches = kept;
         for batch in &expired {
+            self.cost -= rows_cost(&batch.rows);
             if let Some(first) = first_row(batch) {
-                self.first_held.remove(&first);
+                self.missing_since.remove(&first);
             }
         }
         expired
@@ -220,7 +219,7 @@ impl Unsettled {
     /// Keep the commit below `offsets` for as long as this process runs: their
     /// rows are gone from memory, so only Kafka still has them.
     pub(crate) fn await_reread(&mut self, offsets: &[KafkaOffset]) {
-        self.awaiting_reread = lowest_per_partition(self.awaiting_reread.iter().chain(offsets));
+        self.awaiting_reread = lowest_offsets(self.awaiting_reread.iter().chain(offsets));
     }
 
     /// Whether nothing is held for another attempt, which is when intake may
@@ -243,7 +242,7 @@ impl Unsettled {
             .iter()
             .filter_map(DeadLetter::kafka_offset)
             .collect();
-        lowest_per_partition(
+        lowest_offsets(
             self.batches
                 .iter()
                 .flat_map(|batch| &batch.offsets)
@@ -262,6 +261,11 @@ impl Unsettled {
             batch.purge_partition(topic, partition, purged);
         }
         self.batches.retain(|batch| !batch.rows.is_empty());
+        self.cost = self
+            .batches
+            .iter()
+            .map(|batch| rows_cost(&batch.rows))
+            .sum();
         purge_dead_letters(&mut self.dead_letters, topic, partition, purged);
         self.awaiting_reread
             .retain(|off| !off.is_from(topic, partition));
@@ -281,6 +285,7 @@ impl Unsettled {
     /// Take everything held for another attempt.
     pub(crate) fn take(&mut self) -> Held {
         self.retry_at = None;
+        self.cost = 0;
         Held {
             batches: std::mem::take(&mut self.batches),
             dead_letters: std::mem::take(&mut self.dead_letters),
@@ -288,10 +293,10 @@ impl Unsettled {
     }
 
     /// Schedule the next attempt while anything is held; start the schedule
-    /// over once nothing is. A batch no longer held loses its first-held time.
+    /// over once nothing is. A batch no longer held loses its missing time.
     pub(crate) fn rearm(&mut self) {
         let held: FxHashSet<FirstRow> = self.batches.iter().filter_map(first_row).collect();
-        self.first_held.retain(|first, _| held.contains(first));
+        self.missing_since.retain(|first, _| held.contains(first));
         if self.is_empty() {
             self.retry_at = None;
             self.schedule = self.backoff.delays();
@@ -350,7 +355,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_held_batch_comes_due_within_the_jittered_cap() {
         let mut held = Unsettled::new(Duration::from_secs(5));
-        held.hold(batch(3));
+        held.hold(batch(3), false);
         held.rearm();
         // Jitter is +/-20%, so the first attempt lands inside 120 ms.
         tokio::time::timeout(Duration::from_millis(120), held.due())
@@ -365,7 +370,7 @@ mod tests {
         let mut previous = Duration::ZERO;
         let mut grew = false;
         for _ in 0..20 {
-            held.hold(batch(1));
+            held.hold(batch(1), false);
             held.rearm();
             let start = Instant::now();
             held.due().await;
@@ -381,8 +386,8 @@ mod tests {
     #[test]
     fn taking_empties_the_hold_and_an_empty_rearm_restarts_the_schedule() {
         let mut held = Unsettled::new(Duration::from_secs(5));
-        held.hold(batch(2));
-        held.hold(batch(4));
+        held.hold(batch(2), false);
+        held.hold(batch(4), false);
         assert_eq!(held.rows(), 6);
         assert_eq!(held.take().batches.len(), 2);
         assert!(held.is_empty());
@@ -449,9 +454,9 @@ mod tests {
     #[test]
     fn a_held_batch_names_its_lowest_offset_on_each_partition() {
         let mut held = Unsettled::new(Duration::from_secs(5));
-        held.hold(batch_at("t", 0, 107..112));
-        held.hold(batch_at("t", 0, 100..105));
-        held.hold(batch_at("t", 1, 9..12));
+        held.hold(batch_at("t", 0, 107..112), false);
+        held.hold(batch_at("t", 0, 100..105), false);
+        held.hold(batch_at("t", 1, 9..12), false);
         held.hold_dead_letters(letters([
             dead_letter(b"{}").with_source(scalo::dlq::DlqSource::kafka("t", 1, 4))
         ]));
@@ -496,11 +501,31 @@ mod tests {
         assert_eq!(floors(&held).len(), 2);
     }
 
+    /// A batch leaves the hold whole, or loses one partition's rows, and either
+    /// way only what is still held counts.
+    #[tokio::test(start_paused = true)]
+    async fn the_cost_is_that_of_the_rows_still_held() {
+        let row = crate::payload::cost::row_cost(&serde_json::Map::new());
+        let mut held = Unsettled::new(Duration::from_secs(5));
+        let mut mixed = batch_at("t", 0, 0..3);
+        mixed.offsets[1].partition = 1;
+        held.hold(mixed, false);
+        held.hold(batch_at("t", 1, 7..9), true);
+        assert_eq!(held.cost(), 5 * row);
+
+        held.purge_partition("t", 0, &mut Purged::default());
+        assert_eq!(held.cost(), 3 * row, "after a purge");
+
+        let expired = held.take_missing_past(Duration::ZERO, |_| true);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(held.cost(), row, "after a batch was given up");
+    }
+
     #[test]
     fn purge_partition_takes_the_partitions_rows_from_every_hold() {
         let mut held = Unsettled::new(Duration::from_secs(5));
-        held.hold(batch_at("t", 0, 100..103));
-        held.hold(batch_at("t", 1, 7..9));
+        held.hold(batch_at("t", 0, 100..103), false);
+        held.hold(batch_at("t", 1, 7..9), false);
         held.hold_dead_letters(letters([
             dead_letter(b"12345").with_source(scalo::dlq::DlqSource::kafka("t", 0, 41)),
             dead_letter(b"678").with_source(scalo::dlq::DlqSource::kafka("t", 1, 42)),
@@ -554,7 +579,7 @@ mod tests {
     #[test]
     fn taking_hands_back_batches_and_dead_letters_together() {
         let mut held = Unsettled::new(Duration::from_secs(5));
-        held.hold(batch(3));
+        held.hold(batch(3), false);
         held.hold_dead_letters(letters([dead_letter(b"12345"), dead_letter(b"678")]));
         assert_eq!(held.rows(), 5);
 

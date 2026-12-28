@@ -272,7 +272,7 @@ fn config_file(shared: &Shared, row: &Row, table: &str, topic: &str) -> String {
 }
 
 /// The real loader binary, killed if the test ends without stopping it.
-struct LoaderProcess(std::process::Child);
+pub(super) struct LoaderProcess(pub(super) std::process::Child);
 
 impl LoaderProcess {
     /// Wait for the binary to exit.
@@ -287,7 +287,7 @@ impl LoaderProcess {
 
     /// Send SIGTERM, the signal Kubernetes stops a pod with, and wait up to
     /// `within` for the exit.
-    async fn terminate(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+    pub(super) async fn terminate(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &self.0.id().to_string()])
             .status();

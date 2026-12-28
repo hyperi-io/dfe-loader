@@ -1,7 +1,7 @@
 <!--
   Project:      dfe-loader
   File:         docs/resources.md
-  Purpose:      Memory and CPU target, limit and measured peak
+  Purpose:      Memory and CPU target and limit
   Language:     Markdown
 
   License:      BUSL-1.1
@@ -10,13 +10,15 @@
 
 # Resources
 
-The deployment contract (`Config::deployment_contract` in `src/config/loader.rs`) sets the loader's requests and limits, and the released chart takes them from it.
+The deployment contract (`Config::deployment_contract` in `src/config/loader.rs`) sets the loader's requests and limits. The released chart takes them from it.
 
 | | CPU | Memory |
 |---|---|---|
 | Target (request) | `200m` | `256Mi` |
 | Fail limit (limit) | `1` | `512Mi` |
 
-No peak memory measurement is recorded in this repo and no test checks memory against these figures.
+`tests/integration/record_memory.rs` holds the peak to the fail limit. Each case runs the loader in a process of its own, under jemalloc with a pod's budget and worst-case records and reads the kernel's peak resident set (`VmHWM`) once it stops. The highest any case has read is 406 MiB, on arm64.
 
-[operations.md](operations.md#memory-pressure) covers what the loader does as memory runs short.
+The run after one the memory limit ended fetches less from Kafka at a time, sized to that limit. A higher limit raises that smaller fetch, up to the usual 64 KiB.
+
+What the loader does as memory runs short is in [operations.md](operations.md#memory-pressure).

@@ -48,7 +48,7 @@ Sources:
 ### Integer types (GA)
 
 | Type | Bytes | Range | Native Protocol |
-| --- | --- | --- | --- |
+| --- | ---: | --- | --- |
 | `Int8` | 1 | -128 to 127 | Little-endian |
 | `Int16` | 2 | -32768 to 32767 | Little-endian |
 | `Int32` | 4 | -2^31 to 2^31-1 | Little-endian |
@@ -65,7 +65,7 @@ Sources:
 ### Floating point types (GA)
 
 | Type | Bytes | Description | Native Protocol |
-| --- | --- | --- | --- |
+| --- | ---: | --- | --- |
 | `Float32` | 4 | IEEE 754 single precision | IEEE 754 binary |
 | `Float64` | 8 | IEEE 754 double precision | IEEE 754 binary |
 | `BFloat16` | 2 | Brain floating point (ML) | IEEE 754 variant |
@@ -116,20 +116,20 @@ Sources:
 ### UUID type (GA)
 
 | Type | Bytes | Format |
-| --- | --- | --- |
+| --- | ---: | --- |
 | `UUID` | 16 | RFC 4122, stored as FixedString(16) |
 
 ### Network types (GA)
 
 | Type | Bytes | Format |
-| --- | --- | --- |
+| --- | ---: | --- |
 | `IPv4` | 4 | UInt32, little-endian on the wire |
 | `IPv6` | 16 | FixedString(16), network byte order |
 
 ### Enum types (GA)
 
 | Type | Underlying | Max Values |
-| --- | --- | --- |
+| --- | --- | ---: |
 | `Enum8('a'=1, 'b'=2, ...)` | Int8 | 256 |
 | `Enum16('a'=1, 'b'=2, ...)` | Int16 | 65536 |
 
@@ -388,6 +388,4 @@ A third coordinate is read and ignored. A geohash, a latitude outside -90 to 90,
 
 Elasticsearch lets any field hold one value or many, so a scalar bound for an `Array(T)` column is written as a one-element array, and T's rules then decide whether it is valid. `"related_ip": "52.108.0.3"` lands in an `Array(IPv6)` column as `['::ffff:52.108.0.3']`. An object is wrapped only where the element is read from one (`JSON`, `Map`, `Point`). Bound for an array of scalars, it stays an encoding error. A null or absent array is the empty array. For an `Array(Point)` column, a bare `[lon, lat]` is one point, as Elasticsearch reads it.
 
-The rationale for RowBinary as the default: schema-reflected RowBinary leaves the server no row text to parse, cuts ClickHouse CPU, and gives full type support without
-requiring compile-time schemas. A JSON column's value is still JSON text the server parses. Records stay a `Map<String, Value>` from
-intake to insert -- encoding happens against `system.columns` at runtime.
+The rationale for RowBinary as the default: schema-reflected RowBinary leaves the server no row text to parse, cuts ClickHouse CPU and needs no compile-time schemas. A JSON column's value is still JSON text the server parses. Records stay a `Map<String, Value>` from intake to insert -- encoding happens against `system.columns` at runtime.

@@ -81,15 +81,15 @@ flowchart TB
         end
         subgraph sequential["Sequential"]
             push("<b>Buffer push</b>")
+            wait("<b>Pending-schema<br/>buffer</b>")
             dead("<b>Dead letter</b>")
         end
         process -->|Ok| push
-        process -.->|Err| dead
+        process -.->|SchemaPending| wait
+        process -.->|Any other Err| dead
     end
     before --> phases
-  class recv,preroute,process,push part
-  class dead error
-  class recv,preroute,process,push part
+  class recv,preroute,process,push,wait part
   class dead error
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
@@ -118,8 +118,8 @@ The orchestrator runs `process` over the batch on the `BatchEngine`'s pool, or i
 
 ## The sequential phase
 
-`BatchCoordinator` (`src/pipeline/coordinator.rs`) holds the mutable references: the buffer manager, the capture, field-mapping and computed-column caches, the pending-schema buffer, metrics and the memory guard. `apply_results` walks the results in order. An `Ok` marks the table pending, ensures its cache entry and pushes the row into the table's buffer. A `SchemaPending` error parks the message in the pending-schema buffer, and any other error becomes a dead letter and releases the message's memory. It returns a `BatchOutcome` with the counters, the tables that need a schema resolution and the dead letters, which the orchestrator hands to the DLQ.
+`BatchCoordinator` (`src/pipeline/coordinator.rs`) holds the mutable references: the buffer manager, the capture, field-mapping and computed-column caches, the pending-schema buffer, metrics and the memory guard. `apply_results` walks the results in order. An `Ok` marks the table pending, ensures its cache entry and pushes the row into the table's buffer. A `SchemaPending` error parks the message in the pending-schema buffer and any other error becomes a dead letter and releases the message's memory. It returns a `BatchOutcome` with the counters and the dead letters, which the orchestrator hands to the DLQ. `PendingSchemaBuffer::request_due` asks for the schemas the parked messages wait on.
 
 The coordinator is built only after the processor is dropped, so the borrow checker keeps the two phases apart.
 
-The pool and the engine are scalo's `AdaptiveWorkerPool` and `BatchEngine` (scalo-rs `src/worker/`, the `worker-batch` feature). The runtime builds both, the engine's pool being that `AdaptiveWorkerPool`, and `src/main.rs` hands the orchestrator the engine and the runtime's memory guard. The pool reads the cascade's `worker_pool` section, with keys and defaults in `WorkerPoolConfig` in scalo-rs `src/worker/config.rs`: thread bounds, the CPU thresholds it grows and shrinks at, a memory pressure cap, the scale interval and the async concurrency limit. [../architecture.md](../architecture.md) covers the layers around this hot path.
+The pool and the engine are scalo's `AdaptiveWorkerPool` and `BatchEngine` (scalo-rs `src/worker/`, the `worker-batch` feature). The runtime builds both and gives the engine that pool. `src/main.rs` hands the orchestrator the engine and the runtime's memory guard. The pool reads the cascade's `worker_pool` section, with keys and defaults in `WorkerPoolConfig` in scalo-rs `src/worker/config.rs`: thread bounds, the CPU thresholds it grows and shrinks at, a memory pressure cap, the scale interval and the async concurrency limit. The layers around this hot path are in [architecture.md](../architecture.md).

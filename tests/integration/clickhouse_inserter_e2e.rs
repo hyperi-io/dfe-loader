@@ -22,7 +22,7 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use serde_json::{Map, Value, json};
 
-use dfe_loader::buffer::FlushBatch;
+use dfe_loader::buffer::{FlushBatch, KafkaOffset};
 use dfe_loader::clickhouse::client_http::build_client;
 use dfe_loader::clickhouse::config::{ClickHouseConfig, InsertFormat, Transport};
 use dfe_loader::clickhouse::{
@@ -172,7 +172,6 @@ fn fast_fail_config() -> InserterConfig {
         max_retries: 1,
         base_retry_delay_ms: 10,
         max_retry_delay_ms: 100,
-        enable_salvage: true,
         max_salvage_depth: 20,
         max_concurrent_inserts: 8,
     }
@@ -275,6 +274,15 @@ async fn test_zoned_timestamps_land_at_their_utc_instant_on_both_formats() {
     let (infra, client, ch) = spin_up(test_name!()).await;
     let reader = ch.clone();
     let (native_client, native) = native_clients(&infra).await;
+    // The server's `best_effort` default would read the zone itself, so the
+    // text insert runs under the reader that cannot.
+    let ch = ch.with_setting("date_time_input_format", "basic");
+    let in_force: String = ch
+        .query("SELECT getSetting('date_time_input_format')")
+        .fetch_one()
+        .await
+        .expect("read the setting");
+    assert_eq!(in_force, "basic");
 
     let table = unique_table_name("tc_zoned_ts");
     client
@@ -705,7 +713,7 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
             _org_id LowCardinality(String),
             _source LowCardinality(String),
             message String,
-            _tags JSON COMMENT '@source: first(tags/_tags/meta/metadata.tags)'
+            _tags JSON COMMENT '@source: first(_tags/tags/meta/metadata.tags)'
         ) ENGINE = MergeTree() ORDER BY (_org_id, _timestamp)"
     );
     client.execute(&ddl).await.expect("create table");
@@ -716,11 +724,7 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
         .fetch_table_schema(&table)
         .await
         .expect("fetch schema");
-    let comments = client
-        .fetch_table_schema(&table)
-        .await
-        .map(|schema| schema.column_comments())
-        .expect("fetch column comments");
+    let comments = schema.column_comments();
     assert!(
         comments
             .iter()
@@ -749,7 +753,7 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
         .expect("the @source comment must compile into a _tags rule");
     assert_eq!(
         tags_rule.source_fields,
-        vec!["tags", "_tags", "meta", "metadata.tags"]
+        vec!["_tags", "tags", "meta", "metadata.tags"]
     );
 
     let event = br#"{"timestamp":"2026-09-03 10:00:00.000","org_id":"acme","source":"filebeat","message":"Accepted publickey for derek","tags":["preserve_original_event","forwarded"]}"#;
@@ -1039,7 +1043,7 @@ async fn a_point_no_form_reads_is_dead_lettered_alone() {
     assert_eq!(result.failed.len(), 1, "failed: {:?}", result.failed);
     assert_eq!(result.failed[0].row_index, 2);
     assert!(
-        result.failed[0].reason.contains("geohash"),
+        result.failed[0].code.is_none() && result.failed[0].reason.contains("geohash"),
         "the reason does not say why: {}",
         result.failed[0].reason
     );
@@ -1064,7 +1068,6 @@ async fn test_inserter_batch_salvage() {
     create_simple_table(&client, &table).await;
 
     let config = InserterConfig {
-        enable_salvage: true,
         max_salvage_depth: 10,
         max_retries: 0, // fail fast so salvage kicks in immediately
         base_retry_delay_ms: 10,
@@ -1148,11 +1151,94 @@ async fn test_inserter_retry_on_transient_error() {
         .await
         .expect_err("insert into non-existent table must fail");
 
-    let msg = err.to_string().to_lowercase();
+    // UNKNOWN_TABLE, held for another attempt rather than read as the rows' fault.
     assert!(
-        msg.contains("unknown") || msg.contains("table") || msg.contains("insert"),
-        "error should mention table/insert failure, got: {err}"
+        matches!(&err, dfe_loader::Error::ClickHouse(reason) if reason.contains("server error code 60:")),
+        "got: {err:?}"
     );
+}
+
+/// A loopback proxy to `ClickHouse` HTTP that answers a request naming
+/// `system.tables` with code 241 and passes every other one on. A read's SQL
+/// travels in the request body.
+async fn refuse_comment_reads(upstream: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BODY: &str = "Code: 241. DB::Exception: Memory limit exceeded";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let address = listener.local_addr().expect("proxy address").to_string();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut server = tokio::net::TcpStream::connect(&upstream).await?;
+                let (mut up, mut down) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+                loop {
+                    tokio::select! {
+                        read = client.read(&mut up) => {
+                            let sent = &up[..read?];
+                            if sent.is_empty() {
+                                break;
+                            }
+                            if String::from_utf8_lossy(sent).contains("system.tables") {
+                                let refusal = format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\
+                                     Connection: close\r\n\r\n{BODY}",
+                                    BODY.len()
+                                );
+                                client.write_all(refusal.as_bytes()).await?;
+                                break;
+                            }
+                            server.write_all(sent).await?;
+                        }
+                        read = server.read(&mut down) => {
+                            let answered = &down[..read?];
+                            if answered.is_empty() {
+                                break;
+                            }
+                            client.write_all(answered).await?;
+                        }
+                    }
+                }
+                Ok::<_, std::io::Error>(())
+            });
+        }
+    });
+    address
+}
+
+/// A table COMMENT that could not be read fails the schema read, because an
+/// empty one in its place would drop the table's capture mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_comment_read_fails_the_schema_read() {
+    let (infra, client, _ch) = spin_up(test_name!()).await;
+    let table = unique_table_name("tc_comment_read");
+    create_simple_table(&client, &table).await;
+    let container = infra.clickhouse.as_ref().expect("ClickHouse container");
+    let upstream = format!("{}:{}", container.host(), container.port(8123));
+    let refused = ClickHouseQueryClient::new(&ClickHouseConfig {
+        hosts: vec![refuse_comment_reads(upstream).await],
+        database: "default".to_string(),
+        username: "default".to_string(),
+        password: crate::common::containers::clickhouse_password().into(),
+        ..Default::default()
+    })
+    .expect("a client through the proxy");
+
+    let single = refused.fetch_table_schema(&table).await.map(|_| ());
+    let bulk = refused.fetch_table_schemas(&[table]).await.map(|_| ());
+    for (read, result) in [("single", single), ("bulk", bulk)] {
+        assert!(
+            matches!(
+                &result,
+                Err(dfe_loader::clickhouse::ClickHouseError::Schema(reason))
+                    if reason.contains("server error code 241:")
+            ),
+            "{read}: {result:?}"
+        );
+    }
 }
 
 /// The bulk read gives each existing table what its single read gives, and
@@ -1225,8 +1311,8 @@ async fn an_unknown_table_is_held_not_dead_lettered(transport: Transport) {
         })
         .await;
     assert!(
-        !result.is_settled(),
-        "a batch for an absent table was settled: {:?}",
+        !result.is_settled() && result.table_missing(),
+        "a batch for an absent table was not held for it: {:?}",
         result.disposition
     );
     assert!(
@@ -1499,7 +1585,7 @@ async fn a_row_a_constraint_refuses_is_dead_lettered_alone(transport: Transport)
         .insert_with_salvage(FlushBatch {
             table: CompactString::from(table.as_str()),
             rows: simple_rows(5),
-            offsets: Vec::new(),
+            offsets: (40..45).map(|at| KafkaOffset::new("t", 0, at)).collect(),
             raw_payloads: Vec::new(),
             reserved: Vec::new(),
         })
@@ -1513,6 +1599,8 @@ async fn a_row_a_constraint_refuses_is_dead_lettered_alone(transport: Transport)
     assert_eq!(result.inserted, 4, "the good rows did not land");
     assert_eq!(result.failed.len(), 1, "failed: {:?}", result.failed);
     assert_eq!(result.failed[0].row_index, 2);
+    assert_eq!(result.failed[0].code, Some(469));
+    assert_eq!(result.failed[0].offset.as_ref().map(|o| o.offset), Some(42));
     assert!(
         ["Code: 469", "server error code 469"]
             .iter()
@@ -1827,6 +1915,33 @@ async fn a_batch_encoded_for_an_old_column_type_is_refused_then_lands_as_sent() 
     );
 }
 
+/// A JSONEachRow row that doesn't match its table lands with what fits.
+#[tokio::test]
+async fn a_jsoneachrow_row_of_another_shape_lands_with_what_fits() {
+    let (_infra, client, unified) = spin_up(test_name!()).await;
+    let table = unique_table_name("json_shape");
+    create_simple_table(&client, &table).await;
+    let inserter = Inserter::new(Arc::clone(&client), unified, InserterConfig::default())
+        .with_insert_format(InsertFormat::JsonEachRow);
+    let cases = [
+        (json!({"id": 1, "name": 1.5}), "id = 1 AND name = '1.5'"),
+        (json!({"id": 2}), "id = 2 AND name = ''"),
+        (
+            json!({"id": 3, "name": "x", "extra": "y"}),
+            "id = 3 AND name = 'x'",
+        ),
+    ];
+    for (row, landed) in cases {
+        let row = row.as_object().expect("an object").clone();
+        inserter
+            .insert_rows(&table, std::slice::from_ref(&row), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{row:?}: {e}"));
+        let count = client.query_count(&table, Some(landed)).await;
+        assert_eq!(count.expect("count"), 1, "{landed}");
+    }
+}
+
 // ============================================================================
 // Inserter: empty batch is a no-op
 // ============================================================================
@@ -1890,8 +2005,6 @@ async fn test_inserter_huge_batch() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_inserter_with_offset_commit() {
-    use dfe_loader::buffer::KafkaOffset;
-
     let (_infra, client, ch) = spin_up(test_name!()).await;
     let table = unique_table_name("tc_offsets");
     create_simple_table(&client, &table).await;
@@ -2015,7 +2128,7 @@ async fn test_client_http_create_table() {
         .find(|c| c.name == "maybe")
         .expect("maybe column");
     assert!(
-        maybe.is_nullable(),
+        maybe.parsed_type.nullable,
         "Nullable(Float64) must be detected as nullable"
     );
 }
@@ -2047,12 +2160,7 @@ async fn test_client_http_query_system_columns() {
     let positions: Vec<u64> = schema.columns.iter().map(|c| c.position).collect();
     assert_eq!(positions, vec![1, 2, 3]);
 
-    // Column-comment fetch.
-    let comments = client
-        .fetch_table_schema(&table)
-        .await
-        .map(|schema| schema.column_comments())
-        .expect("comments");
+    let comments = schema.column_comments();
     assert_eq!(
         comments.get("b").map(String::as_str),
         Some("the b column"),
@@ -2177,7 +2285,7 @@ async fn create_per_source_table(client: &ClickHouseQueryClient, table: &str) {
             `_source` LowCardinality(Nullable(String)) COMMENT '@source: first(_source) | topic_name - Data source label',
             `_raw` Nullable(String) COMMENT 'Original event payload as text, when capture_mode writes one',
             `_json` JSON(max_dynamic_paths = 2048) COMMENT 'Original event payload as structured JSON, when capture_mode writes one',
-            `_tags` JSON COMMENT '@source: first(tags/_tags/meta/metadata.tags) - Event metadata tags',
+            `_tags` JSON COMMENT '@source: first(_tags/tags/meta/metadata.tags) - Event metadata tags',
             `message` String COMMENT '@source: message - Log line content',
             `source_ip` Nullable(IPv6) COMMENT '@source: source.ip - Source address (ECS source.ip)'
         ) ENGINE = MergeTree() ORDER BY (_timestamp_load, _timestamp, _org_id)"
@@ -2209,11 +2317,7 @@ async fn common_header_survives(test: &str, format: InsertFormat) {
         .fetch_table_schema(&table)
         .await
         .expect("fetch schema");
-    let comments = client
-        .fetch_table_schema(&table)
-        .await
-        .map(|schema| schema.column_comments())
-        .expect("fetch column comments");
+    let comments = schema.column_comments();
     let qualified = format!("{}.{}", schema.database, schema.table);
     let col_meta = ColumnMetaCache::new(ColumnDirectivesConfig::default());
     let directives: FxHashMap<String, _> = comments

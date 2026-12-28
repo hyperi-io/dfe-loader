@@ -20,9 +20,6 @@ clickhouse:
   password: ""
   # http on the 8123-family port, or native on 9000 (9440 with TLS).
   protocol: http
-  tables:
-    - auth_events
-    - api_events
 
 routing:
   table_fields:

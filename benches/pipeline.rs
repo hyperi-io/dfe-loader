@@ -54,7 +54,7 @@ fn bench_routing(c: &mut Criterion) {
     // Route from pre-parsed Value (avoids re-parsing - use when already parsed)
     let value: Value = serde_json::from_slice(MEDIUM_PAYLOAD).unwrap();
     group.bench_function("route_value", |b| {
-        b.iter(|| router.route_value(black_box(&value)));
+        b.iter(|| router.route_value_on_topic(black_box(&value), "").0);
     });
 
     group.finish();
@@ -125,7 +125,7 @@ fn bench_end_to_end(c: &mut Criterion) {
                     let value: Value = sonic_rs::from_slice(black_box(p)).unwrap();
 
                     // Step 2: Route (using pre-parsed value)
-                    let _route = router.route_value(&value);
+                    let _route = router.route_value_on_topic(&value, "").0;
 
                     // Step 3: Transform
                     transformer.transform_with_raw(value, None, None)
@@ -151,7 +151,7 @@ fn bench_batch_processing(c: &mut Criterion) {
 
             for payload in &batch {
                 let value: Value = sonic_rs::from_slice(black_box(*payload)).unwrap();
-                let _route = router.route_value(&value);
+                let _route = router.route_value_on_topic(&value, "").0;
                 if let Ok(result) = transformer.transform_with_raw(value, None, None) {
                     results.push(result.data);
                 }

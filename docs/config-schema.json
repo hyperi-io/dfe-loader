@@ -58,7 +58,6 @@
         "password": "",
         "protocol": "http",
         "insert_format": "rowbinary",
-        "tables": [],
         "tls": null,
         "allow_insecure_transport": false,
         "connect_timeout_ms": 5000,
@@ -273,8 +272,8 @@
         "extract_timestamp_collector": true,
         "collector_timestamp_path": "tags.collector.timestamp",
         "tags_fields": [
-          "tags",
           "_tags",
+          "tags",
           "meta",
           "metadata.tags"
         ],
@@ -455,7 +454,7 @@
           "default": "dfe-loader"
         },
         "topics": {
-          "description": "Explicit topic list. Empty = auto-discover every `*_load` / `*_land`\ntopic on the broker, with load-over-land fallback applied. The\nloader's own DLQ topic is never discovered.",
+          "description": "Explicit topic list. Empty = auto-discover every topic on the broker that\nends in one of `routing.topic_suffixes` (`_land` and `_load` unless set),\nwith load-over-land fallback applied. The loader's own DLQ topic is\nnever discovered.",
           "type": "array",
           "items": {
             "type": "string"
@@ -463,7 +462,7 @@
           "default": []
         },
         "topic_regex": {
-          "description": "Regex that replaces the `*_load` / `*_land` match when auto-discovering.\nIgnored when `topics` is set.",
+          "description": "Regex that replaces the `routing.topic_suffixes` match when auto-discovering.\nIgnored when `topics` is set.",
           "type": [
             "string",
             "null"
@@ -943,7 +942,7 @@
           "default": 10000
         },
         "recv_timeout_ms": {
-          "description": "Receive timeout in milliseconds (0 = non-blocking).",
+          "description": "Milliseconds a receive waits for a first record. Must be above 0,\nbecause an idle loop that never waits uses a whole core.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -1134,13 +1133,6 @@
           "$ref": "#/$defs/InsertFormat",
           "default": "rowbinary"
         },
-        "tables": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        },
         "tls": {
           "anyOf": [
             {
@@ -1199,7 +1191,7 @@
       "type": "object",
       "properties": {
         "pipeline_mode": {
-          "description": "Pipeline processing mode.\n\n- `\"json_primary\"` (default): Schema-guided SIMD extraction + zero-copy `_json` splice.\n  Only schema-matching columns are extracted; everything else is captured via `_json`.\n  Requires schema resolution before per-column extraction works; messages arriving\n  before schema is resolved fall back to the legacy path.\n\n- `\"legacy_flatten\"`: Existing full-flatten + transform path. All fields are promoted\n  to the top level; `_json` is injected as a UTF-8 string copy of the raw payload.",
+          "description": "Pipeline processing mode.\n\n- `\"json_primary\"` (default): Schema-guided SIMD extraction + zero-copy `_json` splice.\n  Only schema-matching columns are extracted; everything else is captured via `_json`.\n  A record that arrives before its table's schema is read waits for it.\n\n- `\"legacy_flatten\"`: Existing full-flatten + transform path. All fields are promoted\n  to the top level; `_json` is injected as a UTF-8 string copy of the raw payload.",
           "type": "string",
           "default": "json_primary"
         }
@@ -1254,21 +1246,21 @@
           "default": 60
         },
         "pending_max_per_table": {
-          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: on Kafka by\npausing the assigned partitions, which needs `self_regulation.enabled`.\nWith self-regulation off, Kafka takes the cap once the table's first\nschema fetch answers, and past it messages route to DLQ with a security\nevent.",
+          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: Kafka pauses\nits assigned partitions, and a gRPC sender waits for its answer.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1000
         },
         "pending_max_total": {
-          "description": "Max messages buffered across all tables. At this cap intake stops until\nthe buffer drains, except on Kafka with `self_regulation.enabled` off,\nwhere the oldest entry across tables is evicted to the DLQ.",
+          "description": "Max messages buffered across all tables. At this cap intake stops until\nthe buffer drains.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 10000
         },
         "pending_max_age_secs": {
-          "description": "Max age of a pending message before it is routed to DLQ. On gRPC with\nno working DLQ, messages keep waiting for their schema instead.",
+          "description": "Max age of a pending message before it is routed to DLQ, counted while\n`ClickHouse` answers for its table. A message whose table can't be read\nwaits, and a full buffer stops intake. On gRPC with\n`grpc.acknowledgements.enabled` its sender is answered to retry instead.\nWhere nothing re-delivers it and no DLQ works, it keeps waiting.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -1536,7 +1528,7 @@
       }
     },
     "ScalingConfig": {
-      "description": "Scaling pressure configuration for KEDA autoscaling.\n\nProduces a 0-100 composite metric (`loader_scaling_pressure`) based on\nweighted application signals with two hard gates (circuit breaker, memory).\n\nOverride weights at runtime via env vars:\n  `DFE_LOADER__SCALING__WEIGHT_KAFKA_LAG=0.45`\n  `DFE_LOADER__SCALING__SATURATION_BUFFER_DEPTH=20000`",
+      "description": "Scaling pressure configuration for KEDA autoscaling.\n\nProduces a 0-100 composite metric (`dfe_loader_scaling_pressure`) based on\nweighted application signals with two hard gates (circuit breaker, memory).\n\nOverride weights at runtime via env vars:\n  `DFE_LOADER__SCALING__WEIGHT_KAFKA_LAG=0.45`\n  `DFE_LOADER__SCALING__SATURATION_BUFFER_DEPTH=20000`",
       "type": "object",
       "properties": {
         "enabled": {
@@ -1581,16 +1573,19 @@
           "default": 100000.0
         },
         "saturation_buffer_depth": {
+          "description": "Rows buffered at once that count in full: the most since the last flush tick.",
           "type": "number",
           "format": "double",
           "default": 10000.0
         },
         "saturation_insert_latency": {
+          "description": "Seconds the last insert took that count in full. It reads 0 after a minute\nand `buffer.flush_age_secs` with no insert.",
           "type": "number",
           "format": "double",
           "default": 5.0
         },
         "saturation_errors": {
+          "description": "Failed inserts that count in full, over the last minute and\n`buffer.flush_age_secs`.",
           "type": "number",
           "format": "double",
           "default": 100.0
@@ -1741,7 +1736,7 @@
       "type": "object",
       "properties": {
         "limit_bytes": {
-          "description": "Maximum memory for buffers in bytes. 0 = auto-detect (67% of available)",
+          "description": "Maximum memory for buffers in bytes. 0 = auto-detect: 85% of the\ncontainer's limit, or of the host's memory where there is none.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -2107,8 +2102,8 @@
             "type": "string"
           },
           "default": [
-            "tags",
             "_tags",
+            "tags",
             "meta",
             "metadata.tags"
           ]
@@ -2231,7 +2226,7 @@
           "default": "rename"
         },
         "builtin": {
-          "description": "Built-in mapping preset: \"ecs\", \"cim\", \"beats\", or \"none\"",
+          "description": "Built-in mapping preset: \"ecs\", \"ocsf\", \"cim\", \"beats\", or \"none\"",
           "type": "string",
           "default": "none"
         },

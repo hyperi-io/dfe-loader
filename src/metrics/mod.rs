@@ -44,6 +44,7 @@ pub mod names {
     pub const PENDING_SCHEMA_OVERFLOW_TOTAL: &str = name!("pending_schema_overflow_total");
     pub const PENDING_SCHEMA_EXPIRED_TOTAL: &str = name!("pending_schema_expired_total");
     pub const PENDING_SCHEMA_MESSAGES: &str = name!("pending_schema_messages");
+    pub const KAFKA_FETCH_MAX_BYTES: &str = name!("kafka_fetch_max_bytes");
     pub const ROWS_LOST_TOTAL: &str = name!("rows_lost_total");
     pub const SCHEMA_PREWARM_RETRIES_TOTAL: &str = name!("schema_prewarm_retries_total");
     pub const SCHEMA_PREWARM_FAILED_TABLES: &str = name!("schema_prewarm_failed_tables");
@@ -55,6 +56,7 @@ pub mod names {
     pub const AUTOPARSE_HITS_TOTAL: &str = name!("autoparse_hits_total");
     pub const AUTOPARSE_MISSES_TOTAL: &str = name!("autoparse_misses_total");
     pub const DUPLICATE_HEADER_TOTAL: &str = name!("duplicate_header_total");
+    pub const OVER_MEMORY_BOUND_TOTAL: &str = name!("over_memory_bound_total");
     pub const OVER_RECORD_CAP_TOTAL: &str = name!("over_record_cap_total");
     pub const PERMANENT_REJECT_TOTAL: &str = name!("permanent_reject_total");
     pub const UNKNOWN_TABLE_FALLBACK_TOTAL: &str = name!("unknown_table_fallback_total");
@@ -179,6 +181,9 @@ pub struct Metrics {
     /// Messages dead-lettered at intake for holding more records than the cap.
     pub over_record_cap: Counter,
 
+    /// Records dead-lettered at intake for the memory they would take parsed.
+    pub over_memory_bound: Counter,
+
     /// Rows `ClickHouse` took: the landed-rows counter dashboards read.
     pub rows_inserted: Counter,
 
@@ -248,6 +253,11 @@ impl Metrics {
             "External-topic records an autoparse format took and loaded as its fields, by format",
             &["format"],
             "transform",
+        );
+
+        let _ = manager.gauge(
+            names::KAFKA_FETCH_MAX_BYTES,
+            "The most bytes one Kafka fetch asks for, smaller after a run that did not stop cleanly",
         );
 
         Self {
@@ -405,6 +415,11 @@ impl Metrics {
                 "Messages dead-lettered for holding more records than one message may",
             ),
 
+            over_memory_bound: manager.counter(
+                names::OVER_MEMORY_BOUND_TOTAL,
+                "Records dead-lettered for the memory they would take parsed",
+            ),
+
             duplicate_header: manager.counter(
                 names::DUPLICATE_HEADER_TOTAL,
                 "Records dead-lettered for carrying the _org_id or _source key more than once",
@@ -420,6 +435,11 @@ impl Metrics {
     /// Record a message dead-lettered for holding too many records.
     pub fn record_over_record_cap(&self) {
         self.over_record_cap.increment(1);
+    }
+
+    /// Record a record dead-lettered for the memory it would take parsed.
+    pub fn record_over_memory_bound(&self) {
+        self.over_memory_bound.increment(1);
     }
 
     /// Record batched arrays split into one record per element.
@@ -549,14 +569,15 @@ impl Metrics {
             .validation_failure(ValidationFailureReason::OutOfRange);
     }
 
-    /// Record a row DLQ'd because ClickHouse rejected it deterministically and
-    /// retrying it would hold the partition forever.
-    pub fn record_permanent_reject(&self, table: &str) {
+    /// Record `rows` DLQ'd because ClickHouse rejected them for good. `code` is
+    /// the server's, or `none` where the loader could not encode the row.
+    pub fn record_permanent_rejects(&self, table: &str, code: &str, rows: u64) {
         metrics::counter!(
             names::PERMANENT_REJECT_TOTAL,
-            "table" => table.to_string()
+            "table" => table.to_string(),
+            "code" => code.to_string()
         )
-        .increment(1);
+        .increment(rows);
     }
 
     /// Record `n` messages re-routed to the default table because `ClickHouse`

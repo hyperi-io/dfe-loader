@@ -24,8 +24,7 @@ pub struct PayloadConfig {
     ///
     /// - `"json_primary"` (default): Schema-guided SIMD extraction + zero-copy `_json` splice.
     ///   Only schema-matching columns are extracted; everything else is captured via `_json`.
-    ///   Requires schema resolution before per-column extraction works; messages arriving
-    ///   before schema is resolved fall back to the legacy path.
+    ///   A record that arrives before its table's schema is read waits for it.
     ///
     /// - `"legacy_flatten"`: Existing full-flatten + transform path. All fields are promoted
     ///   to the top level; `_json` is injected as a UTF-8 string copy of the raw payload.
@@ -767,6 +766,8 @@ impl DlqConfig {
             file: FileDlqConfig {
                 enabled: self.file_enabled,
                 path: self.file_path.clone().into(),
+                // Dead letters hold customer records.
+                write: scalo::io::FileWriteOptions::default().private_by_default(),
                 ..FileDlqConfig::default()
             },
             kafka,
@@ -904,7 +905,8 @@ impl Default for BufferConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct MemoryConfig {
-    /// Maximum memory for buffers in bytes. 0 = auto-detect (67% of available)
+    /// Maximum memory for buffers in bytes. 0 = auto-detect: 85% of the
+    /// container's limit, or of the host's memory where there is none.
     pub limit_bytes: usize,
     /// Pressure threshold (0.0-1.0) - pause consumption above this
     pub pressure_threshold: f64,
@@ -1103,8 +1105,8 @@ impl Default for MetadataConfig {
 
             // Tags handling defaults
             tags_fields: vec![
-                "tags".to_string(),
                 "_tags".to_string(),
+                "tags".to_string(),
                 "meta".to_string(),
                 "metadata.tags".to_string(),
             ],
@@ -1141,7 +1143,7 @@ impl Default for MetadataConfig {
 
 /// Scaling pressure configuration for KEDA autoscaling.
 ///
-/// Produces a 0-100 composite metric (`loader_scaling_pressure`) based on
+/// Produces a 0-100 composite metric (`dfe_loader_scaling_pressure`) based on
 /// weighted application signals with two hard gates (circuit breaker, memory).
 ///
 /// Override weights at runtime via env vars:
@@ -1164,8 +1166,13 @@ pub struct ScalingConfig {
     pub weight_errors: f64,
     // Component saturation points
     pub saturation_kafka_lag: f64,
+    /// Rows buffered at once that count in full: the most since the last flush tick.
     pub saturation_buffer_depth: f64,
+    /// Seconds the last insert took that count in full. It reads 0 after a minute
+    /// and `buffer.flush_age_secs` with no insert.
     pub saturation_insert_latency: f64,
+    /// Failed inserts that count in full, over the last minute and
+    /// `buffer.flush_age_secs`.
     pub saturation_errors: f64,
 }
 
@@ -1270,18 +1277,17 @@ pub struct SchemaConfig {
     /// fetches each table once.
     pub pre_warm_retry_secs: u64,
     /// Max messages buffered per table while waiting for schema resolution.
-    /// A table at this cap stops intake until its schema resolves: on Kafka by
-    /// pausing the assigned partitions, which needs `self_regulation.enabled`.
-    /// With self-regulation off, Kafka takes the cap once the table's first
-    /// schema fetch answers, and past it messages route to DLQ with a security
-    /// event.
+    /// A table at this cap stops intake until its schema resolves: Kafka pauses
+    /// its assigned partitions, and a gRPC sender waits for its answer.
     pub pending_max_per_table: usize,
     /// Max messages buffered across all tables. At this cap intake stops until
-    /// the buffer drains, except on Kafka with `self_regulation.enabled` off,
-    /// where the oldest entry across tables is evicted to the DLQ.
+    /// the buffer drains.
     pub pending_max_total: usize,
-    /// Max age of a pending message before it is routed to DLQ. On gRPC with
-    /// no working DLQ, messages keep waiting for their schema instead.
+    /// Max age of a pending message before it is routed to DLQ, counted while
+    /// `ClickHouse` answers for its table. A message whose table can't be read
+    /// waits, and a full buffer stops intake. On gRPC with
+    /// `grpc.acknowledgements.enabled` its sender is answered to retry instead.
+    /// Where nothing re-delivers it and no DLQ works, it keeps waiting.
     pub pending_max_age_secs: u64,
 }
 
@@ -1363,7 +1369,7 @@ pub struct FieldMappingConfig {
     /// - copy: source field retained, value cloned to destination
     pub default_action: String,
 
-    /// Built-in mapping preset: "ecs", "cim", "beats", or "none"
+    /// Built-in mapping preset: "ecs", "ocsf", "cim", "beats", or "none"
     pub builtin: String,
 
     /// External remap file paths (CSV/YAML/JSON, loaded in order)

@@ -7,6 +7,7 @@
 //! The legacy direct-rdkafka consumer has been removed — all Kafka
 //! interaction goes through the transport abstraction.
 
+mod fetch;
 pub mod transport;
 
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use scalo::transport::KafkaToken;
 
 use crate::buffer::KafkaOffset;
 
+pub use fetch::Fetch;
 pub use transport::{TransportAdapter, TransportBackend};
 
 /// Kafka message with metadata

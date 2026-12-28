@@ -95,9 +95,6 @@ flowchart TB
   class yaml,clickhouse store
   class engine control
   class loader load
-  class yaml,clickhouse store
-  class engine control
-  class loader load
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
   classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A

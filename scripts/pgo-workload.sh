@@ -320,7 +320,6 @@ clickhouse:
   username: "default"
   password: ""
   protocol: "http"
-  tables: []
 
 routing:
   table_fields:

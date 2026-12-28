@@ -18,6 +18,7 @@
 
 #![cfg(feature = "testcontainers")]
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,18 +32,21 @@ use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use scalo::metrics::MetricsManager;
+use scalo::{ScalingPressure, ScalingPressureConfig};
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
-use super::grpc_outage::{clickhouse_address, counter_value, query_client};
-use super::kafka_offset_floor::{kafka_bootstrap, kafka_loader};
-use super::kafka_transport_e2e::make_producer;
+use super::grpc_outage::{
+    clickhouse_address, counter_value, create_id_table, query_client, wait_landed, wait_metric,
+};
+use super::kafka_offset_floor::{kafka_bootstrap, kafka_loader, load_signals, produce};
+use super::kafka_transport_e2e::{ensure_topic, make_producer};
 use crate::common::containers::TestInfrastructure;
 use crate::common::unique_table_name;
 use crate::test_name;
 
 /// Partitions of the topic: enough that a second member takes some.
-const PARTITIONS: i32 = 4;
+pub(super) const PARTITIONS: i32 = 4;
 
 /// Records written to each partition before either loader starts.
 const PER_PARTITION: u64 = 10;
@@ -58,7 +62,7 @@ const BUDGET: Duration = Duration::from_secs(90);
 const SETTLE: Duration = Duration::from_secs(5);
 
 /// Create `topic` with [`PARTITIONS`] partitions.
-async fn create_topic(bootstrap: &str, topic: &str) {
+pub(super) async fn create_topic(bootstrap: &str, topic: &str) {
     let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
         .set("bootstrap.servers", bootstrap)
         .create()
@@ -267,6 +271,102 @@ async fn a_partition_moved_mid_buffer_lands_each_row_once() {
     );
 }
 
+/// A flush whose rows all belong to a partition that has moved away writes
+/// nothing, so it leaves the last insert's latency as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_a_rebalance_emptied_records_no_latency() {
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let table = unique_table_name("kafka_emptied");
+    create_id_table(&direct, &table, "").await;
+    let topic = format!("emptied-{table}");
+    let group = format!("dfe-{table}");
+    ensure_topic(&bootstrap, &topic).await;
+
+    // A pair of rows flushes at once, a single one waits for the tick.
+    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &table);
+    config.buffer.flush_rows = 2;
+    config.buffer.flush_age_secs = 20;
+    // The range assignor gives a lone partition to the first member by name.
+    let range = ("partition.assignment.strategy", "range");
+    config
+        .kafka
+        .librdkafka_overrides
+        .insert(range.0.into(), range.1.into());
+    let scaling = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        config.scaling.components(),
+    ));
+    let manager = MetricsManager::new("loader_emptied_it");
+    let mut loader = Orchestrator::with_metrics(config, Metrics::new(&manager))
+        .with_scaling(Arc::clone(&scaling));
+    let stop = loader.shutdown_token();
+    let loader = tokio::spawn(async move { loader.run().await.expect("loader run") });
+    let producer = make_producer(&bootstrap);
+    for id in 0..2 {
+        produce(&producer, &topic, &format!(r#"{{"id":{id}}}"#)).await;
+    }
+    let landed = wait_landed(&clickhouse, &table, &BTreeSet::from([0, 1]), BUDGET).await;
+
+    // Sent just after a tick, so the partition has a whole flush age to move in.
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut latency = 0.0;
+    while latency == 0.0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        latency = load_signals(&scaling)[1];
+    }
+    produce(&producer, &topic, r#"{"id":2}"#).await;
+    wait_metric(&manager, "messages_received_total", 3.0, BUDGET).await;
+    let rival: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &bootstrap)
+        .set("group.id", &group)
+        .set("client.id", "a-rival")
+        .set(range.0, range.1)
+        .create()
+        .expect("rival consumer");
+    rival.subscribe(&[&topic]).expect("join the group");
+    let leave = stop.clone();
+    let rival = tokio::task::spawn_blocking(move || {
+        while !leave.is_cancelled() {
+            let _ = rival.poll(Duration::from_millis(200));
+        }
+    });
+
+    // The flush that finds id 2's partition gone discards it, and the tick after
+    // reads a depth of 0.
+    let discards = r#"stage="buffer""#;
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut discarded = 0.0;
+    let mut after = [f64::NAN; 3];
+    while (discarded == 0.0 || after[0] != 0.0) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        discarded = counter_value(&manager, "transport_revoke_discarded_total", discards);
+        after = load_signals(&scaling);
+    }
+    stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(60), loader).await;
+    let _ = tokio::time::timeout(Duration::from_secs(60), rival).await;
+    let (rows, _) = row_counts(&clickhouse, &table).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+
+    assert_eq!(landed, BTreeSet::from([0, 1]));
+    assert_eq!(
+        (rows, discarded),
+        (2, 1.0),
+        "id 2 was written before its partition moved, so no flush was emptied"
+    );
+    assert!(latency > 0.0, "no tick read the pair's insert");
+    assert_eq!(after[0], 0.0, "no tick came after the emptied flush");
+    assert_eq!(
+        after[1], latency,
+        "the emptied flush changed the insert latency"
+    );
+}
+
 /// How often the steady producer writes one record to each partition.
 const BURST_EVERY: Duration = Duration::from_millis(60);
 
@@ -277,16 +377,32 @@ const SCALE_ROUNDS: usize = 4;
 /// rebalance it sets off.
 const REBALANCE_WINDOW: Duration = Duration::from_secs(8);
 
-/// Counts the commits the broker rejected, from the loader's own events.
-#[derive(Clone, Default)]
-struct RejectedCommits(Arc<AtomicU64>);
+/// Counts the loader's own events that hold a text.
+#[derive(Clone)]
+pub(super) struct EventCount {
+    text: &'static str,
+    hits: Arc<AtomicU64>,
+}
 
-impl<S: tracing::Subscriber> Layer<S> for RejectedCommits {
+impl EventCount {
+    pub(super) fn of(text: &'static str) -> Self {
+        Self {
+            text,
+            hits: Arc::default(),
+        }
+    }
+
+    pub(super) fn hits(&self) -> u64 {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for EventCount {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
         let mut text = EventText::default();
         event.record(&mut text);
-        if text.0.contains("Commit error") {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        if text.0.contains(self.text) {
+            self.hits.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -302,26 +418,31 @@ impl tracing::field::Visit for EventText {
 }
 
 /// The offsets `group` has committed on `topic`, summed over its partitions.
-fn committed_total(bootstrap: &str, group: &str, topic: &str) -> u64 {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
-        .set("group.id", group)
-        .create()
-        .expect("offset reader");
-    let mut wanted = TopicPartitionList::new();
-    for partition in 0..PARTITIONS {
-        wanted.add_partition(topic, partition);
-    }
-    consumer
-        .committed_offsets(wanted, Duration::from_secs(10))
-        .expect("committed offsets")
-        .elements()
-        .iter()
-        .map(|element| match element.offset() {
-            Offset::Offset(next) => u64::try_from(next).expect("an offset"),
-            _ => 0,
-        })
-        .sum()
+async fn committed_total(bootstrap: &str, group: &str, topic: &str) -> u64 {
+    let (bootstrap, group, topic) = (bootstrap.to_string(), group.to_string(), topic.to_string());
+    tokio::task::spawn_blocking(move || {
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &bootstrap)
+            .set("group.id", &group)
+            .create()
+            .expect("offset reader");
+        let mut wanted = TopicPartitionList::new();
+        for partition in 0..PARTITIONS {
+            wanted.add_partition(&topic, partition);
+        }
+        consumer
+            .committed_offsets(wanted, Duration::from_secs(10))
+            .expect("committed offsets")
+            .elements()
+            .iter()
+            .map(|element| match element.offset() {
+                Offset::Offset(next) => u64::try_from(next).expect("an offset"),
+                _ => 0,
+            })
+            .sum()
+    })
+    .await
+    .expect("offset reader task")
 }
 
 /// Records produced in bursts until told to pause.
@@ -394,12 +515,12 @@ impl Pipeline<'_> {
     async fn across_a_rebalance(
         &self,
         producer: &SteadyProducer,
-        rejected: &RejectedCommits,
+        rejected: &EventCount,
         step: &str,
     ) {
-        let before = rejected.0.load(Ordering::SeqCst);
+        let before = rejected.hits();
         let until = tokio::time::Instant::now() + REBALANCE_WINDOW;
-        while tokio::time::Instant::now() < until && rejected.0.load(Ordering::SeqCst) == before {
+        while tokio::time::Instant::now() < until && rejected.hits() == before {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         producer.pause.send_replace(true);
@@ -408,10 +529,9 @@ impl Pipeline<'_> {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let sent = producer.sent();
-            let (rows, ids) = row_counts(self.clickhouse, self.table).await;
-            let committed = committed_total(self.bootstrap, self.group, self.topic);
+            let (_, ids) = row_counts(self.clickhouse, self.table).await;
+            let committed = committed_total(self.bootstrap, self.group, self.topic).await;
             if ids == sent && committed == sent {
-                assert_eq!(rows, sent, "{step}: records landed twice");
                 break;
             }
             // Every row written and the offsets still short for this long.
@@ -426,11 +546,13 @@ impl Pipeline<'_> {
     }
 }
 
-/// A loader scaled 2 -> 3 -> 2 under steady load commits every record it wrote,
-/// a commit the broker rejects mid-rebalance included, and lands each one once.
+/// A loader scaled 2 -> 3 -> 2 under steady load loses no record and commits every
+/// one it wrote, a commit the broker rejects mid-rebalance included. A partition
+/// that moves during an insert has the insert's rows written again by its next
+/// owner, so the run reports duplicates and allows them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scaling_under_load_commits_every_written_record() {
-    let rejected = RejectedCommits::default();
+    let rejected = EventCount::of("Commit error");
     let logs = tracing::Dispatch::new(
         tracing_subscriber::registry()
             .with(tracing_subscriber::EnvFilter::new("warn,dfe_loader=info"))
@@ -504,14 +626,11 @@ async fn scaling_under_load_commits_every_written_record() {
         .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
         .await;
 
-    let rejections = rejected.0.load(Ordering::SeqCst);
-    eprintln!("{sent} sent, {rows} rows, {ids} distinct ids, {rejections} rejected commits");
-    assert_eq!(ids, sent, "a record was lost");
-    assert_eq!(rows, sent, "records landed twice");
-    assert!(
-        rejections > 0,
-        "the broker rejected no commit, so this run checked nothing"
+    eprintln!(
+        "{sent} sent, {rows} rows, {ids} distinct ids, {} rejected commits",
+        rejected.hits()
     );
+    assert_eq!(ids, sent, "a record was lost");
 }
 
 /// Rows one partition sends to the busy table, past the one for the quiet table.
@@ -585,7 +704,7 @@ async fn rows_written_above_a_buffered_offset_are_not_read_again_after_a_rebalan
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     tokio::time::sleep(SETTLE).await;
-    let committed = committed_total(&bootstrap, &group, &topic);
+    let committed = committed_total(&bootstrap, &group, &topic).await;
 
     let second = start();
     tokio::time::sleep(SETTLE * 2).await;

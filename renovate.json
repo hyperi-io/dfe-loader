@@ -1,9 +1,9 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Extends the org preset (github>hyperi-io/renovate-config) like every other DFE consumer. Local-only: ignoreDeps (clickhouse pinned to the fork via [patch.crates-io]; cel moves only with scalo, on scalo's range, so cargo builds one cel), commitMessageAction lowercase (hyperi-ci commit-lint requires the description to start lowercase; renovate's default 'Update' fails it), and a ClickHouse server ceiling at the deployed version.",
+  "description": "Extends the org preset (github>hyperi-io/renovate-config) like every other DFE consumer. Local-only: ignoreDeps (cel moves only with scalo, on scalo's range, so cargo builds one cel), commitMessageAction lowercase (hyperi-ci commit-lint requires the description to start lowercase; renovate's default 'Update' fails it), and a ClickHouse server ceiling at the deployed version.",
   "extends": ["github>hyperi-io/renovate-config"],
   "commitMessageAction": "update",
-  "ignoreDeps": ["clickhouse", "cel"],
+  "ignoreDeps": ["cel"],
   "packageRules": [
     {
       "description": "ClickHouse server stays on the 26.8 LTS line that dfe-infra deploys (versions.yaml services.clickhouse-version). The test container, the dev compose and the PGO workload all pin it, so a later line would test and profile a server production does not run. Move the ceiling in step with dfe-infra.",

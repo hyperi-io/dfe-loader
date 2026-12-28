@@ -80,6 +80,14 @@ fn test_dlq_file_backend_write() {
         dlq.flush().await.expect("DLQ flush");
     });
 
+    #[cfg(unix)]
+    for (path, want) in [("loader", 0o700), ("loader/dlq.ndjson", 0o600)] {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::metadata(dir.path().join(path)).expect("stat");
+        let mode = file.permissions().mode() & 0o777;
+        assert_eq!(mode, want, "{path} is {mode:o}");
+    }
+
     // Verify NDJSON file was created
     let content =
         std::fs::read_to_string(dir.path().join("loader/dlq.ndjson")).expect("read DLQ file");

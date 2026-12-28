@@ -58,14 +58,16 @@ const DEFAULT_ORG_ID_FIELD: &str = "_org_id";
 
 /// What the tenant policy replaced in one record.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TenantReplaced {
+pub struct TenantReplaced<'a> {
+    /// The external topic with the policy, as the config names it.
+    pub topic: &'a str,
     /// The record's `_org_id` was absent or outside the topic's allow-list.
     pub org_id: bool,
     /// The record's `_source` was absent or outside the topic's allow-list.
     pub source: bool,
 }
 
-impl TenantReplaced {
+impl TenantReplaced<'_> {
     /// Whether the policy changed anything.
     pub fn any(self) -> bool {
         self.org_id || self.source
@@ -236,14 +238,29 @@ impl Router {
     /// is absent or outside the topic's allow-list is replaced with the
     /// source's own value. The record is never rejected. Any other topic is
     /// untouched.
+    ///
+    /// A dead letter read back from a pinned topic is held to the policy of the
+    /// topic it names as its source.
     #[inline]
-    pub fn enforce_external_tenant(&self, topic: &str, value: &mut Value) -> TenantReplaced {
-        let Some(policy) = self.external.get(topic) else {
+    pub fn enforce_external_tenant(&self, topic: &str, value: &mut Value) -> TenantReplaced<'_> {
+        if self.external.is_empty() {
+            return TenantReplaced::default();
+        }
+        let dead_letter = self.pinned.contains_key(topic);
+        let origin = if dead_letter {
+            value.pointer("/source/topic").and_then(Value::as_str)
+        } else {
+            Some(topic)
+        };
+        let Some(policy) = origin.and_then(|topic| self.external.get(topic)) else {
             return TenantReplaced::default();
         };
 
         let org_field = self.org_id_field.as_deref().unwrap_or(DEFAULT_ORG_ID_FIELD);
-        let mut replaced = TenantReplaced::default();
+        let mut replaced = TenantReplaced {
+            topic: &policy.topic,
+            ..TenantReplaced::default()
+        };
 
         if needs_replacing(get_value_path(value, org_field), true, |org| {
             org == policy.org_id || policy.allowed_org_ids.iter().any(|a| a == org)
@@ -252,7 +269,9 @@ impl Router {
             replaced.org_id = true;
         }
 
-        for path in &self.source_paths {
+        // A dead letter's other fields are its app's own, the topic it names among them.
+        let paths = self.source_paths.iter();
+        for path in paths.filter(|path| !dead_letter || *path == SOURCE_FIELD) {
             let required = path == SOURCE_FIELD;
             if needs_replacing(get_value_path(value, path), required, |source| {
                 source == policy.source || policy.allowed_sources.iter().any(|a| a == source)
@@ -265,24 +284,12 @@ impl Router {
         replaced
     }
 
-    /// Route a parsed record to its `db.table`.
-    #[inline]
-    pub fn route_value(&self, value: &Value) -> RouteResult {
-        self.route_value_traced(value).0
-    }
-
-    /// Route an already-parsed JSON Value and report how the table was chosen.
+    /// Route an already-parsed JSON Value and report how the table was chosen,
+    /// letting a source's own topic name the table when the record does not.
     ///
     /// The default-table fallback is otherwise silent, so a source whose records
-    /// stopped carrying the routing field reads as landing traffic (#159).
-    #[inline]
-    pub fn route_value_traced(&self, value: &Value) -> (RouteResult, TableChoice) {
-        // An empty topic strips no suffix, so it never names a source.
-        self.route_value_on_topic(value, "")
-    }
-
-    /// Route an already-parsed JSON Value, letting a source's own topic name the
-    /// table when the record does not.
+    /// stopped carrying the routing field reads as landing traffic (#159). An
+    /// empty `topic` never names a source.
     ///
     /// A transform emits ECS, which carries no DFE routing field, so on
     /// `{source}_load` the topic name is the only thing that names the source
@@ -521,7 +528,9 @@ mod tests {
 
     /// The route the pipeline takes for a record: parse it, then route the value.
     fn route(router: &Router, payload: &[u8]) -> RouteResult {
-        router.route_value(&serde_json::from_slice(payload).unwrap())
+        router
+            .route_value_on_topic(&serde_json::from_slice(payload).unwrap(), "")
+            .0
     }
 
     fn test_config() -> RoutingConfig {
@@ -633,7 +642,7 @@ mod tests {
         );
         let value: Value = serde_json::from_slice(sender).unwrap();
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("dfe.events_auth".to_string())
         );
 
@@ -677,7 +686,11 @@ mod tests {
         ] {
             let value: Value = serde_json::from_slice(payload).unwrap();
             let expected = RouteResult::Table("shared_default.auth".to_string());
-            assert_eq!(router.route_value(&value), expected, "{value}");
+            assert_eq!(
+                router.route_value_on_topic(&value, "").0,
+                expected,
+                "{value}"
+            );
         }
     }
 
@@ -691,7 +704,7 @@ mod tests {
         });
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("acme.login".to_string())
         );
     }
@@ -706,7 +719,7 @@ mod tests {
         });
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("acme.events_auth".to_string())
         );
     }
@@ -721,7 +734,7 @@ mod tests {
         });
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("tenant1.events_api".to_string())
         );
     }
@@ -732,7 +745,7 @@ mod tests {
         let value = serde_json::json!({"user_id": 123});
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("dfe.main".to_string())
         );
     }
@@ -921,7 +934,7 @@ mod tests {
 
     #[test]
     fn a_blank_source_routes_to_the_default_table_not_the_dlq() {
-        // The DLQ is on by default, which is what an empty table name used to reach.
+        // The DLQ is on by default, so an empty table name would reach it.
         let router = Router::default();
 
         for payload in [
@@ -960,7 +973,7 @@ mod tests {
         let value = serde_json::json!({"event_category": "", "tags": {"event_category": "api"}});
 
         assert_eq!(
-            router.route_value(&value),
+            router.route_value_on_topic(&value, "").0,
             RouteResult::Table("dfe.events_api".to_string())
         );
     }
@@ -973,7 +986,7 @@ mod tests {
 
         let named = serde_json::json!({"_org_id": "acme", "event_category": "login"});
         assert_eq!(
-            router.route_value_traced(&named),
+            router.route_value_on_topic(&named, ""),
             (
                 RouteResult::Table("acme.login".to_string()),
                 TableChoice::Named
@@ -983,27 +996,12 @@ mod tests {
         // The elastic case: the transform emitted no routing field at all.
         let unnamed = serde_json::json!({"_org_id": "acme", "message": "no source here"});
         assert_eq!(
-            router.route_value_traced(&unnamed),
+            router.route_value_on_topic(&unnamed, ""),
             (
                 RouteResult::Table("acme.main".to_string()),
                 TableChoice::DefaultFallback
             )
         );
-    }
-
-    #[test]
-    fn traced_route_matches_route_value() {
-        let router = Router::new(&test_config());
-        for payload in [
-            serde_json::json!({"_org_id": "acme", "event_category": "auth"}),
-            serde_json::json!({"tags": {"event_category": "login"}}),
-            serde_json::json!({"message": "nothing routable"}),
-        ] {
-            assert_eq!(
-                router.route_value_traced(&payload).0,
-                router.route_value(&payload)
-            );
-        }
     }
 
     #[test]
@@ -1170,7 +1168,9 @@ mod tests {
             );
         }
         assert_eq!(
-            router.route_value_traced(&json!({"_source": "auth"})).1,
+            router
+                .route_value_on_topic(&json!({"_source": "auth"}), "")
+                .1,
             TableChoice::Named,
             "a route with no topic is never pinned"
         );
@@ -1312,7 +1312,7 @@ mod tests {
         ];
         for (name, table, choice) in cases {
             assert_eq!(
-                router.route_value_traced(&json!({ "_source": name })),
+                router.route_value_on_topic(&json!({ "_source": name }), ""),
                 (RouteResult::Table(format!("dfe.{table}")), choice),
                 "{name:?}"
             );

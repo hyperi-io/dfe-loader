@@ -24,7 +24,7 @@ use crate::clickhouse::error::cut_text;
 use crate::column_meta::ColumnMetaCache;
 use crate::config::{CaptureMode, Config};
 use crate::metrics::names;
-use crate::payload::{LeadingBytes, opens_json_document};
+use crate::payload::parse_payload;
 use crate::routing::{RouteResult, Router, TableChoice, TenantReplaced};
 use crate::transform::extractor::{NO_COLUMN_MATCHED, PlanSnapshot};
 use crate::transform::{
@@ -80,18 +80,17 @@ fn log_header_pass_skipped(table: &str, reason: &str) {
     }
 }
 
-/// Count the tenant fields the external-topic policy replaced on `topic`.
+/// Count the tenant fields the external-topic policy replaced.
 ///
-/// `topic` is a label because only a topic listed under
-/// `routing.external_topics` reaches here, so the label set is the config's.
-fn count_external_replaced(topic: &str, replaced: TenantReplaced) {
+/// The topic is the policy's, as the config lists it, so the label set is the
+/// config's.
+fn count_external_replaced(replaced: TenantReplaced<'_>) {
+    let topic = || replaced.topic.to_string();
     if replaced.org_id {
-        metrics::counter!(names::EXTERNAL_ORG_ID_REPLACED_TOTAL, "topic" => topic.to_string())
-            .increment(1);
+        metrics::counter!(names::EXTERNAL_ORG_ID_REPLACED_TOTAL, "topic" => topic()).increment(1);
     }
     if replaced.source {
-        metrics::counter!(names::EXTERNAL_SOURCE_REPLACED_TOTAL, "topic" => topic.to_string())
-            .increment(1);
+        metrics::counter!(names::EXTERNAL_SOURCE_REPLACED_TOTAL, "topic" => topic()).increment(1);
     }
 }
 
@@ -195,16 +194,6 @@ fn capture_fills_row(schema: &TableSchema, mode: CaptureMode, raw_output: &str) 
     }
 }
 
-/// Refuse `payload` as not JSON, naming its leading bytes.
-#[cold]
-#[inline(never)]
-fn not_json(payload: &[u8]) -> crate::Error {
-    scalo::logger::security::input_validation_failure("format_check", "payload is not JSON", None);
-    crate::Error::NotJson {
-        leading: LeadingBytes::of(payload),
-    }
-}
-
 impl MessageProcessor<'_> {
     /// Process a single Kafka message through the full pipeline.
     ///
@@ -231,52 +220,40 @@ impl MessageProcessor<'_> {
             );
         }
 
-        // Step 1: Refuse anything that is not JSON before the parser sees it
-        if !opens_json_document(&msg.payload) {
-            return Err(not_json(&msg.payload));
-        }
-
-        // Step 2: Parse payload to JSON Value
-        let mut value: Value = sonic_rs::from_slice(&msg.payload).map_err(|e| {
-            scalo::logger::security::input_validation_failure(
-                "json_parse",
-                "invalid JSON payload",
-                None,
-            );
+        let mut value = parse_payload(&msg.payload).map_err(|e| {
             // A batch the fan-out could not split reads as trailing
             // characters, so the shape is named instead (#184).
-            if crate::payload::has_ndjson_boundary(&msg.payload) {
-                return crate::Error::Json(
-                    "payload holds more than one JSON record and did not split into whole records"
+            if matches!(e, crate::Error::Json { .. })
+                && crate::payload::has_ndjson_boundary(&msg.payload)
+            {
+                return crate::Error::Refused {
+                    check: "json_parse",
+                    reason: "payload holds more than one JSON record and did not split into whole \
+                             records"
                         .into(),
-                );
+                };
             }
-            crate::Error::Json(format!("JSON parse error: {e}"))
+            e
         })?;
 
         // An array the fan-out left alone is not a batch of records, and the
         // capture would hand it to a per-row JSON column, so it is named here
         // rather than coming back as an encode error on an empty column (#128).
         if value.is_array() {
-            scalo::logger::security::input_validation_failure(
-                "payload_shape",
-                "top-level JSON array, expected one record object",
-                None,
-            );
-            return Err(crate::Error::Json(
-                "payload is a JSON array, not a record object".into(),
-            ));
+            return Err(crate::Error::Refused {
+                check: "payload_shape",
+                reason: "payload is a JSON array, not a record object".into(),
+            });
         }
 
-        // An external pipeline writes this topic with no receiver in front, so
-        // the record is held to its source's own tenant and source before
-        // anything reads them to route or fill a column.
+        // A topic with no receiver in front, or a dead letter from one, takes its
+        // source's tenant before anything reads the record's to route.
         let replaced = self.router.enforce_external_tenant(&msg.topic, &mut value);
         if replaced.any() {
-            count_external_replaced(&msg.topic, replaced);
+            count_external_replaced(replaced);
         }
 
-        // Step 3: Route to table (db.table), falling back to the source the
+        // Route to table (db.table), falling back to the source the
         // topic names when the record carries no routing field (#184).
         let (result, choice) = self.router.route_value_on_topic(&value, &msg.topic);
         let routed = match result {
@@ -288,8 +265,10 @@ impl MessageProcessor<'_> {
             }
             RouteResult::Dlq(reason) => {
                 debug!(reason = %reason, "Routing to DLQ");
-                scalo::logger::security::input_validation_failure("routing", &reason, None);
-                return Err(crate::Error::Json(format!("DLQ: {reason}")));
+                return Err(crate::Error::Refused {
+                    check: "routing",
+                    reason: format!("no table to route to: {reason}"),
+                });
             }
         };
 
@@ -308,7 +287,16 @@ impl MessageProcessor<'_> {
             (routed, None)
         };
 
-        // Step 4: Build the promoted field map.
+        // Only a processed record reaches the batch's count of the records a
+        // topic routed, so one that fails below is counted here.
+        let count_failed = || {
+            if choice == TableChoice::Topic {
+                let named = fell_back_from.as_ref().unwrap_or(&table);
+                log_routing_field_absent(&msg.topic, named, 1);
+            }
+        };
+
+        // Build the promoted field map.
         //
         // json_primary path: HeaderExtractor SIMD scan + zero-copy _json.
         // Legacy fallback: full flatten + Transformer path.
@@ -377,6 +365,7 @@ impl MessageProcessor<'_> {
                     && capture_fills_row(schema, capture_mode, raw_output))
             {
                 log_header_pass_skipped(&table, reason);
+                count_failed();
                 return Err(crate::Error::Transform(format!(
                     "header pass promoted no columns for {table}"
                 )));
@@ -433,11 +422,10 @@ impl MessageProcessor<'_> {
                 None
             };
 
-            let transform_result = self.transformer.transform_with_raw(
-                value,
-                org_id_owned.as_deref(),
-                source_owned.as_deref(),
-            )?;
+            let transform_result = self
+                .transformer
+                .transform_with_raw(value, org_id_owned.as_deref(), source_owned.as_deref())
+                .inspect_err(|_| count_failed())?;
             let mut d = transform_result.data;
 
             // Apply capture mode to legacy path
@@ -486,19 +474,19 @@ impl MessageProcessor<'_> {
             );
         }
 
-        // Step 5: Apply per-table field mapping (read-only cache lookup)
+        // Apply per-table field mapping (read-only cache lookup)
         if let Some(fm_cache) = self.field_mapping_cache
             && let Some(mapping) = fm_cache.get(&table)
         {
             mapping.apply(&mut data);
         }
 
-        // Step 6: Apply computed columns / CEL expressions (read-only)
+        // Apply computed columns / CEL expressions (read-only)
         if let Some(computed) = self.computed_column_cache.get(&table) {
             computed.evaluate(&mut data);
         }
 
-        // Step 7: Enrichment (GeoIP + reputation + risk, in-memory)
+        // Enrichment (GeoIP + reputation + risk, in-memory)
         let fields_before = data.len();
         self.enrichment.enrich(&mut data);
         if tracing::enabled!(tracing::Level::TRACE) {
@@ -523,6 +511,7 @@ impl MessageProcessor<'_> {
         debug!(table = %table, fields = data.len(), "Message processed");
         Ok(ProcessedMessage {
             table,
+            cost: crate::payload::cost::row_cost(&data),
             data,
             raw_payload,
             kafka_offset,
@@ -679,9 +668,7 @@ mod tests {
 
             use crate::buffer::BufferManager;
             use crate::pipeline::coordinator::BatchCoordinator;
-            use crate::pipeline::pending_schema::{
-                OnFull, PendingSchemaBuffer, PendingSchemaConfig,
-            };
+            use crate::pipeline::pending_schema::{PendingSchemaBuffer, PendingSchemaConfig};
 
             let guard = MemoryGuard::new(MemoryGuardConfig {
                 limit_bytes: 1_073_741_824,
@@ -696,7 +683,6 @@ mod tests {
                 max_per_table: 100,
                 max_total: 1000,
                 max_age: std::time::Duration::from_secs(30),
-                on_full: OnFull::DeadLetter,
             });
             let outcome = BatchCoordinator {
                 buffer_manager: &mut buffer_manager,
@@ -1204,6 +1190,19 @@ mod tests {
             harness.coordinate(results, &msgs);
         });
         assert_eq!(hits, 3, "three records in the batch, three counted");
+
+        // One that fails once it is routed never reaches the batch's count.
+        harness.schema_cache.insert(
+            "dfe.elastic".to_string(),
+            probe_schema("dfe.elastic", &[("absent", "")]),
+        );
+        let hits = counted("dfe_loader_routing_field_absent_total", || {
+            let msg = harness.make_msg_on("elastic_load", &payload);
+            let failed = harness.processor_json_primary().process(&msg);
+            assert!(failed.is_err(), "no column takes a field of the record");
+            harness.coordinate(vec![failed], &[msg]);
+        });
+        assert_eq!(hits, 1, "a failed record is counted once");
     }
 
     #[test]
@@ -1464,7 +1463,7 @@ mod tests {
         let raw_value = processed.data["_raw"]
             .as_str()
             .expect("_raw should be string");
-        // Payload bytes as UTF-8 string (unchanged)
+        // Payload bytes as UTF-8 string
         assert!(
             raw_value.contains("syslog") && raw_value.contains("original payload text"),
             "_raw should contain original JSON payload: {raw_value}"
@@ -1975,12 +1974,10 @@ mod tests {
         );
     }
 
-    /// Regression test for #36: a column with an `@renamed` directive must be
-    /// populated via the extractor path. The bug was that a schema cache miss
-    /// in json_primary mode silently fell through to the transformer (which
-    /// ignores `@renamed`), NULLing the renamed column. Now a miss buffers
-    /// (`SchemaPending`); once the schema is cached the extractor applies the
-    /// rename. This proves the previously-lost data is correct.
+    /// A column with an `@renamed` directive is populated by the extractor path
+    /// (#36). A schema cache miss in json_primary mode buffers
+    /// (`SchemaPending`), because the transformer ignores `@renamed` and would
+    /// NULL the column. Once the schema is cached the extractor renames it.
     #[test]
     fn json_primary_applies_renamed_after_schema_cached_36() {
         use rustc_hash::FxHashMap;
@@ -2197,7 +2194,7 @@ mod tests {
         let harness = TestHarness::new();
         assert!(
             harness.config.routing.dlq.enabled,
-            "the DLQ is on by default, which an empty table name used to reach"
+            "the DLQ is on by default, so an empty table name would reach it"
         );
         apply_resolution(&harness, "dfe.main", HEADER_COLUMNS);
 
@@ -2448,10 +2445,9 @@ mod tests {
         assert!(processed.raw_payload.is_none(), "raw_only splices no _json");
     }
 
-    /// Regression for #144: a header pass that promotes nothing must reject the
-    /// message. It used to fall through and land a row of type defaults — no
-    /// `_source`, no `_tags`, `_timestamp` at epoch zero — which reads as data
-    /// while carrying none.
+    /// A header pass that promotes nothing must reject the message (#144). A row
+    /// of type defaults has no `_source`, no `_tags` and a `_timestamp` at epoch
+    /// zero, which reads as data while carrying none.
     #[test]
     fn json_primary_rejects_a_message_whose_header_pass_promoted_nothing_144() {
         use crate::clickhouse::{ColumnInfo, ParsedType, TableSchema};
@@ -2695,8 +2691,8 @@ mod tests {
         // ALTER TABLE ... ADD COLUMN probe_promote_value String COMMENT '@source: ...'
         let added = &[("in_json", ""), ("probe_promote_value", PROBE_NEW_COMMENT)];
 
-        // Fetching the column set alone is what the refresh used to do: the
-        // column arrives, its directive does not, and the column lands empty.
+        // With the column set alone, the column arrives without its directive
+        // and lands empty.
         harness
             .schema_cache
             .insert(table.clone(), probe_schema(&table, added));
@@ -3240,6 +3236,57 @@ mod tests {
             assert_eq!(text("source_topic"), source_topic, "{entry}");
             assert_eq!(text("service"), entry["service"].as_str(), "{entry}");
             assert_eq!(row.data.get("attempts"), entry.get("attempts"), "{entry}");
+        }
+    }
+
+    /// A dead letter is held to the tenants of the topic its record came from,
+    /// whichever app wrote it, and keeps the rest of its entry.
+    #[test]
+    fn a_dead_letter_from_an_external_topic_keeps_only_an_allowed_org_id() {
+        let entry = |topic: &str, org: Option<&str>| {
+            let mut entry = json!({
+                "timestamp": 1_762_740_000_000_i64,
+                "service": "loader",
+                "reason": crate::payload::depth::too_deep_reason(),
+                "attempts": 0,
+                "source": {"topic": topic, "partition": 2, "offset": 42},
+                "_source": "ext",
+                "_raw": "{}"
+            });
+            if let Some(org) = org {
+                entry["_org_id"] = org.into();
+            }
+            entry
+        };
+        // (source topic, the tenant claimed, the tenant the row carries, replacements counted)
+        let cases = [
+            (EXTERNAL_TOPIC, Some("victim"), "acme", 1),
+            (EXTERNAL_TOPIC, None, "acme", 1),
+            (EXTERNAL_TOPIC, Some("partner"), "partner", 0),
+            (EXTERNAL_TOPIC, Some("acme"), "acme", 0),
+            ("other_land", Some("victim"), "victim", 0),
+        ];
+        for dlq_topic in ["dfe_loader_dlq", "dfe_transform_dlq"] {
+            let harness = TestHarness::with_config(config_with_external_topic());
+            // The first load caches the table.
+            load_dead_letter(&harness, dlq_topic, &entry("other_land", None));
+            for (topic, claimed, want, replaced) in cases {
+                let recorder = crate::metrics::counting::CountingRecorder::default();
+                let row = metrics::with_local_recorder(&recorder, || {
+                    load_dead_letter(&harness, dlq_topic, &entry(topic, claimed))
+                });
+                let text = |field: &str| row.data.get(field).and_then(serde_json::Value::as_str);
+                assert_eq!(row.table, "dfe.dlq");
+                assert_eq!(text("_org_id"), Some(want), "{topic} {claimed:?}");
+                assert_eq!(text("source_topic"), Some(topic), "{topic} {claimed:?}");
+                assert_eq!(text("service"), Some("loader"));
+                assert_eq!(
+                    recorder.labelled(ORG_REPLACED, "topic", EXTERNAL_TOPIC),
+                    replaced,
+                    "{topic} {claimed:?}"
+                );
+                assert_eq!(recorder.total(ORG_REPLACED), replaced);
+            }
         }
     }
 

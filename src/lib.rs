@@ -20,6 +20,7 @@ pub mod config;
 pub mod datetime;
 pub mod enrich;
 pub mod error;
+mod heap;
 pub mod kafka;
 pub mod metrics;
 pub mod payload;
@@ -54,7 +55,7 @@ pub mod bench_internals {
     pub struct Intake {
         /// The records, one message each.
         pub messages: Vec<KafkaMessage>,
-        /// Records taken out for nesting too deep or a repeated header key.
+        /// Records taken out before a parse.
         pub rejected: usize,
         /// Records the JSON-array and newline-separated messages expanded into.
         pub expanded: u64,
@@ -63,23 +64,34 @@ pub mod bench_internals {
     impl From<FanOut> for Intake {
         fn from(fan: FanOut) -> Self {
             Self {
-                rejected: fan.too_deep.len() + fan.duplicated.len() + fan.over_cap.len(),
+                rejected: fan.too_deep.len()
+                    + fan.too_costly.len()
+                    + fan.duplicated.len()
+                    + fan.over_cap.len(),
                 expanded: fan.array_records + fan.ndjson_records,
                 messages: fan.messages,
             }
         }
     }
 
-    /// The intake's split, depth guard and header-key check on a received batch.
+    /// What one record may take parsed in a pod with a 512 MiB limit.
+    const PARSE_BOUND: u64 = 152_000_000;
+
+    /// The first slice of a received batch through the intake's split, depth guard, memory
+    /// bound and header-key check, then the first slice of its records to parse.
     #[inline]
-    pub fn fan_out(batch: Vec<KafkaMessage>) -> Intake {
-        orchestrator::fan_out_batched_records(batch, usize::MAX).into()
+    pub fn fan_out(mut batch: Vec<KafkaMessage>) -> Intake {
+        let next = orchestrator::take_slice(&mut batch, PARSE_BOUND);
+        let mut fan =
+            orchestrator::fan_out_batched_records(next, usize::MAX, usize::MAX, PARSE_BOUND);
+        fan.messages = orchestrator::take_slice(&mut fan.messages, PARSE_BOUND);
+        fan.into()
     }
 
-    /// The intake's split alone, before the depth guard and the header-key check.
+    /// The intake's split alone, before the checks on each record.
     #[inline]
     pub fn split(batch: Vec<KafkaMessage>) -> Intake {
-        orchestrator::split_batched_records(batch, usize::MAX).into()
+        orchestrator::split_batched_records(batch, usize::MAX, usize::MAX).into()
     }
 
     /// The per-message stages as the event loop builds them: the router, the

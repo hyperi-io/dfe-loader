@@ -31,7 +31,7 @@ proptest! {
             "event_category": category,
         });
 
-        let result = router.route_value(&event);
+        let result = router.route_value_on_topic(&event, "").0;
 
         // Should always route to a table (shared schema default)
         prop_assert!(matches!(result, RouteResult::Table(_)));
@@ -64,7 +64,7 @@ proptest! {
             }
         });
 
-        let result = router.route_value(&event);
+        let result = router.route_value_on_topic(&event, "").0;
 
         // A name that is not an unquoted identifier routes to the default table.
         let identifier = nested_category.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');

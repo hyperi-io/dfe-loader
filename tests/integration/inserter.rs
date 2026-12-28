@@ -285,7 +285,6 @@ async fn test_inserter_batch_salvage() {
 
     // Create inserter with salvage enabled
     let config = InserterConfig {
-        enable_salvage: true,
         max_salvage_depth: 10,
         max_retries: 1,
         ..Default::default()
@@ -336,7 +335,6 @@ fn test_inserter_config_defaults() {
     assert_eq!(config.max_retries, 5);
     assert_eq!(config.base_retry_delay_ms, 100);
     assert_eq!(config.max_retry_delay_ms, 30_000);
-    assert!(config.enable_salvage);
     assert_eq!(config.max_salvage_depth, 20);
     assert_eq!(config.max_concurrent_inserts, 8);
 }

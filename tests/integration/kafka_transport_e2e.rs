@@ -196,7 +196,7 @@ async fn recv_until(
     let mut collected = Vec::with_capacity(want);
     while collected.len() < want && std::time::Instant::now() < deadline {
         match adapter
-            .recv(want.saturating_sub(collected.len()).max(1))
+            .recv(want.saturating_sub(collected.len()).max(1), u64::MAX)
             .await
         {
             Ok(batch) => collected.extend(batch.messages),
@@ -260,7 +260,7 @@ async fn test_kafka_transport_recv_empty() {
     let start = std::time::Instant::now();
     let deadline = start + Duration::from_secs(10);
     let messages = loop {
-        match adapter.recv(10).await {
+        match adapter.recv(10, u64::MAX).await {
             Ok(batch) => break batch.messages,
             Err(e) => {
                 assert!(
@@ -476,7 +476,7 @@ async fn test_kafka_transport_max_messages_limit() {
         // Retry rather than expect: a cold consumer can surface one transient
         // transport error before it settles, and the orchestrator this mimics
         // keeps polling too. What is under test is the cap, not first-poll luck.
-        let Ok(batch) = adapter.recv(3 - got.len()).await else {
+        let Ok(batch) = adapter.recv(3 - got.len(), u64::MAX).await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
@@ -500,7 +500,7 @@ async fn test_kafka_transport_max_messages_limit() {
     let mut remaining = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while remaining.len() < 7 && std::time::Instant::now() < deadline {
-        let batch = adapter.recv(100).await.expect("recv remaining");
+        let batch = adapter.recv(100, u64::MAX).await.expect("recv remaining");
         remaining.extend(batch.messages);
     }
     assert!(
@@ -540,7 +540,7 @@ async fn test_kafka_lag_is_reported_with_an_override_set() {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut lag = 0;
     while lag == 0 && std::time::Instant::now() < deadline {
-        adapter.recv(1).await.expect("recv");
+        adapter.recv(1, u64::MAX).await.expect("recv");
         lag = adapter.assigned_lag();
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -646,7 +646,8 @@ async fn test_kafka_invalid_brokers() {
         Ok(adapter) => {
             // Construction succeeded — recv should fail or return empty within
             // a reasonable window. We tolerate either, but it must NOT panic.
-            let result = tokio::time::timeout(Duration::from_secs(5), adapter.recv(1)).await;
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), adapter.recv(1, u64::MAX)).await;
             // Either the timeout fires (outer Err), or recv returns (Ok/Err) —
             // we just require a clean return without panic.
             drop(result);

@@ -9,7 +9,7 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Per-table row buffer management for `JSONEachRow` inserts.
+//! Per-table row buffer management.
 //!
 //! Each destination table (db.table) has its own row buffer to ensure
 //! schema uniformity per batch.
@@ -20,10 +20,11 @@
 //! Kafka message → Route to db.table
 //!              → Push Map<String, Value> to per-table buffer
 //!              → Flush when threshold reached
-//!              → Insert to ClickHouse via JSONEachRow HTTP
+//!              → Insert to ClickHouse
 //!              → Ack Kafka offsets on success
 //! ```
 
 pub mod manager;
 
 pub use manager::{BufferManager, BufferStats, FlushBatch, KafkaOffset, Purged};
+pub(crate) use manager::{lowest_offsets, lowest_per_partition};

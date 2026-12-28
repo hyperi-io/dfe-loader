@@ -5,12 +5,13 @@
 //!
 //! Orchestrates the Transport → Transform → Buffer → `ClickHouse` pipeline.
 //!
-//! Uses the scalo Transport abstraction for message sources (Kafka/Memory).
+//! Uses the scalo Transport abstraction for message sources (Kafka or gRPC).
 //! Processes messages in batches for efficiency.
 //!
-//! Accumulates rows as `Map<String, Value>` per table, then flushes via
-//! `JSONEachRow` HTTP inserts to `ClickHouse`.
+//! Accumulates rows as `Map<String, Value>` per table, then flushes them to
+//! `ClickHouse` through the [`Inserter`].
 
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,11 +26,11 @@ use rustc_hash::FxHashSet;
 use scalo::ScalingPressure;
 use scalo::SelfRegulationGovernor;
 use scalo::dlq::{Dlq, DlqEntry};
-use scalo::governor::{Pressure, PressureSource};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 use scalo::transport::ack::{EffectiveGuarantee, SinkConfirmation};
 use scalo::transport::kafka::PartitionLease;
 use scalo::transport::{DeadLetterReason, DeliveryStatus};
+use scalo::worker::engine::pre_route::{PreRouteOutcome, apply_filters, filters_from_config};
 
 use crate::Result;
 use crate::buffer::{BufferManager, FlushBatch, KafkaOffset, Purged};
@@ -40,7 +41,7 @@ use crate::clickhouse::{
 use crate::column_meta::{ColumnMetaCache, parse_directives};
 use crate::config::{Config, DlqLoadConfig, SharedConfig};
 use crate::kafka::transport::{PartitionRead, ReceivedBatch};
-use crate::kafka::{TransportAdapter, TransportBackend};
+use crate::kafka::{Fetch, TransportAdapter, TransportBackend};
 use crate::metrics::{Metrics, ServerState};
 use crate::routing::Router;
 use crate::transform::Transformer;
@@ -57,16 +58,12 @@ pub struct PipelineStats {
     pub errors: u64,
 }
 
-// EnrichmentPipeline moved to super::enrichment (enrichment.rs)
-// CaptureOverrides moved to super::capture (capture.rs)
-// TableResolutionResult moved to super::types (types.rs)
-
 use super::acks::AckLedger;
 use super::ahead::WrittenAhead;
 use super::capture::CaptureOverrides;
 use super::enrichment::EnrichmentPipeline;
 use super::leases::Leases;
-use super::pending_schema::{ExpireReason, OnFull, PendingSchemaBuffer, PendingSchemaConfig};
+use super::pending_schema::{ExpireReason, PendingSchemaBuffer, PendingSchemaConfig};
 use super::types::{SchemaResolution, TableResolutionResult};
 use super::unsettled::{DeadLetter, Held, Unsettled, purge_dead_letters};
 
@@ -95,12 +92,25 @@ pub struct Orchestrator {
     /// insert outcomes. Set when a whole flush cycle fails with zero successful
     /// inserts (sink unreachable); cleared the moment any insert succeeds.
     sink_circuit_open: bool,
+    /// When each failed insert of the last [`Self::signal_window`] failed, oldest
+    /// first.
+    recent_errors: VecDeque<tokio::time::Instant>,
+    /// When the last insert cycle ended, and the seconds it took.
+    last_insert: Option<(tokio::time::Instant, f64)>,
+    /// The most rows buffered at once since the last flush tick.
+    peak_buffered: usize,
     /// Batches a failed insert handed back, and dead letters the DLQ did not
     /// take. On a transport with no re-delivery intake stays paused while any
     /// are held, and on Kafka each keeps the commit below it until it lands.
     /// Never used while the transport holds its answers: the sender keeps that
     /// copy.
     unsettled: Unsettled,
+    /// Messages as they were received, waiting to be split into records. A
+    /// commit stops below each.
+    received: Vec<crate::kafka::KafkaMessage>,
+    /// Records not yet parsed, waiting for the rows ahead of them to leave
+    /// memory. A commit stops below each.
+    waiting: Vec<crate::kafka::KafkaMessage>,
     /// Dead letters not yet offered to the DLQ. The next flush hands them over
     /// before it commits, so no offset is committed past one.
     dead_letters: Vec<DeadLetter>,
@@ -125,6 +135,8 @@ pub struct Orchestrator {
     /// The DLQ topics the transport subscribed at startup. A reload never
     /// changes them, so a topic still read is still pinned and never re-dead-lettered.
     dlq_load: DlqLoadConfig,
+    /// The most bytes one dead-lettered part of a message holds.
+    part_bytes: usize,
 }
 
 /// A hold whose attempts are never further apart than the flush interval.
@@ -179,6 +191,7 @@ impl Orchestrator {
         Self {
             unsettled,
             dlq_load: config.dlq_load.clone(),
+            part_bytes: dlq_part_bytes(&config),
             config,
             shared_config: None,
             shutdown: CancellationToken::new(),
@@ -189,6 +202,11 @@ impl Orchestrator {
             governor: None,
             batch_engine: None,
             sink_circuit_open: false,
+            recent_errors: VecDeque::new(),
+            last_insert: None,
+            peak_buffered: 0,
+            received: Vec::new(),
+            waiting: Vec::new(),
             dead_letters: Vec::new(),
             dlq_placed: Vec::new(),
             ahead: WrittenAhead::default(),
@@ -244,8 +262,7 @@ impl Orchestrator {
     /// Set the self-regulation governor (default-on).
     ///
     /// When `Some`, its Kafka pause-partitions inbound gate is attached to the
-    /// receive transport in [`run`](Self::run). `None` disables self-regulation
-    /// (byte-identical to the pre-governor data path).
+    /// receive transport in [`run`](Self::run). `None` disables self-regulation.
     #[must_use]
     pub fn with_governor(mut self, governor: Option<SelfRegulationGovernor>) -> Self {
         self.governor = governor;
@@ -315,11 +332,17 @@ impl Orchestrator {
     ///
     /// A broker that is not up yet must not end the process. A config the
     /// transport refuses never starts, so it is returned instead of retried.
-    async fn start_transport(&self) -> Result<Option<TransportBackend>> {
+    async fn start_transport(&self, fetch: Option<&Fetch>) -> Result<Option<TransportBackend>> {
         let (config, governor, guard) = (&self.config, self.governor.as_ref(), &self.memory_guard);
         let started = super::startup::retry_until_shutdown(
             &self.shutdown,
-            || TransportBackend::from_config(config, governor, Some(guard)),
+            || async move {
+                if fetch.is_some() {
+                    TransportBackend::kafka(config, governor, fetch).await
+                } else {
+                    TransportBackend::from_config(config, governor, Some(guard)).await
+                }
+            },
             |e| !matches!(e, crate::Error::Config(_)),
             |e, attempts, retry_in| {
                 warn!(
@@ -347,10 +370,14 @@ impl Orchestrator {
         // gate is attached to the receiver so intake brakes under memory pressure
         // (the gate is evaluated automatically inside recv). The outbound
         // ClickHouse insert drain is NEVER gated — gating the sink would deadlock.
-        let Some(transport) = self.start_transport().await? else {
+        let fetch = Fetch::choose(&self.config, self.memory_guard.limit_bytes());
+        let Some(transport) = self.start_transport(fetch.as_ref()).await? else {
             info!("Shutdown before the transport started");
             return Ok(());
         };
+        if let Some(fetch) = &fetch {
+            fetch.started();
+        }
         self.holds_answers = transport.holds_answers();
         self.commits_at_receipt =
             transport.commits_offsets() && !self.config.kafka.acknowledgements.enabled;
@@ -399,14 +426,14 @@ impl Orchestrator {
             report_dlq_unavailable("the DLQ is configured but no backend started");
         }
 
-        // Schema cache — shared with background resolver and (after Change A) HeaderExtractor.
+        // Schema cache — shared with background resolver and HeaderExtractor.
         // Background resolver populates it; orchestrator reads it in process_message.
         let schema_cache: SharedSchemaCache =
             Arc::new(SchemaCache::new(self.config.schema.cache_ttl_secs));
 
         // Wire schema cache into inserter for drift-error invalidation (fixes #20).
         // RowBinary inserts that fail with data errors (e.g. "Cannot parse JSON",
-        // "type mismatch") now invalidate the schema cache and retry with fresh schema.
+        // "type mismatch") invalidate the schema cache and retry with fresh schema.
         inserter = inserter.with_schema_cache(Arc::clone(&schema_cache));
 
         // Column directive cache — unified framework for skip/default/renamed/computed/coerce.
@@ -416,10 +443,10 @@ impl Orchestrator {
         // Background schema resolver — moves all schema fetching off the event loop.
         //
         // Channel pair:
-        //   resolve_tx  → send table names that need resolution (from take_pending())
+        //   resolve_tx  → send table names that need resolution
         //   result_rx   → receive TableResolutionResult back (applied in select!)
         //
-        // Capacity 256: enough to buffer a burst of new tables without backpressure on hot path.
+        // Sized to buffer a burst of new tables without backpressure on the hot path.
         const SCHEMA_RESOLVE_CAPACITY: usize = 256;
         let (resolve_tx, resolve_rx) = mpsc::channel::<String>(SCHEMA_RESOLVE_CAPACITY);
         let (schema_result_tx, mut schema_result_rx) =
@@ -448,42 +475,27 @@ impl Orchestrator {
 
         // Background refresh — expiring tables go back through the resolver, so a
         // table that keeps taking traffic has its column COMMENT directives
-        // re-read and not only its column set (#182). Without a refresh at all an
-        // expired schema drops the extractor path and its @renamed mappings (#25).
+        // re-read and not only its column set (#182). Without a refresh its records
+        // wait on a read each time its schema expires (#25).
         let _schema_refresh_handle = schema_cache.start_background_refresh(resolve_tx.clone());
 
         let mut stages = Stages::new(&self.config, &self.dlq_load);
 
         // Pipeline mode gate: json_primary (default) or legacy_flatten.
         // json_primary uses HeaderExtractor + zero-copy _json splice; legacy_flatten
-        // uses the existing full-flatten Transformer path (unchanged).
+        // uses the full-flatten Transformer path.
         let json_primary_mode = self.config.payload.pipeline_mode != "legacy_flatten";
 
         let mut buffer_manager = BufferManager::new(&self.config.buffer);
 
-        // Pending-schema buffer — holds messages whose table schema is not yet cached.
-        // Drained when the background resolver populates the schema. Where
-        // nothing re-delivers, a full buffer stops intake instead of shedding
-        // its overflow to the DLQ.
-        // Kafka stops intake through the governor's gate, which keeps polling:
-        // without one, a pause would be a consumer that stops polling.
-        let schema_hold = match &self.governor {
-            Some(governor) if transport.commits_offsets() => {
-                let full = Arc::new(SchemaBufferFull::default());
-                governor.pressure().attach_source(Arc::clone(&full) as _);
-                Some(full)
-            }
-            _ => None,
-        };
-        let on_full = if redelivers && schema_hold.is_none() {
-            OnFull::DeadLetter
-        } else {
-            OnFull::Backpressure
-        };
+        // Messages with no table schema yet. A full buffer pauses Kafka's intake,
+        // which keeps the consumer polling.
         let mut pending_schema_buffer = super::pending_schema::PendingSchemaBuffer::new(
-            PendingSchemaConfig::from_schema_config(&self.config.schema, on_full),
+            PendingSchemaConfig::from_schema_config(&self.config.schema),
         )
-        .with_dlq_load(&self.dlq_load);
+        .with_dlq_load(&self.dlq_load)
+        // A waiting sender is told to retry at the age instead.
+        .hold_unread(!self.holds_answers);
 
         // Tables ClickHouse has confirmed absent. The processor re-routes their
         // messages to the default table; a failed fetch never lands here.
@@ -495,13 +507,15 @@ impl Orchestrator {
         absent_tables.set_live(collect_pre_warm_tables(&self.config.routing));
 
         // Listed tables' columns, applied before the first receive.
-        let mut configured: std::collections::VecDeque<TableResolutionResult> = read_listed(
+        let mut configured: VecDeque<TableResolutionResult> = read_listed(
             &http_client,
             listed_to_read(&self.config.routing, |_, _| true),
             &self.shutdown,
         )
         .await
         .into();
+
+        let to_warm = not_read(collect_pre_warm_tables(&self.config.routing), &configured);
 
         // Per-table capture overrides (_json/_raw disable via config + DDL tags)
         let mut capture_overrides = CaptureOverrides::new(&self.config.metadata);
@@ -573,7 +587,7 @@ impl Orchestrator {
         // the event loop and hands each answer to it like any resolution.
         let mut pre_warm = tokio::spawn(pre_warm_schemas(
             Arc::clone(&http_client),
-            collect_pre_warm_tables(&self.config.routing),
+            to_warm,
             stages.default_table.clone(),
             Duration::from_secs(self.config.schema.pre_warm_retry_secs),
             schema_result_tx.clone(),
@@ -588,6 +602,22 @@ impl Orchestrator {
         // already accepted until it reports closed.
         let mut draining = false;
 
+        // A Kafka consumer has to poll to stay in its group.
+        let polls = transport.commits_offsets();
+        let mut last_poll = std::time::Instant::now();
+        // A slow flush makes the next turn a poll, so slow flushes never run in a row.
+        let mut poll_next = false;
+        let receive_bytes = value_share(self.memory_guard.limit_bytes()) / 4;
+
+        // With no routing field configured none of the engine's filters runs.
+        let pre_route_filters = self
+            .batch_engine
+            .as_ref()
+            .map(|engine| engine.config())
+            .filter(|engine| engine.routing_field.is_some())
+            .map(|engine| filters_from_config(&engine.pre_route_filters))
+            .unwrap_or_default();
+
         let mut early_flush = interval(EARLY_FLUSH_AGE);
         early_flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -598,22 +628,37 @@ impl Orchestrator {
             tokio::task::yield_now().await;
             self.release_settled(&transport).await;
 
-            // Where nothing re-delivers, intake stops while anything is held
-            // and while the pending-schema buffer is full. Kafka keeps reading:
-            // a held row keeps the commit below it instead.
-            if let Some(ref hold) = schema_hold {
-                hold.set(pending_schema_buffer.is_full());
-            }
-            let schema_full =
-                !redelivers && schema_hold.is_none() && pending_schema_buffer.is_full();
+            let schema_full = pending_schema_buffer.is_full();
+            // A drain that re-delivers leaves what has no room to be read again.
+            let only_copy = draining && !redelivers;
+            // Parsing waits with intake while a table's columns are unread.
+            let room = only_copy || (!schema_full && self.has_room(&buffer_manager));
+            let slice_next = room && self.has_unparsed();
             log_schema_pause_edge(
                 &mut schema_pause_logged,
                 schema_full,
                 &pending_schema_buffer,
             );
-            // Everything a draining transport still holds was acknowledged, so
-            // it is read even while the loader holds work of its own.
-            let intake_open = draining || redelivers || (self.unsettled.is_empty() && !schema_full);
+            // With no re-delivery, intake also stops while anything is held. A
+            // draining transport holds acknowledged records, so it is still read.
+            let intake_open = draining
+                || (room && (redelivers || (self.unsettled.is_empty() && !self.has_unparsed())));
+            let intake = if slice_next {
+                if polls && !draining && (poll_next || last_poll.elapsed() >= SLICE_POLL_GAP) {
+                    Intake::Receive(1)
+                } else {
+                    Intake::Skip
+                }
+            } else if intake_open {
+                Intake::Receive(RECV_BATCH_SIZE)
+            } else if polls {
+                Intake::Receive(1)
+            } else {
+                Intake::Idle
+            };
+            if matches!(intake, Intake::Receive(_)) {
+                transport.hold_intake(!intake_open);
+            }
 
             tokio::select! {
                 biased; // Prioritize shutdown check
@@ -627,6 +672,7 @@ impl Orchestrator {
                         warn!(error = %e, "Error closing transport");
                     }
                     draining = true;
+                    poll_next = false;
                 }
 
                 // Hot-reload: rebuild mutable components on config change
@@ -655,12 +701,13 @@ impl Orchestrator {
                         stages = new_stages;
                         let moved =
                             forget_moved_schemas(&self.config.routing, &new_config.routing, &inserter);
-                        let changed = listed_to_read(&new_config.routing, |table, qualified| {
-                            moved.contains(table) || schema_cache.needs_refresh(qualified)
-                        });
+                        let changed =
+                            listed_to_reread(&new_config.routing, &moved, &schema_cache);
                         configured.extend(read_listed(&http_client, changed, &self.shutdown).await);
-                        let to_warm =
-                            tables_to_warm(&new_config.routing, &mut absent_tables, &schema_cache);
+                        let to_warm = not_read(
+                            tables_to_warm(&new_config.routing, &mut absent_tables, &schema_cache),
+                            &configured,
+                        );
                         self.recheck_retired_held(&absent_tables, &stages.default_table, &resolve_tx);
                         if !to_warm.is_empty() {
                             pre_warm.abort();
@@ -698,7 +745,8 @@ impl Orchestrator {
                     }
                 }
 
-                _ = flush_interval.tick() => {
+                _ = flush_interval.tick(), if !poll_next => {
+                    let turn = std::time::Instant::now();
                     // Update memory metrics and scaling pressure from MemoryGuard
                     {
                         let used = self.memory_guard.current_bytes();
@@ -714,10 +762,13 @@ impl Orchestrator {
                         }
                     }
 
+                    // Every tick, so an idle loader's fall back to 0.
+                    self.feed_load_signals();
+
                     // Push the per-pod Kafka inbound scaling signal into the
                     // ScalingPressure engine served to KEDA at /scaling/pressure. assigned_lag() sums lag over
                     // THIS pod's ASSIGNED partitions (scale-invariant). gRPC has no
-                    // broker lag -> None -> the kafka_lag term stays 0 (CPU-only).
+                    // broker lag -> None -> the kafka_lag term stays 0.
                     // The flush tick (every flush_age_secs, default 5s) is fresher
                     // than the engine's evaluation tick. The circuit-open gate is
                     // pushed from the flush path on every insert outcome.
@@ -729,35 +780,33 @@ impl Orchestrator {
 
                     // Check for buffers ready to flush
                     let batches = buffer_manager.get_ready_for_flush();
-                    // Read after the take, so it names only what stayed behind.
-                    let still_held = unplaced_offsets(&buffer_manager, &pending_schema_buffer);
-                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
+                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, &mut buffer_manager, &mut pending_schema_buffer).await;
+                    // What stayed behind is the next tick's floor.
+                    self.peak_buffered = buffer_manager.pending_rows();
                     self.recheck_retired_held(&absent_tables, &stages.default_table, &resolve_tx);
                     // A flush blocked on a failing commit leaves the next tick
                     // already due, and the receive beside it would never finish.
                     flush_interval.reset();
+                    poll_next = polls && !draining && turn.elapsed() >= SLOW_FLUSH;
                 }
 
                 // Held work goes back to ClickHouse or the DLQ on the backoff schedule.
-                () = self.unsettled.due(), if !self.unsettled.is_empty() => {
+                () = self.unsettled.due(), if !poll_next && !self.unsettled.is_empty() => {
+                    let turn = std::time::Instant::now();
                     let held = self.take_unsettled_for(&absent_tables, &stages.default_table);
                     self.queue_dead_letters(held.dead_letters);
-                    let still_held = unplaced_offsets(&buffer_manager, &pending_schema_buffer);
-                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), held.batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
+                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), held.batches, &mut buffer_manager, &mut pending_schema_buffer).await;
+                    poll_next = polls && !draining && turn.elapsed() >= SLOW_FLUSH;
                 }
 
-                // Apply schema resolution results: the configured columns of a
-                // deployed table first, then each read from the background resolver.
-                //
-                // Receives TableResolutionResult and applies to all three per-table caches:
-                //   - CaptureOverrides: DDL comment tags (_json/_raw disable)
-                //   - FieldMappingCache: rename/copy rules from schema + column comments
-                //   - ComputedColumnCache: CEL expressions from column comments
-                //   - SchemaCache: full schema for HeaderExtractor (Change A)
+                // The listed tables' columns first, then each table the resolver read.
                 Some(result) = next_resolution(&mut configured, &mut schema_result_rx) => {
                     let table = &result.table;
-                    // Any answer, a failure included, starts the table's per-table cap.
-                    pending_schema_buffer.record_answer(table);
+                    pending_schema_buffer.record_answer(
+                        table,
+                        !matches!(result.schema, SchemaResolution::Unavailable),
+                        std::time::Instant::now(),
+                    );
 
                     // A comment or directives read that failed keeps what the
                     // table had, so a transient failure erases nothing.
@@ -794,7 +843,8 @@ impl Orchestrator {
                                     "Reputation enrichment is on and the table declares no rep_* column, so no verdict is stored"
                                 );
                             }
-                            // Populate SchemaCache for HeaderExtractor (Change A)
+                            stages.extractor.forget_regenerated(table, &schema);
+                            // Populate SchemaCache for HeaderExtractor
                             schema_cache.insert(table.clone(), schema);
                         }
                         SchemaResolution::TableNotFound if *table == stages.default_table => {
@@ -869,7 +919,7 @@ impl Orchestrator {
                         }
                         SchemaResolution::Unavailable => {
                             // Keep buffering: the per-tick re-request loop retries
-                            // until ClickHouse answers, or the age cap DLQs.
+                            // until ClickHouse answers.
                             debug!(table = %table, "Schema unresolved, still buffering");
                         }
                     }
@@ -880,8 +930,7 @@ impl Orchestrator {
                 _ = early_flush.tick(), if self.holds_answers => {
                     if transport.held_records() > 0 {
                         let batches = buffer_manager.take_older_than(EARLY_FLUSH_AGE);
-                        let still_held = unplaced_offsets(&buffer_manager, &pending_schema_buffer);
-                        self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
+                        self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, &mut buffer_manager, &mut pending_schema_buffer).await;
                     }
                 }
 
@@ -890,18 +939,21 @@ impl Orchestrator {
                 // (refcount only).
                 //
                 // Inbound memory backpressure is handled by the self-regulation
-                // governor, NOT a hand-rolled pause loop here: the Kafka
-                // pause-partitions gate (attached to the receive transport) pauses
-                // the consumer's ASSIGNED partitions under pressure — the member
-                // stays in the group (no rebalance), consumer lag rises, KEDA
-                // scales up. The gate is evaluated automatically inside recv, so
+                // governor: the Kafka pause-partitions gate (attached to the
+                // receive transport) pauses the consumer's ASSIGNED partitions
+                // under pressure — the member stays in the group (no rebalance),
+                // consumer lag rises, KEDA scales up. The gate is evaluated automatically inside recv, so
                 // recv simply returns an empty batch while paused. We never gate
                 // the outbound ClickHouse drain — gating the sink would deadlock.
                 //
                 // Paused intake pulls nothing, so the gRPC listener's queue
                 // fills and Push answers RESOURCE_EXHAUSTED. The arm still
                 // fires on a short idle so pending-schema upkeep keeps running.
-                received = next_intake(&transport, intake_open, RECV_BATCH_SIZE) => {
+                received = next_intake(&transport, intake, receive_bytes) => {
+                    if matches!(intake, Intake::Receive(_)) {
+                        last_poll = std::time::Instant::now();
+                        poll_next = false;
+                    }
                     // Surface any inbound-filter DLQ entries (no silent drop). The
                     // loader configures no inbound scalo filters, so this is
                     // normally empty, but the contract is honoured regardless.
@@ -924,6 +976,8 @@ impl Orchestrator {
                                     &mut buffer_manager,
                                     &mut pending_schema_buffer,
                                 );
+                            } else {
+                                self.note_leases(batch.leases);
                             }
                             Ok(messages)
                         }
@@ -931,20 +985,15 @@ impl Orchestrator {
                     };
 
                     // --- Pending-schema buffer maintenance (#36) ---
-                    // Expire stale / globally-evicted entries to DLQ, then
+                    // Expire stale entries to DLQ, then
                     // re-request resolution for tables still stuck (e.g. a failed
                     // fetch during a transient ClickHouse outage). Runs every recv
                     // tick regardless of whether a batch arrived.
                     //
-                    // Note: with inbound backpressure now handled at the transport
-                    // (the governor's pause-partitions gate), there is no
-                    // memory-pressure `continue` short-circuiting this block — recv
-                    // simply returns an empty batch every poll while partitions are
-                    // paused. Maintenance therefore keeps running under sustained
-                    // pressure: stuck tables still re-request and aged entries still
-                    // expire, while no new payload bytes are admitted. The caps
-                    // still bound the buffer: by eviction on Kafka, by stopping
-                    // intake on gRPC.
+                    // The governor pauses partitions in the transport, so recv returns
+                    // an empty batch under memory pressure and this block still runs:
+                    // stuck tables re-request and aged entries expire. The caps bound
+                    // the buffer by stopping intake.
                     let now_pending = std::time::Instant::now();
                     {
                         // With no re-delivery and no DLQ to take them, aged
@@ -955,11 +1004,11 @@ impl Orchestrator {
                             Vec::new()
                         };
                         self.retire_pending(expired);
-                        for table in pending_schema_buffer
-                            .tables_needing_rerequest(now_pending, PENDING_REREQUEST_INTERVAL)
-                        {
-                            let _ = resolve_tx.try_send(table);
-                        }
+                        pending_schema_buffer.request_due(
+                            &resolve_tx,
+                            now_pending,
+                            PENDING_REREQUEST_INTERVAL,
+                        );
                         // Re-resolve tables whose "does not exist" answer has
                         // aged out. Their messages buffer again until the
                         // answer arrives, so a table created in the meantime
@@ -970,77 +1019,48 @@ impl Orchestrator {
                         }
                     }
 
-                    // Merge messages whose schema just resolved (re-processed via
-                    // the extractor path) ahead of the freshly received batch.
-                    // Their memory was counted on first receipt and is NOT
-                    // re-counted. take_ready only runs on a transport Ok, so
-                    // resolved messages are never dropped on a transport error.
+                    // Messages with a schema just resolved go ahead of the batch, and
+                    // after a transport error too, or the buffer would stay full.
+                    // Their memory was counted at receipt.
                     let combined: crate::Result<Vec<crate::kafka::KafkaMessage>> = match messages {
                         Ok(fresh) => {
-                            // Every stage below takes one message to be one
-                            // record, so a batched message is split first
-                            // (#128, #184). Splitting ahead of the guard keeps
-                            // the bytes admitted equal to the bytes later
-                            // released.
-                            let cap = record_cap(self.memory_guard.limit_bytes());
-                            let fan = fan_out_batched_records(fresh, cap);
-                            if let Some(ref m) = self.metrics {
-                                if fan.arrays > 0 {
-                                    m.record_batched_array_fanout(fan.arrays, fan.array_records);
-                                }
-                                if fan.ndjson > 0 {
-                                    m.record_batched_ndjson_fanout(fan.ndjson, fan.ndjson_records);
-                                }
-                            }
-                            let mut fresh = fan.messages;
-                            // Before the guard, so the bytes admitted are the
-                            // bytes a parsed record later releases.
-                            let pool = self.batch_engine.as_ref().map(|e| e.pool());
-                            let parsed = stages.autoparsers.apply(&mut fresh, pool.map(Arc::as_ref));
-                            if let Some(ref m) = self.metrics
-                                && !parsed.is_empty()
-                            {
-                                m.record_autoparse(&parsed.hits, parsed.misses);
-                            }
-                            for msg in &fresh {
-                                self.memory_guard.add_bytes(msg.admitted_bytes());
-                                if self.holds_answers {
-                                    self.acks.admit(seq_of(msg.offset));
-                                }
-                            }
                             if self.commits_at_receipt {
                                 // Bounded, so an owed offset leaves with the higher
                                 // one and never after it, which would rewind.
                                 self.forget_ended_ahead(&transport);
                                 let to_commit =
-                                    self.bounded_commit(received_offsets(&fresh), &[]);
+                                    self.ahead.release(received_offsets(fresh.iter()), &[]);
                                 self.commit(&transport, to_commit).await;
                             }
-                            let received = fresh.len()
-                                + fan.too_deep.len()
-                                + fan.duplicated.len()
-                                + fan.over_cap.len();
-                            self.stats.messages_received += received as u64;
-                            if let Some(ref m) = self.metrics {
-                                for _ in 0..received {
-                                    m.record_received();
-                                }
+                            if room && self.holds_answers {
+                                self.drop_expired(&transport);
                             }
-                            self.dead_letter_too_deep(fan.too_deep);
-                            self.dead_letter_duplicate_header(fan.duplicated);
-                            self.dead_letter_over_cap(fan.over_cap, cap);
-                            let ready = pending_schema_buffer
-                                .take_ready(&schema_cache, &absent_tables);
-                            if ready.is_empty() {
-                                Ok(fresh)
+                            self.memory_guard.add_bytes(admitted_bytes(&fresh));
+                            if self.received.is_empty() {
+                                self.received = fresh;
                             } else {
-                                let mut merged = Vec::with_capacity(ready.len() + fresh.len());
-                                merged.extend(ready);
-                                merged.append(&mut fresh);
-                                Ok(merged)
+                                self.received.extend(fresh);
+                            }
+                            let split_next = self.waiting.is_empty();
+                            self.waiting.extend(
+                                pending_schema_buffer.take_ready(&schema_cache, &absent_tables),
+                            );
+                            if room {
+                                if split_next {
+                                    self.split_received(&stages.autoparsers);
+                                }
+                                let share = value_share(self.memory_guard.limit_bytes());
+                                Ok(take_slice(&mut self.waiting, share))
+                            } else {
+                                Ok(Vec::new())
                             }
                         }
-                        Err(e) => Err(e),
+                        Err(e) => {
+                            self.waiting.extend(
+                                pending_schema_buffer.take_ready(&schema_cache, &absent_tables),
+                            );
+                            Err(e)
+                        }
                     };
 
                     match combined {
@@ -1053,65 +1073,38 @@ impl Orchestrator {
                             let batch_start = std::time::Instant::now();
 
                             // === PRE-ROUTE PHASE (engine SIMD filter) ===
-                            // When batch engine is available, use SIMD pre-route to
-                            // skip full parse for messages that will be filtered/DLQ'd.
-                            // Messages that pass pre-route are processed by MessageProcessor.
-                            let pre_route_filtered = if let Some(ref engine) = self.batch_engine
-                                && engine.config().routing_field.is_some()
-                            {
-                                use scalo::worker::engine::pre_route::{
-                                    PreRouteOutcome, apply_filters, filters_from_config,
-                                };
-                                let filters = filters_from_config(&engine.config().pre_route_filters);
-                                let mut pass_indices: Vec<usize> = Vec::with_capacity(batch.len());
-                                let mut filtered_count: u64 = 0;
-                                let mut dlq_entries: Vec<(usize, String)> = Vec::new();
-
-                                for (idx, msg) in batch.iter().enumerate() {
-                                    // Each filter reads the field it names.
-                                    let outcome = apply_filters(&msg.payload, &filters);
-                                    match outcome {
-                                        PreRouteOutcome::Continue => pass_indices.push(idx),
-                                        PreRouteOutcome::Filtered => {
-                                            filtered_count += 1;
-                                            // Release memory for filtered messages
-                                            self.memory_guard.release(msg.admitted_bytes());
-                                            if self.holds_answers {
-                                                self.acks.settle(seq_of(msg.offset), DeliveryStatus::Dropped);
-                                            }
-                                        }
-                                        PreRouteOutcome::Dlq(reason) => {
-                                            dlq_entries.push((idx, reason));
-                                        }
+                            // A record a filter drops or dead-letters is never parsed.
+                            let mut passing: Vec<&crate::kafka::KafkaMessage> =
+                                Vec::with_capacity(batch.len());
+                            let mut filtered_count: u64 = 0;
+                            // Pre-route failures only the DLQ can take.
+                            let mut rejected = Vec::new();
+                            let mut causes = super::coordinator::DlqCauses::default();
+                            for msg in &batch {
+                                // Each filter reads the field it names.
+                                match apply_filters(&msg.payload, &pre_route_filters) {
+                                    PreRouteOutcome::Continue => passing.push(msg),
+                                    PreRouteOutcome::Filtered => {
+                                        filtered_count += 1;
+                                        self.memory_guard.release(msg.admitted_bytes());
+                                        self.settle_dropped([msg.kafka_offset()]);
+                                    }
+                                    PreRouteOutcome::Dlq(reason) => {
+                                        causes.count("pre_route", &reason, None, &reason, msg);
+                                        rejected.push(super::coordinator::dead_letter(msg, reason));
+                                        self.memory_guard.release(msg.admitted_bytes());
                                     }
                                 }
-
-                                if filtered_count > 0 {
-                                    debug!(filtered = filtered_count, "Pre-route filtered messages (SIMD)");
-                                    self.stats.messages_processed += filtered_count;
-                                    if let Some(ref m) = self.metrics {
-                                        m.record_filtered(filtered_count);
-                                    }
+                            }
+                            if filtered_count > 0 {
+                                debug!(filtered = filtered_count, "Pre-route filtered messages (SIMD)");
+                                self.stats.messages_processed += filtered_count;
+                                if let Some(ref m) = self.metrics {
+                                    m.record_filtered(filtered_count);
                                 }
-
-                                // Pre-route failures only the DLQ can take.
-                                let mut rejected = Vec::with_capacity(dlq_entries.len());
-                                for (idx, reason) in dlq_entries {
-                                    let msg = &batch[idx];
-                                    super::coordinator::record_dlq_routed(
-                                        "pre_route",
-                                        &reason,
-                                        &msg.location(),
-                                    );
-                                    rejected.push(super::coordinator::dead_letter(msg, reason));
-                                    self.memory_guard.release(msg.admitted_bytes());
-                                }
-                                self.queue_dead_letters(rejected);
-
-                                Some(pass_indices)
-                            } else {
-                                None // No pre-route — process all messages
-                            };
+                            }
+                            causes.log();
+                            self.queue_dead_letters(rejected);
 
                             // === PARALLEL PHASE ===
                             // Create immutable processor (borrows caches as &)
@@ -1132,32 +1125,18 @@ impl Orchestrator {
                                 default_table: &stages.default_table,
                             };
 
-                            // Process batch on the engine's pool, else sequentially. Pre-route indices filter which messages
-                            // get processed (filtered/DLQ'd messages are skipped).
-                            let pool = self.batch_engine.as_ref().map(|e| e.pool());
-
+                            // On the engine's pool, else sequentially.
                             let results: Vec<crate::Result<super::types::ProcessedMessage>> =
-                                match (&pre_route_filtered, pool) {
-                                    // Pre-route active + pool: process only passing messages in parallel
-                                    (Some(indices), Some(pool)) => {
-                                        let msgs_to_process: Vec<&crate::kafka::KafkaMessage> =
-                                            indices.iter().map(|&i| &batch[i]).collect();
-                                        pool.process_batch(&msgs_to_process, |msg| processor.process(msg))
+                                match self.batch_engine.as_ref().map(|engine| engine.pool()) {
+                                    Some(pool) => {
+                                        pool.process_batch(&passing, |msg| processor.process(msg))
                                     }
-                                    // Pre-route active, no pool: process only passing messages sequentially
-                                    (Some(indices), None) => {
-                                        indices.iter().map(|&i| processor.process(&batch[i])).collect()
-                                    }
-                                    // No pre-route + pool: process all in parallel (original path)
-                                    (None, Some(pool)) => {
-                                        pool.process_batch(&batch, |msg| processor.process(msg))
-                                    }
-                                    // No pre-route, no pool: sequential fallback
-                                    (None, None) => {
-                                        batch.iter().map(|msg| processor.process(msg)).collect()
+                                    None => {
+                                        passing.iter().map(|msg| processor.process(msg)).collect()
                                     }
                                 };
-                            // Processor dropped here — immutable borrows released
+                            // Its cache snapshots would make a write during the flush copy the map.
+                            drop(processor);
 
                             // === SEQUENTIAL PHASE ===
                             let mut coordinator = super::coordinator::BatchCoordinator {
@@ -1170,15 +1149,7 @@ impl Orchestrator {
                                 pending_schema: &mut pending_schema_buffer,
                                 absent_tables: &absent_tables,
                             };
-                            // When pre-route is active, results only contain passing
-                            // messages — build the matching message slice.
-                            let mut outcome = if let Some(ref indices) = pre_route_filtered {
-                                let filtered_batch: Vec<&crate::kafka::KafkaMessage> =
-                                    indices.iter().map(|&i| &batch[i]).collect();
-                                coordinator.apply_results_refs(results, &filtered_batch)
-                            } else {
-                                coordinator.apply_results(results, &batch)
-                            };
+                            let mut outcome = coordinator.apply_results(results, passing);
                             self.queue_dead_letters(std::mem::take(&mut outcome.dead_letters));
 
                             let batch_elapsed = batch_start.elapsed();
@@ -1212,6 +1183,8 @@ impl Orchestrator {
 
                             // Update buffer stats (once per batch, not per message)
                             let buf_stats = buffer_manager.stats();
+                            // Rows only arrive here, so this is the depth ahead of any flush.
+                            self.peak_buffered = self.peak_buffered.max(buf_stats.pending_rows);
                             if let Some(ref m) = self.metrics {
                                 m.update_buffer_stats(
                                     buf_stats.pending_rows,
@@ -1234,57 +1207,46 @@ impl Orchestrator {
                                 m.update_pool_stats(inserter.pool_stats());
                             }
 
-                            // Update scaling pressure components
-                            if let Some(ref scaling) = self.scaling {
-                                scaling.set_component("buffer_depth", buf_stats.pending_rows as f64);
-                                scaling.set_component("errors", self.stats.errors as f64);
-                            }
-
-                            // Dispatch pending schema resolution tasks off the event loop.
-                            //
-                            // Collect tables needing resolution from all three caches,
-                            // deduplicate (a new table appears in all three), then send
-                            // each unique table to the background resolver via resolve_tx.
-                            // Results arrive in schema_result_rx (handled in select! arm below).
+                            // Ask for the tables newly buffered, then once for each table
+                            // the three caches lack.
                             {
+                                pending_schema_buffer.request_due(
+                                    &resolve_tx,
+                                    std::time::Instant::now(),
+                                    PENDING_REREQUEST_INTERVAL,
+                                );
                                 let mut seen = FxHashSet::default();
-                                // Tables newly buffered for schema resolution (#36) —
-                                // kick off their first resolution request.
-                                for table in outcome.needs_resolution {
+                                let lacked = capture_overrides
+                                    .take_pending()
+                                    .into_iter()
+                                    .chain(
+                                        field_mapping_cache
+                                            .iter_mut()
+                                            .flat_map(FieldMappingCache::take_pending),
+                                    )
+                                    .chain(computed_column_cache.take_pending());
+                                for table in lacked {
                                     if seen.insert(table.clone())
                                         && resolve_tx.try_send(table).is_err() {
-                                            debug!("Schema resolve channel full, will retry next tick");
-                                        }
-                                }
-                                for table in capture_overrides.take_pending() {
-                                    if seen.insert(table.clone())
-                                        && resolve_tx.try_send(table).is_err() {
-                                            debug!("Schema resolve channel full, will retry next tick");
-                                        }
-                                }
-                                if let Some(ref mut fm) = field_mapping_cache {
-                                    for table in fm.take_pending() {
-                                        if seen.insert(table.clone())
-                                            && resolve_tx.try_send(table).is_err() {
-                                                debug!("Schema resolve channel full, will retry next tick");
-                                            }
-                                    }
-                                }
-                                for table in computed_column_cache.take_pending() {
-                                    if seen.insert(table.clone())
-                                        && resolve_tx.try_send(table).is_err() {
-                                            debug!("Schema resolve channel full, will retry next tick");
+                                            debug!("Schema resolve channel full, request dropped");
                                         }
                                 }
                             }
 
-                            // Single-pass flush check: get_ready_for_flush() returns empty if
-                            // nothing is ready — no separate should_flush() guard needed
-                            let batches = buffer_manager.get_ready_for_flush();
+                            let mut batches = buffer_manager.get_ready_for_flush();
+                            let crowded = !self.has_room(&buffer_manager);
+                            if crowded {
+                                batches.extend(buffer_manager.flush_all());
+                            }
                             if !batches.is_empty() {
-                                // Read after the take, so it names only what stayed behind.
-                                let still_held = unplaced_offsets(&buffer_manager, &pending_schema_buffer);
-                                self.flush_batches_transport(&inserter, &transport, dlq.as_ref(), batches, still_held, &mut buffer_manager, &mut pending_schema_buffer).await;
+                                self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, &mut buffer_manager, &mut pending_schema_buffer).await;
+                            }
+                            let share = value_share(self.memory_guard.limit_bytes());
+                            if crowded
+                                || (self.has_unparsed()
+                                    && self.memory_guard.current_bytes() > 2 * share)
+                            {
+                                crate::heap::give_back_freed_pages();
                             }
                         }
                         // A drain continues past an empty batch, since a gRPC
@@ -1295,7 +1257,8 @@ impl Orchestrator {
                         Err(e) => {
                             // A closed transport reports an error once it holds
                             // nothing more, which is what ends a drain.
-                            if !transport.is_healthy() {
+                            // Where nothing re-delivers, what is unparsed goes on first.
+                            if !transport.is_healthy() && (redelivers || !self.has_unparsed()) {
                                 if draining {
                                     info!("Transport drained");
                                 } else {
@@ -1312,13 +1275,22 @@ impl Orchestrator {
             }
         }
 
-        // Messages that never received a schema cannot be processed (#36), so
-        // the final flush hands them to the DLQ, or to their senders to retry.
-        let drained = pending_schema_buffer.drain_all();
-        self.retire_pending(drained);
+        // Messages that never received a schema cannot be processed (#36). Where
+        // nothing re-delivers them the final flush hands them to the DLQ, or to
+        // their senders to retry. Kafka keeps theirs for the next start.
+        if !redelivers {
+            let drained = pending_schema_buffer.drain_all();
+            self.retire_pending(drained);
+        } else if pending_schema_buffer.len() > 0 {
+            info!(
+                records = pending_schema_buffer.len(),
+                "Stopping with records waiting on their table's schema -- their offsets stay uncommitted, so Kafka re-delivers them"
+            );
+        }
 
-        // Final flush: every buffer is empty after this, so only a row
-        // ClickHouse or the DLQ still refuses holds the watermark down.
+        // Final flush: every buffer is empty after this, so only what waits on
+        // a schema, or a row ClickHouse or the DLQ still refuses, holds the
+        // watermark down.
         let held = self.take_unsettled_for(&absent_tables, &stages.default_table);
         self.queue_dead_letters(held.dead_letters);
         let mut final_batches = buffer_manager.flush_all();
@@ -1331,15 +1303,14 @@ impl Orchestrator {
             &transport,
             dlq.as_ref(),
             final_batches,
-            Vec::new(),
             &mut buffer_manager,
             &mut pending_schema_buffer,
         )
         .await;
         // A last try for a commit the broker refused.
         self.forget_ended_ahead(&transport);
-        let held = self.unsettled.offsets();
-        let owed = self.bounded_commit(Vec::new(), &held);
+        let held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
+        let owed = self.cycle_commit(Vec::new(), held);
         self.commit(&transport, owed).await;
         self.release_settled(&transport).await;
         if self.acks.open() > 0 {
@@ -1381,6 +1352,11 @@ impl Orchestrator {
             warn!(error = %e, "DLQ did not shut down cleanly");
         }
 
+        // A drain past its deadline ends the process before this.
+        if let Some(fetch) = &fetch {
+            fetch.stopped_cleanly();
+        }
+
         info!(
             messages_received = self.stats.messages_received,
             messages_processed = self.stats.messages_processed,
@@ -1393,64 +1369,35 @@ impl Orchestrator {
         Ok(())
     }
 
-    // process_message moved to super::processor::MessageProcessor
-
     /// Flush batches to `ClickHouse`, then commit ONE Kafka watermark for the
     /// whole cycle.
     ///
     /// A batch is per TABLE; a Kafka commit is per PARTITION. Committing batch
     /// by batch therefore buries whatever another table withheld on the same
-    /// partition -- see [`committable_offsets`], which is where that decision
-    /// now lives.
+    /// partition -- see [`WrittenAhead::release`], which makes that decision.
     ///
-    /// `still_held` is the caller's post-take [`unplaced_offsets`]: rows in a
-    /// buffer that was not ready this cycle and messages waiting on a schema,
-    /// none of them written anywhere durable yet. Queued dead letters go to the
-    /// DLQ in the same cycle, before the commit. A batch whose insert failed and
-    /// a dead letter the DLQ refused are held in `unsettled` for another attempt,
-    /// and every held row bounds this commit and each one after it until it lands.
-    ///
-    /// Before anything is written, every row of a partition whose lease has
-    /// ended is discarded from `batches`, `buffers`, `pending` and the holds.
+    /// `still_held` is the [`unplaced_offsets`]: rows in a buffer that was not
+    /// ready this cycle and messages waiting on a schema, none of them written
+    /// anywhere durable yet. Queued dead letters go to the DLQ in the same cycle,
+    /// before the commit. A batch whose insert failed and a dead letter the DLQ
+    /// refused are held in `unsettled` for another attempt, and every held row
+    /// bounds this commit and each one after it until it lands.
     async fn flush_batches_transport(
         &mut self,
         inserter: &Inserter,
         transport: &TransportBackend,
         dlq: Option<&Arc<Dlq>>,
-        mut batches: Vec<FlushBatch>,
+        batches: Vec<FlushBatch>,
         still_held: Vec<KafkaOffset>,
-        buffers: &mut BufferManager,
-        pending: &mut PendingSchemaBuffer,
     ) {
         use std::time::Instant;
 
-        self.discard_revoked(transport, &mut batches, buffers, pending);
         let batch_count = batches.len();
         let total_rows: usize = batches.iter().map(|b| b.rows.len()).sum();
 
         debug!(batches = batch_count, rows = total_rows, "Flushing batches");
 
-        // Extract per-batch offsets and byte sizes — enables independent commit and memory release.
-        // A failure in Table A must not block offset commit for Table B (correctness fix).
-        let mut per_batch_offsets: Vec<Vec<KafkaOffset>> = Vec::with_capacity(batches.len());
-        let mut per_batch_bytes: Vec<u64> = Vec::with_capacity(batches.len());
-        let mut per_batch_tables: Vec<String> = Vec::with_capacity(batches.len());
-        let mut per_batch_payloads: Vec<Vec<Bytes>> = Vec::with_capacity(batches.len());
-        let batches_for_insert: Vec<FlushBatch> = batches
-            .into_iter()
-            .map(|mut b| {
-                per_batch_offsets.push(std::mem::take(&mut b.offsets));
-                // What receipt reserved, whether or not the capture mode kept the payload.
-                per_batch_bytes.push(b.reserved_bytes());
-                per_batch_tables.push(b.table.to_string());
-                // Refcount clones only, so a permanently rejected batch can still
-                // reach the DLQ without copying any payload.
-                per_batch_payloads.push(b.raw_payloads.clone());
-                b
-            })
-            .collect();
-
-        // Inserter in-flight / queue depth (2.8.10 audit): the number of insert
+        // Inserter in-flight / queue depth: the number of insert
         // tasks the inserter runs concurrently this cycle (bounded by its
         // semaphore). A high steady value means inserts are the bottleneck.
         if let Some(ref m) = self.metrics {
@@ -1460,9 +1407,7 @@ impl Orchestrator {
         let start = Instant::now();
         // Salvage is on by default: one unencodable row costs one row, not the
         // whole batch it happened to share a flush with.
-        let results = inserter
-            .insert_batches_with_salvage(batches_for_insert)
-            .await;
+        let results = inserter.insert_batches_with_salvage(batches).await;
         let latency = start.elapsed().as_secs_f64();
 
         // Drain the in-flight gauge once the concurrent inserts complete.
@@ -1470,10 +1415,7 @@ impl Orchestrator {
             m.set_inserter_inflight(0);
         }
 
-        // Update scaling pressure with insert latency
-        if let Some(ref scaling) = self.scaling {
-            scaling.set_component("insert_latency", latency);
-        }
+        self.last_insert = Some((tokio::time::Instant::now(), latency));
 
         // Track per-cycle insert outcomes to derive the ClickHouse sink
         // circuit-open scaling gate (sink dead == whole cycle failed).
@@ -1487,9 +1429,6 @@ impl Orchestrator {
         // Offsets are sorted into two piles across the WHOLE cycle and resolved
         // once at the end. Nothing commits inside the loop.
         let mut committable: Vec<KafkaOffset> = Vec::new();
-        // Seeded with the rows still sitting in memory: a commit-after-process
-        // watermark may not pass an offset whose only copy is there.
-        let mut withheld: Vec<KafkaOffset> = still_held;
 
         // One DLQ budget for the cycle: the select! loop is blocked meanwhile,
         // and a recv held past max.poll.interval.ms (default 300s) evicts the
@@ -1504,17 +1443,13 @@ impl Orchestrator {
         // written.
         let mut dead_letters = self.take_queued_dead_letters();
 
-        for (((((_, mut result), offsets), batch_bytes), table), payloads) in results
-            .into_iter()
-            .zip(per_batch_offsets)
-            .zip(per_batch_bytes)
-            .zip(per_batch_tables)
-            .zip(per_batch_payloads)
-        {
+        for result in results {
+            // What receipt reserved, whether or not the capture mode kept the payload.
+            let batch_bytes = result.batch.reserved_bytes();
             // A held batch keeps its bytes tracked until it lands; any other
             // outcome leaves the rows in ClickHouse, the dead-letter hand-over,
             // Kafka or the sender waiting on its answer.
-            if self.holds_answers || result.unsettled.is_none() {
+            if self.holds_answers || result.is_settled() {
                 self.memory_guard.release(batch_bytes);
             }
             if result.reached_server() {
@@ -1533,94 +1468,70 @@ impl Orchestrator {
                 }
             }
 
+            let table_missing = result.table_missing();
+            let batch = result.batch;
             match result.disposition {
                 BatchDisposition::Retry(reason) => {
                     cycle_err += 1;
-                    self.stats.errors += 1;
-                    if let Some(ref m) = self.metrics {
-                        m.record_error();
-                        // ClickHouse-specific terminal insert error.
-                        m.record_clickhouse_insert_error();
-                    }
+                    self.note_insert_error();
+                    let rows = batch.rows.len();
                     if self.holds_answers {
                         warn!(
-                            table = %table,
-                            rows = payloads.len(),
+                            table = %batch.table,
+                            rows,
                             error = %reason,
                             "Batch insert failed, answering its senders to retry"
                         );
-                        self.settle_offsets(&offsets, DeliveryStatus::Errored);
+                        self.settle_offsets(&batch.offsets, DeliveryStatus::Errored);
                         continue;
                     }
-                    match result.unsettled {
-                        Some(mut batch) => {
-                            if redelivers {
-                                error!(
-                                    table = %table,
-                                    rows = payloads.len(),
-                                    error = %reason,
-                                    "Batch insert failed, holding it and keeping the Kafka commit below it until it lands"
-                                );
-                            } else {
-                                warn!(
-                                    table = %table,
-                                    rows = payloads.len(),
-                                    error = %reason,
-                                    "Batch insert failed, holding it and pausing intake until it lands"
-                                );
-                            }
-                            batch.offsets = offsets;
-                            self.unsettled.hold(batch);
-                        }
-                        None if redelivers => {
-                            error!(
-                                table = %table,
-                                rows = payloads.len(),
-                                error = %reason,
-                                "Batch insert failed with no batch returned to hold -- its offsets stay uncommitted until a restart re-reads them from Kafka"
-                            );
-                            self.unsettled.await_reread(&offsets);
-                        }
-                        None => {
-                            error!(
-                                table = %table,
-                                rows = payloads.len(),
-                                error = %reason,
-                                "Batch insert failed with no batch returned to hold, and no upstream copy -- rows lost"
-                            );
-                            self.record_rows_lost(payloads.len());
-                        }
+                    if redelivers {
+                        error!(
+                            table = %batch.table,
+                            rows,
+                            error = %reason,
+                            "Batch insert failed, holding it and keeping the Kafka commit below it until it lands"
+                        );
+                    } else {
+                        warn!(
+                            table = %batch.table,
+                            rows,
+                            error = %reason,
+                            "Batch insert failed, holding it and pausing intake until it lands"
+                        );
                     }
+                    self.unsettled.hold(batch, table_missing);
                 }
                 BatchDisposition::Settled if result.failed.is_empty() => {
                     cycle_ok += 1;
-                    self.settle_offsets(&offsets, DeliveryStatus::Delivered);
-                    committable.extend(offsets);
+                    self.settle_offsets(&batch.offsets, DeliveryStatus::Delivered);
+                    committable.extend(batch.offsets);
                 }
                 BatchDisposition::Settled => {
                     // The sink answered, so the circuit gate must not read this
                     // cycle as a dead sink.
                     cycle_ok += 1;
-                    self.stats.errors += 1;
-                    if let Some(ref m) = self.metrics {
-                        m.record_error();
-                        m.record_clickhouse_insert_error();
-                    }
-                    attach_row_offsets(&mut result.failed, &offsets);
-                    self.settle_inserted(&offsets, &result.failed);
-                    note_permanent_rejects(&self.metrics, &table, &result.failed);
+                    self.note_insert_error();
+                    self.settle_inserted(&batch.offsets, &result.failed);
+                    let codes =
+                        note_permanent_rejects(self.metrics.as_ref(), &batch.table, &result.failed);
                     error!(
-                        table = %table,
+                        table = %batch.table,
                         inserted = result.inserted,
                         rejected = result.failed.len(),
+                        rows_by_code = ?codes,
                         "Rows permanently rejected, routing them to the DLQ."
                     );
-                    let unplaceable =
-                        queue_rejected(&table, &payloads, &result.failed, &mut dead_letters);
-                    self.hold_unplaceable(&table, &unplaceable, redelivers);
+                    let unplaceable = queue_rejected(
+                        &batch.table,
+                        &batch.raw_payloads,
+                        &result.failed,
+                        &mut dead_letters,
+                    );
+                    self.hold_unplaceable(&batch.table, &unplaceable, redelivers);
                     // A rejected row the DLQ refuses below is held, and its own
                     // offset keeps the commit below it.
-                    committable.extend(offsets);
+                    committable.extend(batch.offsets);
                 }
             }
         }
@@ -1629,21 +1540,10 @@ impl Orchestrator {
             .await;
         // A Kafka consumer never re-reads a row it has read past, so every row
         // held for another attempt keeps the commit below it until it lands.
-        withheld.extend(self.unsettled.offsets());
-        committable.append(&mut self.dlq_placed);
-        // ONE commit for the cycle, bounded by the lowest withheld offset on
-        // each partition. Doing it per batch buries a sibling table's withheld
-        // offset, and `get_ready_for_flush` iterates an FxHashMap, so batch
-        // order is not even deterministic.
-        // Committed at receipt already, and a lower offset committed now
-        // would rewind the watermark.
-        // Committed at receipt, only a commit that failed there is left to send.
-        if self.commits_at_receipt {
-            committable.clear();
-            withheld.clear();
-        }
+        // One commit for the cycle: one a batch would pass a sibling table's
+        // withheld offset.
         self.forget_ended_ahead(transport);
-        let to_commit = self.bounded_commit(committable, &withheld);
+        let to_commit = self.cycle_commit(committable, still_held);
         self.commit(transport, to_commit).await;
 
         // Refresh the ClickHouse rows-per-second gauge once per flush cycle.
@@ -1671,6 +1571,47 @@ impl Orchestrator {
 
         self.unsettled.rearm();
         self.stats.batches_flushed += batch_count as u64;
+    }
+
+    /// Count one failed or rejected insert.
+    fn note_insert_error(&mut self) {
+        self.stats.errors += 1;
+        self.recent_errors.push_back(tokio::time::Instant::now());
+        if let Some(ref m) = self.metrics {
+            m.record_error();
+            // ClickHouse-specific terminal insert error.
+            m.record_clickhouse_insert_error();
+        }
+    }
+
+    /// How far back the `errors` and `insert_latency` signals look: always past the
+    /// flush tick that reads them, so neither ages out unread.
+    fn signal_window(&self) -> Duration {
+        SIGNAL_WINDOW + Duration::from_secs(self.config.buffer.flush_age_secs)
+    }
+
+    /// Set the scaling signals that describe the loader's own load: the most rows
+    /// buffered since the last call, the last insert's latency, and the failed
+    /// inserts of the last [`Self::signal_window`]. A latency older than that reads
+    /// 0, so an idle or recovered loader stops asking for pods.
+    fn feed_load_signals(&mut self) {
+        let window = self.signal_window();
+        while self
+            .recent_errors
+            .front()
+            .is_some_and(|at| at.elapsed() >= window)
+        {
+            self.recent_errors.pop_front();
+        }
+        if let Some(ref scaling) = self.scaling {
+            let latency = self
+                .last_insert
+                .filter(|(at, _)| at.elapsed() < window)
+                .map_or(0.0, |(_, seconds)| seconds);
+            scaling.set_component("buffer_depth", self.peak_buffered as f64);
+            scaling.set_component("insert_latency", latency);
+            scaling.set_component("errors", self.recent_errors.len() as f64);
+        }
     }
 
     /// Hand the DLQ rows only it can take, holding any it does not prove
@@ -1790,7 +1731,6 @@ impl Orchestrator {
             Placement::Refused { dropped, placed } => {
                 self.drop_broker_refused(&dropped);
                 self.count_placed(&placed);
-                self.dlq_placed.extend(placed_offsets(&dropped));
                 self.dlq_placed.extend(placed_offsets(&placed));
             }
             Placement::Closed => {
@@ -1811,27 +1751,22 @@ impl Orchestrator {
         }
     }
 
-    /// The placed dead letters' offsets a cycle with no batch may commit: each
-    /// partition's stays below the lowest offset still held anywhere, as the
-    /// flush cycle's commit does.
-    fn dlq_commit(&mut self, mut withheld: Vec<KafkaOffset>) -> Vec<KafkaOffset> {
-        withheld.extend(self.unsettled.offsets());
-        let placed = std::mem::take(&mut self.dlq_placed);
-        self.bounded_commit(placed, &withheld)
-    }
-
-    /// What to commit for the `written` offsets while `withheld` rows are
-    /// unwritten: everything below them, and what was written above them
-    /// earlier once they land.
-    fn bounded_commit(
+    /// What a flush cycle may commit of the `written` offsets and the placed dead
+    /// letters': each partition's stays below the lowest offset held anywhere,
+    /// `withheld` among them. Committed at receipt, only a commit that failed
+    /// there is left, because a lower offset would rewind the watermark.
+    fn cycle_commit(
         &mut self,
-        written: Vec<KafkaOffset>,
-        withheld: &[KafkaOffset],
+        mut written: Vec<KafkaOffset>,
+        mut withheld: Vec<KafkaOffset>,
     ) -> Vec<KafkaOffset> {
-        let mut ready = Vec::new();
-        self.ahead.release(&written, withheld, &mut ready);
-        ready.extend(committable_offsets(written, withheld));
-        ready
+        written.append(&mut self.dlq_placed);
+        withheld.extend(self.unsettled.offsets());
+        if self.commits_at_receipt {
+            written.clear();
+            withheld.clear();
+        }
+        self.ahead.release(written, &withheld)
     }
 
     /// Commit `offsets`, keeping them for a later commit if the broker does not
@@ -1863,26 +1798,56 @@ impl Orchestrator {
         self.dead_letters.extend(dead_letters);
     }
 
-    /// Dead-letter every record too deeply nested to parse, each counted and
-    /// carrying its reason.
+    /// Dead-letter every record too deeply nested to parse.
+    fn dead_letter_too_deep(&mut self, too_deep: Vec<crate::kafka::KafkaMessage>) {
+        let reason = crate::payload::depth::too_deep_reason();
+        self.dead_letter_unparsed(
+            too_deep,
+            "json_depth",
+            &reason,
+            Metrics::record_json_too_deep,
+        );
+    }
+
+    /// Dead-letter every record that would take more than `bound` bytes parsed.
+    fn dead_letter_too_costly(&mut self, too_costly: Vec<crate::kafka::KafkaMessage>, bound: u64) {
+        let reason = crate::payload::cost::too_costly_reason(bound);
+        self.dead_letter_unparsed(
+            too_costly,
+            "json_memory",
+            &reason,
+            Metrics::record_over_memory_bound,
+        );
+    }
+
+    /// Dead-letter every record refused before a parse for `reason`, each
+    /// counted by `count`.
     ///
     /// Where a sender waits on the record it is admitted first, so the DLQ's
     /// outcome answers that sender and a sibling split from the same message
     /// cannot answer it alone.
-    fn dead_letter_too_deep(&mut self, too_deep: Vec<crate::kafka::KafkaMessage>) {
-        if too_deep.is_empty() {
+    fn dead_letter_unparsed(
+        &mut self,
+        refused: Vec<crate::kafka::KafkaMessage>,
+        action: &'static str,
+        reason: &str,
+        count: fn(&Metrics),
+    ) {
+        if refused.is_empty() {
             return;
         }
-        let reason = crate::payload::depth::too_deep_reason();
-        let dead_letters = too_deep
+        let mut causes = super::coordinator::DlqCauses::default();
+        let dead_letters = refused
             .into_iter()
             .map(|msg| {
                 if let Some(ref m) = self.metrics {
-                    m.record_json_too_deep();
+                    count(m);
                 }
-                self.intake_dead_letter(msg, "json_depth", reason.clone())
+                causes.count(action, reason, None, reason, &msg);
+                self.intake_dead_letter(msg, reason.to_string())
             })
             .collect();
+        causes.log();
         self.queue_dead_letters(dead_letters);
     }
 
@@ -1895,6 +1860,7 @@ impl Orchestrator {
         if duplicated.is_empty() {
             return;
         }
+        let mut causes = super::coordinator::DlqCauses::default();
         let dead_letters = duplicated
             .into_iter()
             .map(|(msg, key)| {
@@ -1902,9 +1868,11 @@ impl Orchestrator {
                     m.record_duplicate_header();
                 }
                 let reason = crate::payload::header_keys::duplicate_header_reason(key);
-                self.intake_dead_letter(msg, "duplicate_header", reason)
+                causes.count("duplicate_header", key, None, &reason, &msg);
+                self.intake_dead_letter(msg, reason)
             })
             .collect();
+        causes.log();
         self.queue_dead_letters(dead_letters);
     }
 
@@ -1918,6 +1886,7 @@ impl Orchestrator {
             return;
         }
         let mut dead_letters = Vec::new();
+        let mut causes = super::coordinator::DlqCauses::default();
         for over in over_cap {
             if let Some(ref m) = self.metrics {
                 m.record_over_record_cap();
@@ -1949,11 +1918,13 @@ impl Orchestrator {
                     timestamp_ms,
                     token: token.clone(),
                 };
-                let mut letter = self.intake_dead_letter(part, "record_cap", reason);
+                causes.count("record_cap", "", None, &reason, &part);
+                let mut letter = self.intake_dead_letter(part, reason);
                 letter.records = span.records;
                 dead_letters.push(letter);
             }
         }
+        causes.log();
         self.queue_dead_letters(dead_letters);
     }
 
@@ -1961,14 +1932,12 @@ impl Orchestrator {
     fn intake_dead_letter(
         &mut self,
         msg: crate::kafka::KafkaMessage,
-        action: &str,
         reason: String,
     ) -> DeadLetter {
         // The ledger ignores a settle for a row it never admitted.
         if self.holds_answers {
             self.acks.admit(seq_of(msg.offset));
         }
-        super::coordinator::record_dlq_routed(action, &reason, &msg.location());
         let source = scalo::dlq::DlqSource::kafka(&*msg.topic, msg.partition, msg.offset);
         let entry = DlqEntry::new("loader", reason, Vec::from(msg.payload)).with_source(source);
         DeadLetter::new(entry, msg.token)
@@ -1984,35 +1953,34 @@ impl Orchestrator {
 
     /// Flush `batches`, or with none to flush hand the queued dead letters to
     /// the DLQ on their own.
+    ///
+    /// Before anything is written, every row of a partition whose lease has
+    /// ended is discarded from `batches`, `buffers`, `pending` and the holds.
+    /// What `buffers` and `pending` still hold then bounds the commit, so the
+    /// caller takes `batches` out of them first.
     async fn flush_or_settle(
         &mut self,
         inserter: &Inserter,
         transport: &TransportBackend,
         dlq: Option<&Arc<Dlq>>,
         mut batches: Vec<FlushBatch>,
-        still_held: Vec<KafkaOffset>,
         buffers: &mut BufferManager,
         pending: &mut PendingSchemaBuffer,
     ) {
+        self.discard_revoked(transport, &mut batches, buffers, pending);
+        let still_held = unplaced_offsets(self.unparsed(), buffers, pending);
         if batches.is_empty() {
-            self.discard_revoked(transport, &mut batches, buffers, pending);
             let dead_letters = self.take_queued_dead_letters();
             let dlq_deadline = tokio::time::Instant::now() + DLQ_ROUTE_DEADLINE;
             self.settle_dead_letters(transport, dlq, dead_letters, dlq_deadline)
                 .await;
             self.unsettled.rearm();
             self.forget_ended_ahead(transport);
-            let to_commit = if self.commits_at_receipt {
-                self.bounded_commit(Vec::new(), &[])
-            } else {
-                self.dlq_commit(still_held)
-            };
+            let to_commit = self.cycle_commit(Vec::new(), still_held);
             self.commit(transport, to_commit).await;
         } else {
-            self.flush_batches_transport(
-                inserter, transport, dlq, batches, still_held, buffers, pending,
-            )
-            .await;
+            self.flush_batches_transport(inserter, transport, dlq, batches, still_held)
+                .await;
         }
     }
 
@@ -2051,6 +2019,17 @@ impl Orchestrator {
         }
     }
 
+    /// Take in the leases a batch committed at receipt was read under. A
+    /// partition under another lease loses its owed commit, which would rewind
+    /// the next owner, and keeps its rows, whose only copy is here.
+    fn note_leases(&mut self, leases: Vec<PartitionRead>) {
+        for read in leases {
+            if self.leases.observe(&read.topic, read.partition, read.lease) {
+                self.ahead.forget(&read.topic, read.partition);
+            }
+        }
+    }
+
     /// Discard every row of a partition whose lease a revoke has ended, from
     /// `batches` about to be written and everywhere else this process holds
     /// one.
@@ -2061,7 +2040,8 @@ impl Orchestrator {
         buffers: &mut BufferManager,
         pending: &mut PendingSchemaBuffer,
     ) {
-        if self.leases.is_empty() {
+        // A row committed at receipt has its only copy here.
+        if self.leases.is_empty() || self.commits_at_receipt {
             return;
         }
         let ended = self
@@ -2088,9 +2068,125 @@ impl Orchestrator {
         purged.records()
     }
 
+    /// Records received and not yet parsed, split or not.
+    fn unparsed(&self) -> impl Iterator<Item = &crate::kafka::KafkaMessage> {
+        self.waiting.iter().chain(&self.received)
+    }
+
+    /// Whether any record received is not yet parsed.
+    fn has_unparsed(&self) -> bool {
+        self.unparsed().next().is_some()
+    }
+
+    /// Split the next received messages into one message per record, dead-letter
+    /// each record no parse may read, and leave the rest waiting to be parsed.
+    ///
+    /// Every later stage takes one message to be one record (#128, #184), and
+    /// the memory guard counts what each record later releases.
+    fn split_received(&mut self, autoparsers: &super::autoparse::Autoparsers) {
+        let limit = self.memory_guard.limit_bytes();
+        let next = take_slice(&mut self.received, value_share(limit));
+        self.memory_guard.release(admitted_bytes(&next));
+        let cap = record_cap(limit);
+        let pool = self.batch_engine.as_ref().map(|engine| engine.pool());
+        let bound = parse_bound(limit, pool.map_or(1, |pool| pool.max_threads()));
+        let mut fan = fan_out_batched_records(next, cap, self.part_bytes, bound);
+        if let Some(ref m) = self.metrics {
+            if fan.arrays > 0 {
+                m.record_batched_array_fanout(fan.arrays, fan.array_records);
+            }
+            if fan.ndjson > 0 {
+                m.record_batched_ndjson_fanout(fan.ndjson, fan.ndjson_records);
+            }
+        }
+        let mut records = fan.messages;
+        let parsed = autoparsers.apply(&mut records, pool.map(Arc::as_ref));
+        if !parsed.is_empty() {
+            fan.too_costly.extend(take_too_costly(&mut records, bound));
+            if let Some(ref m) = self.metrics {
+                m.record_autoparse(&parsed.hits, parsed.misses);
+            }
+        }
+        for msg in &records {
+            self.memory_guard.add_bytes(msg.admitted_bytes());
+            if self.holds_answers {
+                self.acks.admit(seq_of(msg.offset));
+            }
+        }
+        let received = records.len()
+            + fan.too_deep.len()
+            + fan.too_costly.len()
+            + fan.duplicated.len()
+            + fan.over_cap.len();
+        self.stats.messages_received += received as u64;
+        if let Some(ref m) = self.metrics {
+            for _ in 0..received {
+                m.record_received();
+            }
+        }
+        self.dead_letter_too_deep(fan.too_deep);
+        self.dead_letter_too_costly(fan.too_costly, bound);
+        self.dead_letter_duplicate_header(fan.duplicated);
+        self.dead_letter_over_cap(fan.over_cap, cap);
+        if self.waiting.is_empty() {
+            self.waiting = records;
+        } else {
+            self.waiting.append(&mut records);
+        }
+    }
+
+    /// Drop every record not yet parsed whose sender has been answered to
+    /// retry: the retry brings it again, and storing this copy only delays a
+    /// sender that can still be answered.
+    fn drop_expired(&mut self, transport: &TransportBackend) {
+        let now = tokio::time::Instant::now();
+        let mut last = None;
+        let mut expired = |msg: &mut crate::kafka::KafkaMessage| {
+            let seq = seq_of(msg.offset);
+            match last {
+                Some((asked, answer)) if asked == seq => answer,
+                _ => {
+                    let deadline = transport.hold_deadline(&[seq]);
+                    let answer = deadline.is_some_and(|deadline| deadline <= now);
+                    last = Some((seq, answer));
+                    answer
+                }
+            }
+        };
+        let whole: Vec<_> = self.received.extract_if(.., &mut expired).collect();
+        let split: Vec<_> = self.waiting.extract_if(.., &mut expired).collect();
+        if whole.is_empty() && split.is_empty() {
+            return;
+        }
+        for msg in &whole {
+            self.acks.admit(seq_of(msg.offset));
+        }
+        for msg in whole.iter().chain(&split) {
+            self.memory_guard.release(msg.admitted_bytes());
+            self.acks
+                .settle(seq_of(msg.offset), DeliveryStatus::Errored);
+        }
+        static EXPIRED_TS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if scalo::logger::log_debounced(&EXPIRED_TS, 60_000) {
+            warn!(
+                messages = whole.len(),
+                records = split.len(),
+                "Dropped unparsed records whose senders were answered to retry (max 1 per 60s)"
+            );
+        }
+    }
+
+    /// Whether the rows still in memory leave room to parse more: they take no
+    /// more than one share of the memory guard's limit.
+    fn has_room(&self, buffers: &BufferManager) -> bool {
+        buffers.pending_cost() + self.unsettled.cost()
+            <= value_share(self.memory_guard.limit_bytes())
+    }
+
     /// Remove every row read from `topic`/`partition` -- in `batches`, the
-    /// buffers, the pending-schema buffer, the holds and the queued dead
-    /// letters -- and release the bytes the memory guard tracked for them.
+    /// records waiting to be parsed, the buffers, the pending-schema buffer, the
+    /// holds and the queued dead letters -- and release the bytes the memory
+    /// guard tracked for them.
     fn purge_partition(
         &mut self,
         topic: &str,
@@ -2102,6 +2198,15 @@ impl Orchestrator {
         let mut purged = Purged::default();
         for batch in batches.iter_mut() {
             batch.purge_partition(topic, partition, &mut purged);
+        }
+        for unparsed in [&mut self.received, &mut self.waiting] {
+            unparsed.retain(|msg| {
+                let ended = msg.partition == partition && &*msg.topic == topic;
+                if ended {
+                    purged.record(msg.offset, msg.admitted_bytes());
+                }
+                !ended
+            });
         }
         buffers.purge_partition(topic, partition, &mut purged);
         pending.purge_partition(topic, partition, &mut purged);
@@ -2233,11 +2338,22 @@ impl Orchestrator {
             crate::metrics::count_dead_letters_dropped(DROPPED_NO_PAYLOAD, lost as u64);
         }
         if self.holds_answers {
-            for row in rows {
-                if let Some(offset) = &row.offset {
-                    self.acks
-                        .settle(seq_of(offset.offset), DeliveryStatus::Dropped);
-                }
+            self.settle_dropped(rows.iter().filter_map(|row| row.offset.clone()));
+        }
+    }
+
+    /// Settle records dropped for good. A sender waiting on one is answered, and
+    /// any other offset commits with the cycle's, or its partition's lag would
+    /// never clear and each restart would read the record again.
+    fn settle_dropped(&mut self, offsets: impl IntoIterator<Item = KafkaOffset>) {
+        if self.holds_answers {
+            for offset in offsets {
+                self.acks
+                    .settle(seq_of(offset.offset), DeliveryStatus::Dropped);
+            }
+        } else if !self.commits_at_receipt {
+            for offset in offsets {
+                self.ahead.place(&offset);
             }
         }
     }
@@ -2273,15 +2389,12 @@ impl Orchestrator {
         }
     }
 
-    /// Drop dead letters no DLQ can take: counted lost and under `reason`,
-    /// and released `Dropped` to a sender waiting on them, since a retry
-    /// would fail the same way at every hop.
+    /// Drop dead letters no DLQ can take: counted lost and under `reason`, and
+    /// settled as dropped, since a retry would fail the same way at every hop.
     fn drop_dead_letters(&mut self, dead_letters: &[DeadLetter], reason: &'static str) {
         self.record_rows_lost(dead_letters.iter().map(|letter| letter.records).sum());
         crate::metrics::count_dead_letters_dropped(reason, dead_letters.len() as u64);
-        if self.holds_answers {
-            self.settle_dead_letters_as(dead_letters, DeliveryStatus::Dropped);
-        }
+        self.settle_dropped(placed_offsets(dead_letters));
     }
 
     /// Drop dead letters the DLQ's broker refused for their size once every
@@ -2322,13 +2435,12 @@ impl Orchestrator {
             );
         }
         self.drop_dead_letters(&dropped, DROPPED_DLQ_LOAD);
-        self.dlq_placed.extend(placed_offsets(&dropped));
         kept
     }
 
-    /// Drop every batch held for the `dlq_load` table past
-    /// `schema.pending_max_age_secs`, the age a dead letter waiting for that
-    /// table's schema is retired at.
+    /// Drop every batch held for the `dlq_load` table once `ClickHouse` has
+    /// answered for `schema.pending_max_age_secs` that the table is missing, as
+    /// a dead letter waiting for its schema is. An outage never ages one.
     ///
     /// Each row is counted under `dlq_load` and its offset committed, and the
     /// record stays on its DLQ topic until retention.
@@ -2337,7 +2449,7 @@ impl Orchestrator {
         let dlq_load = &self.dlq_load;
         let expired = self
             .unsettled
-            .take_held_past(max_age, |table| dlq_load.loads_into(table));
+            .take_missing_past(max_age, |table| dlq_load.loads_into(table));
         for batch in expired {
             let rows = batch.rows.len();
             static HELD_TS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2346,13 +2458,13 @@ impl Orchestrator {
                     table = %batch.table,
                     rows,
                     max_age_secs = max_age.as_secs(),
-                    "Dead letters held for the dlq table past the pending-schema age cap -- dropped, never dead-lettered again, counted in pipeline_dead_letters_dropped_total (max 1 per 60s)"
+                    "Dead letters held for a missing dlq table past the pending-schema age cap -- dropped, never dead-lettered again, counted in pipeline_dead_letters_dropped_total (max 1 per 60s)"
                 );
             }
             self.memory_guard.release(batch.reserved_bytes());
             self.record_rows_lost(rows);
             crate::metrics::count_dead_letters_dropped(DROPPED_DLQ_LOAD, rows as u64);
-            self.dlq_placed.extend(batch.offsets);
+            self.settle_dropped(batch.offsets);
         }
     }
 
@@ -2456,12 +2568,14 @@ impl Orchestrator {
         }
         if !self.holds_answers {
             warn!(count = messages.len(), "Pending-schema messages to DLQ");
+            let mut causes = super::coordinator::DlqCauses::default();
             let dead_letters = messages
                 .into_iter()
                 .map(|(msg, reason)| {
-                    expire_pending(&self.memory_guard, &self.metrics, msg, &reason)
+                    expire_pending(&self.memory_guard, &self.metrics, msg, &reason, &mut causes)
                 })
                 .collect();
+            causes.log();
             self.queue_dead_letters(dead_letters);
             return;
         }
@@ -2569,7 +2683,7 @@ fn warn_restart_required(old: &Config, new: &Config) {
     if old.column_directives != new.column_directives {
         warn!("column_directives config changed — requires restart to take effect");
     }
-    // Under the routing hot path, so an edit here no longer rolls the pods.
+    // `routing` is a hot path, so an edit here doesn't roll the pods.
     if old.routing.dlq != new.routing.dlq {
         warn!("routing.dlq config changed -- requires restart to take effect");
     }
@@ -2681,6 +2795,30 @@ fn listed_to_read(
     tables
 }
 
+/// The listed tables a reload reads: each whose version `moved`, and each with
+/// no fresh schema in `cache`.
+fn listed_to_reread(
+    routing: &crate::config::RoutingConfig,
+    moved: &FxHashSet<String>,
+    cache: &SchemaCache,
+) -> Vec<String> {
+    listed_to_read(routing, |table, qualified| {
+        moved.contains(table) || cache.needs_refresh(qualified)
+    })
+}
+
+/// `tables` without each one `read` already holds an answer for.
+fn not_read(mut tables: Vec<String>, read: &VecDeque<TableResolutionResult>) -> Vec<String> {
+    let read: FxHashSet<&str> = read.iter().map(|result| result.table.as_str()).collect();
+    tables.retain(|table| !read.contains(table.as_str()));
+    tables
+}
+
+/// How far back the `errors` and `insert_latency` scaling signals look, on top of
+/// the flush age. Several KEDA polls long, so one poll that misses a failure
+/// doesn't hide it.
+const SIGNAL_WINDOW: Duration = Duration::from_mins(1);
+
 /// How long the start, or a reload, waits on the listed tables' columns before
 /// receiving without them.
 const LISTED_READ_WAIT: Duration = Duration::from_secs(5);
@@ -2737,35 +2875,10 @@ fn listed_resolution(schema: crate::clickhouse::TableSchema) -> TableResolutionR
     }
 }
 
-/// Full pending-schema buffer, as pressure on the inbound gate.
-#[derive(Default)]
-struct SchemaBufferFull(std::sync::atomic::AtomicBool);
-
-impl SchemaBufferFull {
-    fn set(&self, full: bool) {
-        self.0.store(full, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-impl PressureSource for SchemaBufferFull {
-    fn name(&self) -> &'static str {
-        "schema_buffer_full"
-    }
-
-    fn sample(&self) -> Pressure {
-        let full = self.0.load(std::sync::atomic::Ordering::Relaxed);
-        Pressure::new(if full { 1.0 } else { 0.0 })
-    }
-
-    fn is_hard(&self) -> bool {
-        true
-    }
-}
-
-/// The next resolution to apply: a configured one first, else the next read
+/// The next resolution to apply: a listed table's first, else the next read
 /// from `ClickHouse`. Cancel-safe, as `recv` is.
 async fn next_resolution(
-    configured: &mut std::collections::VecDeque<TableResolutionResult>,
+    configured: &mut VecDeque<TableResolutionResult>,
     reads: &mut mpsc::Receiver<TableResolutionResult>,
 ) -> Option<TableResolutionResult> {
     if let Some(result) = configured.pop_front() {
@@ -2857,9 +2970,9 @@ where
     }
 }
 
-/// Schema resolutions run at once. Each is three `system.columns` and comment
-/// queries, so a burst of new tables against a slow ClickHouse would otherwise
-/// pile up queries and memory without limit.
+/// Schema resolutions run at once. Each is a query on `system.columns` and one
+/// on `system.tables`, so a burst of new tables against a slow ClickHouse would
+/// otherwise pile up queries and memory without limit.
 const MAX_CONCURRENT_RESOLUTIONS: usize = 8;
 
 /// Resolve each table `requests` names, at most `limit` at a time, sending
@@ -3143,8 +3256,8 @@ const ABSENT_TABLE_CAPACITY: usize = 1024;
 /// rows it was waiting on -- a refused row is held and offered again.
 const DLQ_ROUTE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// How long a rejected Kafka commit holds the loop, so a commit the broker
-/// will never take costs each flush no more than this.
+/// How long a Kafka commit scalo gave up on is sent again. scalo itself retries
+/// a transient refusal for its own window, 60 s at most, inside one attempt.
 const COMMIT_RETRY_WINDOW: Duration = Duration::from_secs(2);
 
 /// First and longest wait between two attempts at a rejected Kafka commit.
@@ -3179,22 +3292,34 @@ fn seq_of(offset: i64) -> u64 {
     offset as u64
 }
 
-/// The offsets of `messages`, for a commit at receipt.
-fn received_offsets(messages: &[crate::kafka::KafkaMessage]) -> Vec<KafkaOffset> {
+/// The bytes the memory guard counts for `messages`.
+fn admitted_bytes(messages: &[crate::kafka::KafkaMessage]) -> u64 {
     messages
         .iter()
+        .map(crate::kafka::KafkaMessage::admitted_bytes)
+        .sum()
+}
+
+/// The offsets of `messages`, for a commit at receipt.
+fn received_offsets<'a>(
+    messages: impl Iterator<Item = &'a crate::kafka::KafkaMessage>,
+) -> Vec<KafkaOffset> {
+    messages
         .map(crate::kafka::KafkaMessage::kafka_offset)
         .collect()
 }
 
-/// Offsets whose only copy is in memory: rows in a buffer not yet flushed, and
-/// messages waiting on their table schema. A Kafka commit must stop below each.
-fn unplaced_offsets(
+/// Offsets whose only copy is in memory: records waiting to be parsed, rows in
+/// a buffer not yet flushed, and messages waiting on their table schema. A
+/// Kafka commit must stop below each.
+fn unplaced_offsets<'a>(
+    unparsed: impl Iterator<Item = &'a crate::kafka::KafkaMessage>,
     buffers: &BufferManager,
     pending: &super::pending_schema::PendingSchemaBuffer,
 ) -> Vec<KafkaOffset> {
     let mut offsets = buffers.lowest_pending_offsets();
     offsets.extend(pending.lowest_offsets());
+    offsets.extend(unparsed.map(crate::kafka::KafkaMessage::kafka_offset));
     offsets
 }
 
@@ -3214,6 +3339,32 @@ fn dlq_backends(config: &Config) -> (scalo::dlq::DlqConfig, Option<scalo::transp
     // The DLQ producer subscribes to nothing.
     let kafka = TransportAdapter::convert_config(&config.kafka, &config.routing, &[]);
     (dlq, Some(kafka))
+}
+
+/// The bytes a dead letter takes beside its payload and copied header: its
+/// reason, the longest topic name Kafka allows and the record's framing.
+const DEAD_LETTER_ENVELOPE: usize = 1_024;
+
+/// The most bytes of a message one dead-lettered part may hold, so the DLQ
+/// `config` builds writes it whole: half its payload cap, or half of what
+/// `message.max.bytes` leaves where that is less. Header values can be copied
+/// beside a payload, which at most doubles it.
+fn dlq_part_bytes(config: &Config) -> usize {
+    let (dlq, kafka) = dlq_backends(config);
+    let payload = dlq
+        .max_payload_bytes
+        .unwrap_or(scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES);
+    let message = kafka
+        .filter(|_| dlq.kafka.enabled)
+        .and_then(|kafka| {
+            kafka
+                .librdkafka_overrides
+                .get("message.max.bytes")?
+                .parse::<usize>()
+                .ok()
+        })
+        .map_or(usize::MAX, |max| max.saturating_sub(DEAD_LETTER_ENVELOPE));
+    (payload.min(message) / 2).max(1)
 }
 
 /// Start the DLQ the config asks for, or `None` when it is disabled or fails
@@ -3274,8 +3425,8 @@ fn log_schema_pause_edge(
         warn!(
             tables = ?pending.deepest_tables(SCHEMA_PAUSE_TABLES_LOGGED),
             pending = pending.len(),
-            "Pending-schema buffer is full -- intake stopped until these tables' schemas resolve, \
-             so senders get RESOURCE_EXHAUSTED (max 1 per 60s)"
+            "Pending-schema buffer is full -- intake stopped until these tables' schemas resolve: \
+             Kafka partitions pause, gRPC senders get RESOURCE_EXHAUSTED (max 1 per 60s)"
         );
         *logged = true;
     } else if !full && *logged {
@@ -3290,72 +3441,9 @@ fn log_schema_pause_edge(
 /// Tables a full pending-schema buffer names when it stops intake.
 const SCHEMA_PAUSE_TABLES_LOGGED: usize = 5;
 
-/// Which of a flush cycle's offsets may actually be committed.
-///
-/// Kafka's commit is a per-PARTITION watermark, not a per-message ack: scalo's
-/// `build_commit_tpl` takes the highest offset per partition and SETS it as
-/// `highest + 1`. A flush batch, though, is per TABLE, and one partition feeds
-/// many tables through `source_to_table`. So committing batch by batch buries
-/// whatever a sibling table withheld:
-///
-/// ```text
-/// partition 0: offset 100 -> dfe.foo, 101 -> dfe.bar, 102 -> dfe.foo
-/// batch dfe.foo [100, 102] succeeds -> commits partition 0 at 103
-/// batch dfe.bar [101]      withheld -> unreachable, in neither CH nor the DLQ
-/// ```
-///
-/// The watermark is therefore computed once for the whole cycle: on each
-/// partition, everything at or above the LOWEST withheld offset is dropped from
-/// the commit, so the stored watermark can never pass a row that still needs to
-/// come back. Rows above it re-deliver as duplicates, which is what at-least-
-/// once buys.
-///
-/// This also settles a second hazard: `BufferManager::get_ready_for_flush`
-/// iterates an `FxHashMap`, so batch order is nondeterministic and a low-offset
-/// batch committing after a high one would rewind the watermark. One commit
-/// per cycle cannot rewind.
-///
-/// `withheld` carries every offset whose row is not placed yet: rows in a buffer
-/// that was not ready to flush or waiting on a schema, and rows held for another
-/// attempt -- a batch whose insert failed, or a dead letter the DLQ refused.
-/// All of them bound the watermark, because the consumer never reads any of
-/// them again, so only an uncommitted offset brings one back after a crash.
-///
-/// `withheld` may name partitions absent from `committable` and vice versa;
-/// both are handled.
-fn committable_offsets(
-    committable: Vec<KafkaOffset>,
-    withheld: &[KafkaOffset],
-) -> Vec<KafkaOffset> {
-    if withheld.is_empty() {
-        return committable;
-    }
-
-    let mut floor: rustc_hash::FxHashMap<(&str, i32), i64> = rustc_hash::FxHashMap::default();
-    for off in withheld {
-        floor
-            .entry((&*off.topic, off.partition))
-            .and_modify(|lowest| {
-                if off.offset < *lowest {
-                    *lowest = off.offset;
-                }
-            })
-            .or_insert(off.offset);
-    }
-
-    committable
-        .into_iter()
-        .filter(|off| {
-            floor
-                .get(&(&*off.topic, off.partition))
-                .is_none_or(|lowest| off.offset < *lowest)
-        })
-        .collect()
-}
-
-/// Commit `offsets`, trying again for [`COMMIT_RETRY_WINDOW`] because a broker
-/// rejects a commit sent as its group changes generation, and dropping one for
-/// written rows lets the partition's next owner write them again.
+/// Commit `offsets`, trying again for [`COMMIT_RETRY_WINDOW`] because scalo
+/// hands back a commit sent under a generation the group has left, and dropping
+/// one for written rows lets the partition's next owner write them again.
 async fn commit_with_retry(transport: &TransportBackend, offsets: &[KafkaOffset]) -> Result<()> {
     let give_up = tokio::time::Instant::now() + COMMIT_RETRY_WINDOW;
     let mut waits = scalo::backoff::Backoff::new(COMMIT_RETRY_BASE, COMMIT_RETRY_MAX).delays();
@@ -3415,7 +3503,7 @@ fn report_discarded(transport: &TransportBackend, topic: &str, partition: i32, r
     transport.discarded_after_revoke(records);
 }
 
-/// Human-readable DLQ reason string for an expired / evicted / shutdown-drained
+/// Human-readable DLQ reason string for an expired or shutdown-drained
 /// pending-schema message.
 fn format_pending_reason(reason: &super::pending_schema::ExpireReason) -> String {
     use super::pending_schema::ExpireReason;
@@ -3423,20 +3511,17 @@ fn format_pending_reason(reason: &super::pending_schema::ExpireReason) -> String
         ExpireReason::AgeExceeded { age_ms, table } => {
             format!("schema_pending_timeout table={table} age_ms={age_ms}")
         }
-        ExpireReason::GlobalCapEviction { table } => {
-            format!("pending_schema_global_overflow table={table}")
-        }
         ExpireReason::Shutdown { table } => format!("schema_pending_shutdown table={table}"),
     }
 }
 
-/// Security-event category label for a pending-schema DLQ reason.
-fn pending_reason_label(reason: &super::pending_schema::ExpireReason) -> &'static str {
+/// Security-event category label for a pending-schema DLQ reason, and the
+/// table it names.
+fn pending_reason_label(reason: &super::pending_schema::ExpireReason) -> (&'static str, &str) {
     use super::pending_schema::ExpireReason;
     match reason {
-        ExpireReason::AgeExceeded { .. } => "schema_pending_timeout",
-        ExpireReason::GlobalCapEviction { .. } => "pending_schema_global_overflow",
-        ExpireReason::Shutdown { .. } => "schema_pending_shutdown",
+        ExpireReason::AgeExceeded { table, .. } => ("schema_pending_timeout", table),
+        ExpireReason::Shutdown { table } => ("schema_pending_shutdown", table),
     }
 }
 
@@ -3456,36 +3541,37 @@ fn dlq_accepts(dlq: Option<&Arc<Dlq>>) -> bool {
     dlq.is_some_and(|d| d.is_enabled())
 }
 
-/// Surface a batch's permanently rejected rows: a metric per row and one
-/// security event for the batch.
-fn note_permanent_rejects(metrics: &Option<Metrics>, table: &str, failed: &[FailedRow]) {
-    let Some(first) = failed.first() else {
-        return;
-    };
-    if let Some(m) = metrics {
-        for _ in failed {
-            m.record_permanent_reject(table);
-        }
-    }
-    let summary = format!(
-        "clickhouse_permanent_reject table={table}: {}",
-        first.reason
-    );
-    super::coordinator::record_dlq_routed(
-        "clickhouse_permanent_reject",
-        &summary,
-        &format!("table={table}"),
-    );
-}
-
-/// Give each rejected row the offset of its row in the batch, which the
-/// inserter cannot: the flush path hands it the batch without its offsets.
-fn attach_row_offsets(failed: &mut [FailedRow], offsets: &[KafkaOffset]) {
+/// Count a batch's permanently rejected rows by the server's code, `none` where
+/// the loader refused the row itself, and raise one security event for the batch.
+fn note_permanent_rejects(
+    metrics: Option<&Metrics>,
+    table: &str,
+    failed: &[FailedRow],
+) -> BTreeMap<String, u64> {
+    let mut codes: BTreeMap<Option<i32>, u64> = BTreeMap::new();
     for row in failed {
-        if row.offset.is_none() {
-            row.offset = offsets.get(row.row_index).cloned();
+        *codes.entry(row.code).or_default() += 1;
+    }
+    let codes: BTreeMap<String, u64> = codes
+        .into_iter()
+        .map(|(code, rows)| (code.map_or_else(|| "none".into(), |c| c.to_string()), rows))
+        .collect();
+    if let Some(m) = metrics {
+        for (code, rows) in &codes {
+            m.record_permanent_rejects(table, code, *rows);
         }
     }
+    if let Some(first) = failed.first() {
+        super::coordinator::record_dlq_routed(
+            "clickhouse_permanent_reject",
+            &format!(
+                "clickhouse_permanent_reject table={table}: {}",
+                first.reason
+            ),
+            &format!("table={table}"),
+        );
+    }
+    codes
 }
 
 /// The DLQ entry for one permanently rejected row, or `None` when there are
@@ -3652,19 +3738,38 @@ const TRANSPORT_START_STAGE: &str = "transport_start";
 /// waiting on a schema drains once it resolves.
 const PAUSED_INTAKE_POLL: Duration = Duration::from_millis(100);
 
-/// The next batch from the transport, or an empty one after a short idle
-/// while intake is paused.
+/// The longest the loop goes on parsing what it has received without polling a
+/// Kafka source, a small part of any `max.poll.interval.ms`.
+const SLICE_POLL_GAP: Duration = Duration::from_secs(5);
+
+/// A flush on the tick or of held rows that takes this long is followed by a
+/// poll of a Kafka source. An insert `ClickHouse` never answers takes its whole
+/// timeout, and a few in a row would pass `max.poll.interval.ms`.
+const SLOW_FLUSH: Duration = Duration::from_secs(1);
+
+/// What the loop does for its next records.
+#[derive(Clone, Copy)]
+enum Intake {
+    /// Receive up to this many messages from the transport.
+    Receive(usize),
+    /// Wait, with intake paused.
+    Idle,
+    /// Go straight on with records already received.
+    Skip,
+}
+
+/// The next batch from the transport, or an empty one while it is not read.
 async fn next_intake(
     transport: &TransportBackend,
-    open: bool,
-    max: usize,
+    intake: Intake,
+    max_bytes: u64,
 ) -> Result<ReceivedBatch> {
-    if open {
-        transport.recv(max).await
-    } else {
-        tokio::time::sleep(PAUSED_INTAKE_POLL).await;
-        Ok(ReceivedBatch::default())
+    match intake {
+        Intake::Receive(max) => return transport.recv(max, max_bytes).await,
+        Intake::Idle => tokio::time::sleep(PAUSED_INTAKE_POLL).await,
+        Intake::Skip => {}
     }
+    Ok(ReceivedBatch::default())
 }
 
 /// The bytes to hand the DLQ for one rejected row.
@@ -3686,11 +3791,11 @@ fn rejected_payload(payloads: &[Bytes], row: &FailedRow) -> Option<Vec<u8>> {
     row.row_json.clone().filter(|b| !b.is_empty())
 }
 
-/// The wire shape a producer used to put several records in one message.
+/// The wire shape of a message that holds several records.
 enum BatchShape {
-    /// A top-level JSON array of objects, as dfe-receiver forwarded (#128).
+    /// A top-level JSON array of objects, such as a batched POST (#128).
     Array,
-    /// Newline-separated JSON objects, as dfe-transform-elastic emits (#184).
+    /// Newline-separated JSON objects (#184).
     Ndjson,
 }
 
@@ -3710,6 +3815,8 @@ pub(crate) struct FanOut {
     pub(crate) messages: Vec<crate::kafka::KafkaMessage>,
     /// Records nested too deeply to parse, taken out before any stage reads them.
     pub(crate) too_deep: Vec<crate::kafka::KafkaMessage>,
+    /// Records that would take more memory parsed than one may, taken out the same way.
+    pub(crate) too_costly: Vec<crate::kafka::KafkaMessage>,
     /// Records carrying a header key more than once, with that key, taken out the same way.
     pub(crate) duplicated: Vec<(crate::kafka::KafkaMessage, &'static str)>,
     /// Messages holding more records than the cap, whole.
@@ -3733,21 +3840,65 @@ fn element_bytes(payload: &Bytes, element: &[u8]) -> Bytes {
     )
 }
 
-/// Twice the most events dfe-receiver takes in one request, so no batch DFE
-/// makes is over the cap however small the pod.
+/// Twice the most events dfe-receiver takes in one request, kept however small
+/// the pod.
 const MIN_RECORD_CAP: usize = 200_000;
 
 /// The most records one message may split into, for a memory guard of
-/// `limit_bytes`: the records themselves take at most a quarter of it.
+/// `limit_bytes`: above the floor, records with no fields and their rows take
+/// at most a quarter of it.
 fn record_cap(limit_bytes: u64) -> usize {
-    let per_record = size_of::<crate::kafka::KafkaMessage>() as u64;
-    usize::try_from(limit_bytes / 4 / per_record)
+    usize::try_from(limit_bytes / 4 / crate::payload::cost::RECORD)
         .unwrap_or(usize::MAX)
         .max(MIN_RECORD_CAP)
 }
 
+/// The most memory one record may take parsed, for a memory guard of
+/// `limit_bytes` and a pool of `workers`: two thirds of the limit between the
+/// records parsed at once, and never fewer than two.
+fn parse_bound(limit_bytes: u64, workers: usize) -> u64 {
+    value_share(limit_bytes) * 2 / workers.max(2) as u64
+}
+
+/// The memory parsed values may take in the rows held, and again in the records
+/// being parsed: a third of the memory guard's limit each, the last third left
+/// for payloads and insert bodies.
+pub(crate) const fn value_share(limit_bytes: u64) -> u64 {
+    limit_bytes / 3
+}
+
+/// Take the next of `waiting`, as many as fit `share` whatever they hold, and
+/// at least one. The rest of a message cut here holds its offset, and its
+/// sender's answer, until it is placed too.
+pub(crate) fn take_slice(
+    waiting: &mut Vec<crate::kafka::KafkaMessage>,
+    share: u64,
+) -> Vec<crate::kafka::KafkaMessage> {
+    let mut most = 0_u64;
+    let end = waiting.iter().position(|msg| {
+        let begins = most > 0;
+        most = most
+            .saturating_add(crate::payload::cost::at_most(&msg.payload))
+            .saturating_add(crate::payload::cost::RECORD);
+        begins && most > share
+    });
+    let rest = end.map_or_else(Vec::new, |end| waiting.split_off(end));
+    std::mem::replace(waiting, rest)
+}
+
+/// Take out every record that would take more than `bound` bytes parsed.
+fn take_too_costly(
+    messages: &mut Vec<crate::kafka::KafkaMessage>,
+    bound: u64,
+) -> impl Iterator<Item = crate::kafka::KafkaMessage> + '_ {
+    messages.extract_if(.., move |msg| {
+        crate::payload::cost::costs_more_than(&msg.payload, bound)
+    })
+}
+
 /// Expand every batched message into one message per record, then take out
-/// every record nested too deeply to parse or carrying a header key twice.
+/// every record nested too deeply or too costly to parse, or carrying a header
+/// key twice.
 ///
 /// This is the first thing done to a received batch, and pre-route and the
 /// processor both hand a record to sonic-rs, which recurses once per nesting
@@ -3756,14 +3907,17 @@ fn record_cap(limit_bytes: u64) -> usize {
 pub(crate) fn fan_out_batched_records(
     batch: Vec<crate::kafka::KafkaMessage>,
     max_records: usize,
+    part_bytes: usize,
+    parse_bound: u64,
 ) -> FanOut {
-    let mut fan = split_batched_records(batch, max_records);
+    let mut fan = split_batched_records(batch, max_records, part_bytes);
     fan.too_deep = fan
         .messages
         .extract_if(.., |msg| {
             crate::payload::depth::nests_too_deep(&msg.payload)
         })
         .collect();
+    fan.too_costly = take_too_costly(&mut fan.messages, parse_bound).collect();
     let mut keys = Vec::new();
     let duplicated: Vec<_> = fan
         .messages
@@ -3783,14 +3937,13 @@ pub(crate) fn fan_out_batched_records(
 /// consumer rather than at each producer in turn (#128, #184). Each element
 /// inherits its source message's topic, partition and offset, so a batch still
 /// commits as one unit and the memory guard counts the elements it will later
-/// release.
+/// release. A message past `max_records` is cut into parts of `part_bytes`
+/// instead.
 pub(crate) fn split_batched_records(
     batch: Vec<crate::kafka::KafkaMessage>,
     max_records: usize,
+    part_bytes: usize,
 ) -> FanOut {
-    // Half the DLQ's cut, so a part has room for the header values copied
-    // beside it.
-    let part_bytes = scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES / 2;
     if !batch.iter().any(|m| {
         crate::payload::opens_json_array(&m.payload)
             || crate::payload::has_ndjson_boundary(&m.payload)
@@ -3865,21 +4018,19 @@ pub(crate) fn split_batched_records(
     fan
 }
 
-/// Retire a message whose schema never arrived: surface it (security event
-/// and metric), release its tracked memory, and build its DLQ entry. The loss
-/// is surfaced, never silent (#36).
+/// Retire a message whose schema never arrived: surface it (in `causes` and a
+/// metric), release its tracked memory, and build its DLQ entry. The loss is
+/// surfaced, never silent (#36).
 fn expire_pending(
     memory_guard: &MemoryGuard,
     metrics: &Option<Metrics>,
     msg: crate::kafka::KafkaMessage,
     reason: &ExpireReason,
+    causes: &mut super::coordinator::DlqCauses,
 ) -> DeadLetter {
     let reason_str = format_pending_reason(reason);
-    super::coordinator::record_dlq_routed(
-        pending_reason_label(reason),
-        &reason_str,
-        &msg.location(),
-    );
+    let (label, table) = pending_reason_label(reason);
+    causes.count(label, table, None, &reason_str, &msg);
     if let Some(m) = metrics {
         m.record_pending_schema_expired();
     }
@@ -3891,19 +4042,82 @@ fn expire_pending(
 
 #[cfg(test)]
 mod tests {
+    /// Bytes a part holds where a test cuts none.
+    const PART: usize = usize::MAX;
+
+    /// Every part of an over-cap message fits the DLQ the config builds, at its
+    /// payload cap and under a smaller `message.max.bytes`, header values copied
+    /// beside a record included. A record over the cap keeps its start.
+    #[tokio::test]
+    async fn a_part_is_never_cut_or_refused_by_the_dlq_the_config_builds() {
+        let config = |max: Option<&str>| {
+            let mut config = Config::default();
+            config.kafka.brokers = vec!["127.0.0.1:1".to_string()];
+            config.kafka.allow_insecure_transport = true;
+            config.routing.dlq.mode = "kafka_only".to_string();
+            if let Some(max) = max {
+                config
+                    .kafka
+                    .librdkafka_overrides
+                    .insert("message.max.bytes".to_string(), max.to_string());
+            }
+            config
+        };
+        // All of the record is a header value, which the entry holds twice.
+        let record = |bytes: usize| format!(r#"{{"_tags":"{}"}}"#, "x".repeat(bytes));
+        for (max, part_bytes) in [
+            (None, 262_144),
+            (Some("20000000"), 262_144),
+            (Some("300000"), 149_488),
+            (Some("20000"), 9_488),
+        ] {
+            let config = config(max);
+            assert_eq!(dlq_part_bytes(&config), part_bytes, "{max:?}");
+            let dlq = spawn_dlq(&config).expect("the DLQ starts");
+            let mut orchestrator = Orchestrator::new(config);
+            // One record fills a part, and small ones share the rest.
+            let full = record(part_bytes - 13);
+            assert_eq!(full.len() + 1, part_bytes);
+            let batch = format!("{full}\n{}", "{\"a\":\"\\\"\"}\n".repeat(part_bytes / 4));
+            let topic = "t".repeat(249);
+            let mut msg = msg_at(1, batch.as_bytes());
+            msg.topic = topic.into();
+            let fan = fan_out_batched_records(vec![msg], 1, orchestrator.part_bytes, u64::MAX);
+            orchestrator.dead_letter_over_cap(fan.over_cap, 1);
+            let parts = orchestrator.take_queued_dead_letters();
+            assert!(parts.len() > 2, "{max:?}: {} parts", parts.len());
+            for part in parts {
+                let capped = dlq.cap(part.entry);
+                assert!(!capped.truncated, "{max:?} cut a part");
+                assert!(dlq.refusal(&capped).is_none(), "{max:?} refused a part");
+            }
+        }
+
+        let recorder = crate::metrics::counting::CountingRecorder::default();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let config = config(None);
+        let dlq = spawn_dlq(&config).expect("the DLQ starts");
+        let whole = record(600_000);
+        let cut = dlq.cap(DlqEntry::new("loader", "r", whole.clone().into_bytes()));
+        assert!(cut.truncated && whole.as_bytes().starts_with(&cut.payload));
+        assert_eq!(cut.original_bytes, Some(whole.len()));
+        assert_eq!(recorder.total("dlq_payload_truncated_total"), 1);
+    }
+
     #[test]
     fn a_message_over_the_record_cap_is_kept_whole() {
         for (payload, records) in [
             (&br#"[{"a":1},{"a":2},{"a":3},{"a":4}]"#[..], 4),
             (&b"{}\n{}\n{}\n{}\n{}\n"[..], 5),
         ] {
-            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records - 1);
+            let fan =
+                fan_out_batched_records(vec![msg_at(1, payload)], records - 1, PART, u64::MAX);
             assert!(fan.messages.is_empty(), "nothing is split out of it");
             let over = &fan.over_cap[0];
             assert_eq!((&over.msg.payload[..], over.records), (payload, records));
             assert_eq!(over.parts.len(), 1, "a short message is one part");
 
-            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records);
+            let fan = fan_out_batched_records(vec![msg_at(1, payload)], records, PART, u64::MAX);
             assert_eq!(fan.messages.len(), records, "at the cap it splits");
             assert!(fan.over_cap.is_empty());
         }
@@ -3911,11 +4125,121 @@ mod tests {
 
     #[test]
     fn the_record_cap_follows_the_memory_limit_and_never_drops_under_its_floor() {
-        let per_record = size_of::<crate::kafka::KafkaMessage>() as u64;
         assert_eq!(record_cap(0), MIN_RECORD_CAP);
-        assert_eq!(record_cap(1_000_000 * 4 * per_record), 1_000_000);
-        // The figure docs/operations.md gives for the chart's 512 MiB limit.
-        assert_eq!(record_cap(512 * 1024 * 1024 * 85 / 100), 792_257);
+        assert_eq!(
+            record_cap(1_000_000 * 4 * crate::payload::cost::RECORD),
+            1_000_000
+        );
+        // The figures docs/operations.md gives for a 512 MiB and a 4 GiB pod.
+        let guard = |pod_mib: u64| pod_mib * 1024 * 1024 * 85 / 100;
+        assert_eq!(record_cap(guard(512)), MIN_RECORD_CAP);
+        assert_eq!(record_cap(guard(4096)), 702_061);
+    }
+
+    #[test]
+    fn a_record_over_its_memory_bound_is_taken_out_whole_and_its_batch_stays() {
+        let costly = format!(r#"{{"n":[{}1]}}"#, "1,".repeat(100_000));
+        let batch = format!("{{\"n\":1}}\n{costly}\n{{\"n\":3}}\n");
+        let bound = 1_000_000;
+        assert!((costly.len() as u64) < bound, "its length alone would pass");
+
+        let fan = fan_out_batched_records(
+            vec![
+                msg_at(1, costly.as_bytes()),
+                msg_at(2, batch.as_bytes()),
+                msg_at(3, br#"{"n":4}"#),
+            ],
+            usize::MAX,
+            PART,
+            bound,
+        );
+        assert_eq!(offsets(&fan.messages), vec![2, 2, 3]);
+        assert_eq!(offsets(&fan.too_costly), vec![1, 2]);
+        assert!(
+            fan.too_costly
+                .iter()
+                .all(|m| m.payload == costly.as_bytes())
+        );
+    }
+
+    /// The records parsed at once never take more than two thirds of the limit.
+    #[test]
+    fn the_parse_bound_is_shared_by_the_workers() {
+        let limit = 300_000_000;
+        for (workers, bound) in [(0, 100), (1, 100), (2, 100), (4, 50), (32, 6)] {
+            assert_eq!(parse_bound(limit, workers) / 1_000_000, bound, "{workers}");
+        }
+    }
+
+    /// A slice closes before the record that could take it past the share.
+    #[test]
+    fn a_slice_holds_the_records_that_fit_the_share_and_at_least_one() {
+        let topic: Arc<str> = Arc::from("dfe.events");
+        // Room for 100 bytes in three records.
+        let share = 10 * crate::payload::cost::at_most(&[0; 10]) + 3 * crate::payload::cost::RECORD;
+        for (case, sizes, slices) in [
+            (
+                "all fit",
+                &[(1, 10), (2, 40), (3, 50)][..],
+                &[&[1, 2, 3][..]][..],
+            ),
+            ("one over", &[(1, 60), (2, 60), (3, 10)], &[&[1], &[2, 3]]),
+            (
+                "larger than the share",
+                &[(1, 500), (2, 500), (3, 1)],
+                &[&[1], &[2], &[3]],
+            ),
+            (
+                "small records, which cost more than their bytes",
+                &[(1, 1), (2, 1), (3, 1), (4, 70), (5, 10), (6, 1)],
+                &[&[1, 2, 3, 4, 5], &[6]],
+            ),
+            (
+                "one message of many records",
+                &[(1, 10), (2, 60), (2, 60), (2, 60), (3, 10)],
+                &[&[1, 2], &[2], &[2, 3]],
+            ),
+        ] {
+            let mut waiting: Vec<_> = sizes
+                .iter()
+                .map(|(offset, size)| crate::kafka::KafkaMessage {
+                    topic: Arc::clone(&topic),
+                    ..msg_at(*offset, &vec![b'1'; *size])
+                })
+                .collect();
+            for want in slices {
+                assert_eq!(offsets(&take_slice(&mut waiting, share)), *want, "{case}");
+            }
+            assert!(waiting.is_empty(), "{case}");
+        }
+    }
+
+    /// Rows buffered and rows held after a failed insert both fill the room.
+    #[test]
+    fn rows_in_memory_leave_no_room_past_the_share() {
+        let mut orchestrator = Orchestrator::new(Config::default());
+        let share = value_share(orchestrator.memory_guard.limit_bytes());
+        let mut buffers = staged_buffers();
+        let push = |buffers: &mut BufferManager, cost| {
+            buffers.push_reserved("dfe.foo", serde_json::Map::new(), None, None, 0, cost);
+        };
+        push(&mut buffers, share);
+        assert!(orchestrator.has_room(&buffers));
+        push(&mut buffers, 1);
+        assert!(!orchestrator.has_room(&buffers));
+
+        buffers.flush_all();
+        push(&mut buffers, share);
+        let mut row = serde_json::Map::new();
+        row.insert("message".into(), "text".into());
+        let mut failed = staged_buffers();
+        failed.push("dfe.foo", row, None, None);
+        for batch in failed.flush_all() {
+            orchestrator.unsettled.hold(batch, false);
+        }
+        assert!(!orchestrator.has_room(&buffers));
+        orchestrator.unsettled.take();
+        assert!(orchestrator.has_room(&buffers));
     }
 
     /// The bytes tracked for a record grow with the struct that holds it.
@@ -4011,6 +4335,57 @@ mod tests {
         ServerState::new(Metrics::new(&manager), scaling)
     }
 
+    #[test_case::test_case(5 ; "the default flush age")]
+    #[test_case::test_case(3_600 ; "a flush age past the window alone")]
+    #[tokio::test(start_paused = true)]
+    async fn the_load_signals_fall_back_to_zero_on_a_recovered_loader(flush_age: u64) {
+        let mut config = Config::default();
+        config.buffer.flush_age_secs = flush_age;
+        let scaling = Arc::new(ScalingPressure::new(
+            scalo::scaling::ScalingPressureConfig::default(),
+            config.scaling.components(),
+        ));
+        let mut orchestrator = Orchestrator::new(config).with_scaling(Arc::clone(&scaling));
+        let window = orchestrator.signal_window().as_secs();
+        assert!(window > flush_age, "a signal ages out before the next tick");
+
+        // Each step: seconds since the last, inserts failing then, the seconds an
+        // insert took, the most rows buffered, and the depth, latency and errors read.
+        for (step, (wait, failed, took, rows, read)) in [
+            (0, 0, None, 0, [0.0, 0.0, 0.0]),
+            (0, 3, Some(2.0), 40, [40.0, 2.0, 3.0]),
+            (30, 2, None, 7, [7.0, 2.0, 5.0]),
+            (window - 31, 0, None, 0, [0.0, 2.0, 5.0]),
+            (1, 0, None, 0, [0.0, 0.0, 2.0]),
+            (30, 0, Some(0.5), 0, [0.0, 0.5, 0.0]),
+            (10 * window, 1, None, 0, [0.0, 0.0, 1.0]),
+            (window, 0, None, 0, [0.0, 0.0, 0.0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            for _ in 0..failed {
+                orchestrator.note_insert_error();
+            }
+            if let Some(seconds) = took {
+                orchestrator.last_insert = Some((tokio::time::Instant::now(), seconds));
+            }
+            orchestrator.peak_buffered = rows;
+            orchestrator.feed_load_signals();
+            let components = scaling.snapshot().components;
+            let signals = ["buffer_depth", "insert_latency", "errors"].map(|name| {
+                components
+                    .iter()
+                    .find(|c| c.name == name)
+                    .map_or(f64::NAN, |c| c.raw_value)
+            });
+            assert_eq!(signals, read, "step {step}");
+        }
+        assert_eq!(scaling.calculate(), 0.0, "a recovered loader asks for pods");
+        assert_eq!(orchestrator.stats.errors, 6, "the total still counts each");
+    }
+
     /// A port bound then released, so nothing answers on it.
     fn closed_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
@@ -4094,7 +4469,7 @@ mod tests {
             br#"[{"_source": "syslog", "n": 1}, {"_source": "syslog", "n": 2}]"#,
         );
         let received = Arc::clone(&source.token.as_ref().expect("msg_at carries a token").topic);
-        let fan = fan_out_batched_records(vec![source], usize::MAX);
+        let fan = fan_out_batched_records(vec![source], usize::MAX, PART, u64::MAX);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -4124,7 +4499,7 @@ mod tests {
     #[test]
     fn an_unbatched_batch_is_returned_untouched() {
         let batch = vec![msg_at(1, br#"{"a": 1}"#), msg_at(2, br#"{"b": 2}"#)];
-        let fan = fan_out_batched_records(batch, usize::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
 
         assert_eq!(fan.arrays, 0);
         assert_eq!(fan.array_records, 0);
@@ -4142,7 +4517,7 @@ mod tests {
             msg_at(2, br#"[{"b": 2}, {"c": 3}]"#),
             msg_at(3, br"[1, 2, 3]"),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
 
         assert_eq!(fan.arrays, 1);
         assert_eq!(fan.array_records, 2);
@@ -4164,7 +4539,12 @@ mod tests {
     fn the_split_bytes_equal_what_the_memory_guard_will_release() {
         // The guard is fed after the split, so the two must agree or the
         // accounting drifts every batch.
-        let fan = fan_out_batched_records(vec![msg_at(9, br#"[{"a": 1}, {"b": 2}]"#)], usize::MAX);
+        let fan = fan_out_batched_records(
+            vec![msg_at(9, br#"[{"a": 1}, {"b": 2}]"#)],
+            usize::MAX,
+            PART,
+            u64::MAX,
+        );
         let admitted: usize = fan.messages.iter().map(|m| m.payload.len()).sum();
         assert_eq!(admitted, br#"{"a": 1}"#.len() + br#"{"b": 2}"#.len());
     }
@@ -4181,7 +4561,7 @@ mod tests {
 {"n": 4}
 {"n": 5}
 "#;
-        let fan = fan_out_batched_records(vec![msg_at(11, batch)], usize::MAX);
+        let fan = fan_out_batched_records(vec![msg_at(11, batch)], usize::MAX, PART, u64::MAX);
 
         assert_eq!(fan.ndjson, 1);
         assert_eq!(fan.ndjson_records, 5);
@@ -4206,7 +4586,7 @@ mod tests {
             msg_at(1, br#"[{"a": 1}, {"b": 2}]"#),
             msg_at(2, b"{\"c\": 3}\n{\"d\": 4}\n{\"e\": 5}"),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
 
         assert_eq!((fan.arrays, fan.array_records), (1, 2));
         assert_eq!((fan.ndjson, fan.ndjson_records), (1, 3));
@@ -4274,7 +4654,7 @@ mod tests {
                     msg_at(5, in_ndjson.as_bytes()),
                 ];
 
-                let fan = fan_out_batched_records(batch, usize::MAX);
+                let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
                 pre_route(&fan.messages);
 
                 // The array cannot be split without parsing its deep element, so
@@ -4314,6 +4694,8 @@ mod tests {
                     msg_at(4, batch_over.as_bytes()),
                 ],
                 usize::MAX,
+                PART,
+                u64::MAX,
             );
 
             assert_eq!(offsets(&fan.messages), vec![1, 3, 3]);
@@ -4336,7 +4718,7 @@ mod tests {
             msg_at(5, b"{\"n\":5}\n{\"_org_id\":\"a\",\"_org_id\":\"b\"}"),
             msg_at(6, br#"[{"n":6},{"_source":"x","_source":"y"}]"#),
         ];
-        let fan = fan_out_batched_records(batch, usize::MAX);
+        let fan = fan_out_batched_records(batch, usize::MAX, PART, u64::MAX);
 
         assert_eq!(offsets(&fan.messages), vec![1, 5, 6]);
         let duplicated: Vec<(i64, &str)> = fan
@@ -4383,8 +4765,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // CaptureOverrides tests moved to capture.rs
-
     #[test]
     fn test_orchestrator_with_shared_config() {
         let config = Config::default();
@@ -4422,6 +4802,7 @@ mod tests {
                     offset: 10 + i as i64,
                     token: None,
                 }),
+                code: None,
                 reason: reason.to_string(),
                 row_json: None,
             })
@@ -4520,18 +4901,18 @@ mod tests {
         settle(&mut orchestrator, Some(&dlq), dead_letters, in_30s()).await;
         assert_eq!(orchestrator.stats().messages_dlq, 2);
 
-        let committed = orchestrator.dlq_commit(Vec::new());
+        let committed = orchestrator.cycle_commit(Vec::new(), Vec::new());
         let offsets: Vec<(i32, i64)> = committed.iter().map(|o| (o.partition, o.offset)).collect();
         assert_eq!(offsets, [(0, 10), (0, 11)], "the placed rows' offsets");
         assert!(
-            orchestrator.dlq_commit(Vec::new()).is_empty(),
+            orchestrator.cycle_commit(Vec::new(), Vec::new()).is_empty(),
             "committed once"
         );
 
         let more = rejected_entries(&payloads, &rejected_rows(2, "code 117"));
         settle(&mut orchestrator, Some(&dlq), more, in_30s()).await;
         let held = vec![KafkaOffset::new("dfe-events", 0, 11)];
-        let committed = orchestrator.dlq_commit(held);
+        let committed = orchestrator.cycle_commit(Vec::new(), held);
         assert!(
             committed.iter().all(|o| o.offset < 11),
             "a held offset bounds the commit: {committed:?}"
@@ -4570,13 +4951,14 @@ mod tests {
                 token: Some(rejected.clone()),
                 ..offset("dfe-events", 3, 70)
             }),
+            code: None,
             reason: "code 117".to_string(),
             row_json: None,
         };
         dead_letters.extend(rejected_entries(&[Bytes::from_static(b"{}")], &[row]));
         settle(&mut orchestrator, Some(&dlq), dead_letters, in_30s()).await;
 
-        let mut committed = orchestrator.dlq_commit(Vec::new());
+        let mut committed = orchestrator.cycle_commit(Vec::new(), Vec::new());
         committed.sort_by_key(|o| o.partition);
         assert_eq!(committed.len(), 2, "{committed:?}");
         for (placed, received) in committed.iter().zip([&refused, &rejected]) {
@@ -4977,6 +5359,7 @@ mod tests {
                 offset: 77,
                 token: None,
             }),
+            code: None,
             reason: "RowBinary encode: encoding error for column 'source_ip': invalid IP address"
                 .to_string(),
             row_json: None,
@@ -5032,6 +5415,7 @@ mod tests {
         let failed = vec![FailedRow {
             row_index: 0,
             offset: Some(offset("dfe-events", 0, 10)),
+            code: None,
             reason: "code 117".to_string(),
             row_json: Some(br#"{"_raw":"{\"user\":\"kaz\"}"}"#.to_vec()),
         }];
@@ -5066,6 +5450,7 @@ mod tests {
         let failed = FailedRow {
             row_index: 0,
             offset: None,
+            code: None,
             reason: "code 117".to_string(),
             row_json: Some(row_bytes.clone()),
         };
@@ -5083,6 +5468,7 @@ mod tests {
         let nothing = FailedRow {
             row_index: 0,
             offset: None,
+            code: None,
             reason: "code 117".to_string(),
             row_json: None,
         };
@@ -5294,6 +5680,11 @@ mod tests {
                 );
             } else {
                 assert!(released.is_empty(), "nothing was admitted to release");
+                assert_eq!(
+                    committed(&mut orchestrator),
+                    [41],
+                    "the dropped row's offset never commits"
+                );
             }
         }
         dlq.shutdown().await.expect("stop the DLQ");
@@ -5351,6 +5742,95 @@ mod tests {
         }
     }
 
+    /// The offsets a cycle with no batch commits.
+    fn committed(orchestrator: &mut Orchestrator) -> Vec<i64> {
+        let commit = orchestrator.cycle_commit(Vec::new(), Vec::new());
+        commit.iter().map(|off| off.offset).collect()
+    }
+
+    /// A commit made at receipt that the broker refused is owed whole. A row still
+    /// held below it would send the partition back over rows already written.
+    #[test_case::test_case(true, &[9] ; "committed at receipt")]
+    #[test_case::test_case(false, &[4] ; "committed once written")]
+    fn a_held_row_lowers_only_a_commit_made_once_written(at_receipt: bool, want: &[i64]) {
+        let mut orchestrator = Orchestrator::new(Config::default());
+        orchestrator.commits_at_receipt = at_receipt;
+        let at = |offset| KafkaOffset::new("events_land", 0, offset);
+        orchestrator.ahead.owe(&[at(3), at(9)]);
+        let commit = orchestrator.cycle_commit(Vec::new(), vec![at(5)]);
+        let commit: Vec<i64> = commit.iter().map(|off| off.offset).collect();
+        assert_eq!(commit, want);
+    }
+
+    /// The partition's next owner reads a dropped record again, and committing it
+    /// from here could move that owner's offset back.
+    #[tokio::test]
+    async fn a_dropped_record_is_not_committed_once_its_partition_moves() {
+        for revoked in [false, true] {
+            let mut orchestrator = Orchestrator::new(Config::default());
+            let dropped = vec![dead_letter_on("dfe_loader_dlq", 5)];
+            settle(&mut orchestrator, None, dropped, in_30s()).await;
+            if revoked {
+                orchestrator.purge_partition(
+                    "dfe_loader_dlq",
+                    0,
+                    &mut [],
+                    &mut BufferManager::new(&crate::config::BufferConfig::default()),
+                    &mut PendingSchemaBuffer::new(PendingSchemaConfig::from_schema_config(
+                        &crate::config::SchemaConfig::default(),
+                    )),
+                );
+            }
+            let commit = committed(&mut orchestrator);
+            assert_eq!(commit, if revoked { vec![] } else { vec![5] });
+        }
+    }
+
+    /// The intake checks a record before autoparse rewrites it, so what the parser
+    /// writes has to stay inside the same bounds.
+    #[test]
+    fn an_autoparsed_record_stays_inside_the_intake_guards() {
+        let mut config = Config::default();
+        config.routing.external_topics = vec![crate::config::ExternalTopic {
+            topic: "dfe.events".to_string(),
+            org_id: "acme".to_string(),
+            allowed_org_ids: vec![],
+            source: "fw".to_string(),
+            allowed_sources: vec![],
+            autoparse: crate::config::AutoparseConfig {
+                enabled: true,
+                candidates: None,
+            },
+        }];
+        let parsers = super::super::autoparse::Autoparsers::new(&config);
+        let nested = [("<a>", "</a>"), ("<a><a/>", "</a>"), ("<a b='c'>", "</a>")]
+            .into_iter()
+            .flat_map(|(open, close)| {
+                (28..=66).map(move |depth| (open.repeat(depth) + "1" + &close.repeat(depth), false))
+            });
+        let repeated = [
+            "<_org_id _org_id='a'>b</_org_id>",
+            "CEF:0|A|F|1.0|100|b|5|_org_id=a _org_id=b",
+            "LEEF:1.0|A|F|1.0|100|_source=a\t_source=b",
+            r#"{"version":"1.1","host":"h","short_message":"m","__org_id":"a","__org_id":"b"}"#,
+        ]
+        .map(|record| (record.to_string(), true));
+        let mut parsed = 0;
+        for (payload, must_parse) in nested.chain(repeated) {
+            let mut orchestrator = Orchestrator::new(config.clone());
+            orchestrator.received = vec![msg_at(1, payload.as_bytes())];
+            orchestrator.split_received(&parsers);
+            let record = &orchestrator.waiting[0].payload;
+            let rewritten = *record != payload.as_bytes();
+            assert!(rewritten || !must_parse, "{payload} was not parsed");
+            parsed += usize::from(rewritten);
+            assert!(!crate::payload::depth::nests_too_deep(record), "{payload}");
+            let twice = crate::payload::header_keys::duplicated_header_key(record);
+            assert_eq!(twice, None, "{payload}");
+        }
+        assert!(parsed > 60, "{parsed} records were parsed");
+    }
+
     /// A dead letter of the record read from `topic` at `offset`.
     fn dead_letter_on(topic: &str, offset: i64) -> DeadLetter {
         DlqEntry::new(
@@ -5383,6 +5863,8 @@ mod tests {
                 token: None,
             }],
             usize::MAX,
+            PART,
+            u64::MAX,
         );
         assert_eq!(
             offsets(&fan.too_deep),
@@ -5436,7 +5918,7 @@ mod tests {
             "a dropped dead letter is never held"
         );
         let mut committed: Vec<(String, i64)> = orchestrator
-            .dlq_commit(Vec::new())
+            .cycle_commit(Vec::new(), Vec::new())
             .iter()
             .map(|o| (o.topic.to_string(), o.offset))
             .collect();
@@ -5446,7 +5928,6 @@ mod tests {
             committed,
             [
                 ("dfe_fetcher_dlq", 3),
-                ("dfe_loader_dlq", 5),
                 ("dfe_loader_dlq", 41),
                 ("dfe_receiver_dlq", 9),
                 ("main_land", 7)
@@ -5623,37 +6104,29 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_row_takes_its_offset_from_the_batch_by_index() {
-        // The inserter sees the batch without offsets, so every row it rejects
-        // arrives naming none; without one a refused dead letter bounds nothing.
-        let mut failed: Vec<FailedRow> = [1, 3, 9]
-            .into_iter()
-            .map(|row_index| FailedRow {
-                row_index,
-                offset: None,
-                reason: "code 469".to_string(),
-                row_json: None,
-            })
-            .collect();
-        failed.push(FailedRow {
-            row_index: 0,
-            offset: Some(offset("other", 2, 5)),
-            reason: "code 469".to_string(),
-            row_json: None,
-        });
-        let batch: Vec<KafkaOffset> = (40..44).map(|off| offset("dfe-events", 0, off)).collect();
+    fn a_rejected_batch_is_counted_by_code_and_names_the_rows_with_none() {
+        let mut failed = rejected_rows(4, "refused");
+        failed[0].code = Some(469);
+        failed[1].code = Some(117);
+        failed[3].code = Some(469);
+        let manager =
+            scalo::metrics::MetricsManager::with_config(scalo::metrics::MetricsConfig::offline(""));
+        let metrics = Metrics::new(&manager);
+        let recorder = crate::metrics::counting::CountingRecorder::default();
+        let _local = metrics::set_default_local_recorder(&recorder);
 
-        attach_row_offsets(&mut failed, &batch);
+        let logged = note_permanent_rejects(Some(&metrics), "dfe.main", &failed);
 
-        let named: Vec<Option<i64>> = failed
-            .iter()
-            .map(|row| row.offset.as_ref().map(|o| o.offset))
-            .collect();
+        let want = [("117", 1), ("469", 2), ("none", 1)];
         assert_eq!(
-            named,
-            vec![Some(41), Some(43), None, Some(5)],
-            "each row names its own batch offset, and one it already had stays"
+            logged,
+            want.map(|(code, rows)| (code.to_string(), rows)).into()
         );
+        let counter = crate::metrics::names::PERMANENT_REJECT_TOTAL;
+        for (code, rows) in want {
+            assert_eq!(recorder.labelled(counter, "code", code), rows, "{code}");
+        }
+        assert_eq!(recorder.labelled(counter, "table", "dfe.main"), 4);
     }
 
     /// Rows 0 and 2 carry payloads; row 1 carries neither a raw payload nor a
@@ -5665,15 +6138,17 @@ mod tests {
             Bytes::from_static(b"{\"n\":2}"),
         ];
         let batch: Vec<KafkaOffset> = (40..43).map(|off| offset("dfe-events", 0, off)).collect();
-        let mut failed: Vec<FailedRow> = (0..3)
-            .map(|row_index| FailedRow {
+        let failed: Vec<FailedRow> = batch
+            .iter()
+            .enumerate()
+            .map(|(row_index, offset)| FailedRow {
                 row_index,
-                offset: None,
+                offset: Some(offset.clone()),
+                code: None,
                 reason: "code 117".to_string(),
                 row_json: None,
             })
             .collect();
-        attach_row_offsets(&mut failed, &batch);
         (payloads, batch, failed)
     }
 
@@ -5738,7 +6213,7 @@ mod tests {
             );
         }
         for batch in buffers.get_ready_for_flush() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
         let mut absent =
             super::super::types::AbsentTables::new(ABSENT_TABLE_TTL, ABSENT_TABLE_CAPACITY);
@@ -5768,7 +6243,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_dead_letter_batch_held_past_the_age_cap_is_dropped_counted_and_committed() {
+    async fn a_dead_letter_batch_is_dropped_only_once_its_table_is_missing_past_the_age_cap() {
         let mut orchestrator = Orchestrator::new(Config::default());
         let recorder = crate::metrics::counting::CountingRecorder::default();
         let _local = metrics::set_default_local_recorder(&recorder);
@@ -5786,7 +6261,7 @@ mod tests {
             );
         }
         for batch in buffers.get_ready_for_flush() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
         let absent =
             super::super::types::AbsentTables::new(ABSENT_TABLE_TTL, ABSENT_TABLE_CAPACITY);
@@ -5803,16 +6278,24 @@ mod tests {
             out
         };
 
-        // Under the cap, both are taken for another attempt, which fails and
-        // holds them again without restarting their age.
-        tokio::time::advance(cap.saturating_sub(Duration::from_secs(1))).await;
-        let held = orchestrator.take_unsettled_for(&absent, "dfe.main");
-        assert_eq!(tables(&held), ["dfe.dlq", "dfe.kept"]);
-        assert_eq!(dropped(&recorder), 0);
-        for batch in held.batches {
-            orchestrator.unsettled.hold(batch);
+        // An outage keeps both past the cap, and one more failure of any other
+        // kind starts a missing table's age over.
+        let nearly = cap.saturating_sub(Duration::from_secs(1));
+        for (waited, missing) in [
+            (cap * 10, true),
+            (nearly, false),
+            (cap, true),
+            (nearly, true),
+        ] {
+            tokio::time::advance(waited).await;
+            let held = orchestrator.take_unsettled_for(&absent, "dfe.main");
+            assert_eq!(tables(&held), ["dfe.dlq", "dfe.kept"]);
+            assert_eq!(dropped(&recorder), 0);
+            for batch in held.batches {
+                orchestrator.unsettled.hold(batch, missing);
+            }
+            orchestrator.unsettled.rearm();
         }
-        orchestrator.unsettled.rearm();
 
         tokio::time::advance(Duration::from_secs(1)).await;
         let held = orchestrator.take_unsettled_for(&absent, "dfe.main");
@@ -5823,18 +6306,10 @@ mod tests {
             "a batch for any other table is retried past the cap"
         );
         assert_eq!(dropped(&recorder), 5, "each dropped row is counted");
-        let mut committed: Vec<(String, i64)> = orchestrator
-            .dlq_commit(Vec::new())
-            .iter()
-            .map(|o| (o.topic.to_string(), o.offset))
-            .collect();
-        committed.sort_unstable();
         assert_eq!(
-            committed,
-            (300..305)
-                .map(|off| ("dfe_loader_dlq".to_string(), off))
-                .collect::<Vec<_>>(),
-            "a dropped row's offset commits, so its DLQ topic shows no lag"
+            committed(&mut orchestrator),
+            [304],
+            "the dropped rows' last offset commits, so their DLQ topic shows no lag"
         );
     }
 
@@ -5876,7 +6351,7 @@ mod tests {
                 buffered_row(&mut buffers, "dfe.gone", 0, off);
             }
             for batch in buffers.get_ready_for_flush() {
-                orchestrator.unsettled.hold(batch);
+                orchestrator.unsettled.hold(batch, false);
             }
 
             let _ = tables_to_warm(&routing_naming(after), &mut absent, &cache);
@@ -5930,7 +6405,7 @@ mod tests {
                 buffered_row(&mut buffers, table, 0, off);
             }
             for batch in buffers.get_ready_for_flush() {
-                orchestrator.unsettled.hold(batch);
+                orchestrator.unsettled.hold(batch, false);
             }
 
             let asked = orchestrator.retired_held_tables(&absent, "dfe.main");
@@ -6114,7 +6589,7 @@ mod tests {
                 cache.insert(table.to_string(), cached_schema(table));
             }
 
-            forget_moved_schemas(
+            let moved = forget_moved_schemas(
                 &routing_versions(before),
                 &routing_versions(after),
                 &inserter,
@@ -6128,13 +6603,34 @@ mod tests {
             let mut absent =
                 super::super::types::AbsentTables::new(ABSENT_TABLE_TTL, ABSENT_TABLE_CAPACITY);
             let warm = tables_to_warm(&routing_versions(after), &mut absent, &cache);
+            let mut want: Vec<String> = want
+                .iter()
+                .filter(|table| table.starts_with("dfe."))
+                .map(|table| (*table).to_string())
+                .collect();
             assert_eq!(
-                warm,
-                want.iter()
-                    .filter(|table| table.starts_with("dfe."))
-                    .map(|table| (*table).to_string())
-                    .collect::<Vec<String>>(),
+                warm, want,
                 "the reload's pre-warm reads the moved table again, versions {before:?} then {after:?}"
+            );
+            assert_eq!(
+                listed_to_reread(&routing_versions(after), &moved, &cache),
+                want,
+                "the listed read, versions {before:?} then {after:?}"
+            );
+            let read = want
+                .iter()
+                .map(|_| listed_resolution(cached_schema("rcproof")));
+            assert_eq!(not_read(warm, &read.collect()), [] as [String; 0]);
+
+            // A table with no fresh schema is read whether or not its version moved,
+            // and a moved one whether or not its schema is fresh.
+            cache.invalidate("dfe.main");
+            cache.insert("dfe.rcproof".to_string(), cached_schema("rcproof"));
+            want.insert(0, "dfe.main".to_string());
+            assert_eq!(
+                listed_to_reread(&routing_versions(after), &moved, &cache),
+                want,
+                "the listed read with one table uncached, versions {before:?} then {after:?}"
             );
         }
     }
@@ -6233,7 +6729,7 @@ mod tests {
             buffered_row(&mut held, "dfe.foo", 0, off);
         }
         for batch in held.get_ready_for_flush() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
 
         let later: Vec<KafkaOffset> = (105..110).map(|off| offset("dfe-events", 0, off)).collect();
@@ -6254,6 +6750,19 @@ mod tests {
     // ========================================================================
     // Cycle-wide commit watermark
     // ========================================================================
+
+    /// The offsets of one cycle that wrote `written` its commit covers, less any
+    /// the ledger adds for the row just below a held one.
+    fn committable_offsets(
+        written: Vec<KafkaOffset>,
+        withheld: &[KafkaOffset],
+    ) -> Vec<KafkaOffset> {
+        let commit = WrittenAhead::default().release(written.clone(), withheld);
+        written
+            .into_iter()
+            .filter(|off| commit.iter().any(|c| c.place() == off.place()))
+            .collect()
+    }
 
     #[tokio::test]
     async fn a_withheld_offset_is_never_buried_by_a_committed_one() {
@@ -6387,7 +6896,7 @@ mod tests {
     #[test]
     fn an_empty_buffer_leaves_the_watermark_where_it_was() {
         // Nothing buffered means nothing to hold back: the flushed batch
-        // commits in full, exactly as before this floor existed.
+        // commits in full.
         let mut buffers = staged_buffers();
         for off in 100..105 {
             buffered_row(&mut buffers, "dfe.foo", 0, off);
@@ -6431,10 +6940,7 @@ mod tests {
         off: i64,
     ) -> super::super::pending_schema::PendingSchemaBuffer {
         let mut pending = super::super::pending_schema::PendingSchemaBuffer::new(
-            PendingSchemaConfig::from_schema_config(
-                &crate::config::SchemaConfig::default(),
-                OnFull::DeadLetter,
-            ),
+            PendingSchemaConfig::from_schema_config(&crate::config::SchemaConfig::default()),
         );
         let msg = crate::kafka::KafkaMessage {
             payload: Bytes::from_static(b"{}"),
@@ -6462,7 +6968,10 @@ mod tests {
 
         let flushed = buffers.get_ready_for_flush();
         let committable: Vec<KafkaOffset> = flushed.into_iter().flat_map(|b| b.offsets).collect();
-        let to_commit = committable_offsets(committable, &unplaced_offsets(&buffers, &pending));
+        let to_commit = committable_offsets(
+            committable,
+            &unplaced_offsets(std::iter::empty(), &buffers, &pending),
+        );
 
         assert!(
             to_commit.is_empty(),
@@ -6480,7 +6989,10 @@ mod tests {
 
         let flushed = buffers.get_ready_for_flush();
         let committable: Vec<KafkaOffset> = flushed.into_iter().flat_map(|b| b.offsets).collect();
-        let to_commit = committable_offsets(committable, &unplaced_offsets(&buffers, &pending));
+        let to_commit = committable_offsets(
+            committable,
+            &unplaced_offsets(std::iter::empty(), &buffers, &pending),
+        );
 
         assert_eq!(to_commit.iter().map(|o| o.offset).max(), Some(105));
     }
@@ -6654,6 +7166,7 @@ mod tests {
             Some(offset("dfe-events", partition, off)),
             Some(Bytes::from_static(READ_PAYLOAD)),
             READ_PAYLOAD.len() as u64,
+            1,
         );
     }
 
@@ -6696,13 +7209,22 @@ mod tests {
         read_row(&mut failed, "dfe.baz", 0, 6);
         read_row(&mut failed, "dfe.baz", 1, 7);
         for batch in failed.flush_all() {
-            orchestrator.unsettled.hold(batch);
+            orchestrator.unsettled.hold(batch, false);
         }
-        // Rows counted on receipt: 4 in this flush, 2 buffered, 1 pending, 2 held.
+        // Split and not yet parsed: partition 0 at 12, 1 at 13. Not yet split: 14 and 15.
+        let unparsed = |partition, offset| crate::kafka::KafkaMessage {
+            topic: Arc::from("dfe-events"),
+            partition,
+            key: None,
+            ..msg_at(offset, b"{}")
+        };
+        orchestrator.waiting = vec![unparsed(0, 12), unparsed(1, 13)];
+        orchestrator.received = vec![unparsed(0, 14), unparsed(1, 15)];
+        // Rows counted on receipt: 4 in this flush, 2 buffered, 1 pending, 2 held, 4 unparsed.
         let record = size_of::<crate::kafka::KafkaMessage>() as u64;
         orchestrator
             .memory_guard
-            .add_bytes(4 * 3 + 4 * 2 + (2 + record) + 4 * 2);
+            .add_bytes(4 * 3 + 4 * 2 + (2 + record) + 4 * 2 + 4 * (2 + record));
         // A dead letter the DLQ refused, and two still queued.
         orchestrator.strand_dead_letters(vec![read_dead_letter(0, 8)]);
         orchestrator.queue_dead_letters(vec![read_dead_letter(0, 9), read_dead_letter(1, 10)]);
@@ -6715,7 +7237,9 @@ mod tests {
             &mut pending,
         );
 
-        assert_eq!(records, 7, "offsets 1, 11, 3, 5, 6, 8 and 9");
+        assert_eq!(records, 9, "offsets 1, 11, 3, 5, 6, 8, 9, 12 and 14");
+        assert_eq!(offsets(&orchestrator.waiting), [13]);
+        assert_eq!(offsets(&orchestrator.received), [15]);
         assert_eq!(
             offsets_of(&batches),
             [(1, 2)],
@@ -6741,8 +7265,8 @@ mod tests {
         assert_eq!(queued[0].source.as_ref().and_then(|s| s.offset), Some(10));
         assert_eq!(
             orchestrator.memory_guard().reserved_bytes(),
-            before + 4 * 3,
-            "only the other partition's rows in the flush, the buffer and the hold are still tracked"
+            before + 4 * 3 + 2 * (2 + record),
+            "only the other partition's rows in the flush, the buffer, the hold and the wait are still tracked"
         );
     }
 
@@ -6766,6 +7290,87 @@ mod tests {
         assert_eq!(records, 0);
         assert_eq!(offsets_of(&batches), [(1, 2)]);
         assert_eq!(pending.len(), 1);
+    }
+
+    /// Only a record whose sender has been told to retry is dropped unparsed.
+    /// One whose sender still waits is kept, and answered on its own outcome.
+    #[tokio::test]
+    async fn a_record_is_dropped_unparsed_only_once_its_sender_was_told_to_retry() {
+        use scalo::transport::{GrpcConfig, GrpcTransport, SendResult, TransportSender};
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let config = Config {
+            transport: "grpc".to_string(),
+            grpc: crate::config::GrpcConfig {
+                listen: Some(format!("127.0.0.1:{port}")),
+                max_hold_ms: 2_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let transport = TransportBackend::from_config(&config, None, None)
+            .await
+            .expect("gRPC backend");
+        let push = || {
+            tokio::spawn(async move {
+                let client =
+                    GrpcTransport::new(&GrpcConfig::client(&format!("http://127.0.0.1:{port}")))
+                        .await
+                        .expect("gRPC client");
+                client.send("", Bytes::from_static(READ_PAYLOAD)).await
+            })
+        };
+        let receive = async || loop {
+            let batch = transport.recv(1, u64::MAX).await.expect("recv");
+            if let Some(msg) = batch.messages.into_iter().next() {
+                return msg;
+            }
+        };
+        let mut orchestrator = Orchestrator::new(config);
+        orchestrator.holds_answers = true;
+        let before = orchestrator.memory_guard().reserved_bytes();
+
+        // One not split yet, and one split into two records.
+        let first = push();
+        let whole = receive().await;
+        let second = push();
+        let split = receive().await;
+        let told = [first.await.expect("push"), second.await.expect("push")];
+        let waits = push();
+        let kept = receive().await;
+        let (dropped, still) = ([seq_of(whole.offset), seq_of(split.offset)], kept.offset);
+        orchestrator.waiting = vec![msg_at(split.offset, READ_PAYLOAD), split];
+        orchestrator.received = vec![whole, kept];
+        for msg in &orchestrator.waiting {
+            orchestrator.acks.admit(seq_of(msg.offset));
+        }
+        let bytes = admitted_bytes(&orchestrator.waiting) + admitted_bytes(&orchestrator.received);
+        orchestrator.memory_guard.add_bytes(bytes);
+
+        orchestrator.drop_expired(&transport);
+
+        assert!(
+            told.iter()
+                .all(|answer| matches!(answer, SendResult::Backpressured)),
+            "{told:?}"
+        );
+        assert!(orchestrator.waiting.is_empty());
+        assert_eq!(offsets(&orchestrator.received), [still]);
+        assert_eq!(
+            orchestrator.memory_guard().reserved_bytes(),
+            before + admitted_bytes(&orchestrator.received)
+        );
+        let mut settled = orchestrator.acks.take_settled();
+        settled[0].1.sort_unstable();
+        assert_eq!(settled, [(DeliveryStatus::Errored, dropped.to_vec())]);
+        assert_eq!(orchestrator.acks.open(), 0);
+        let seqs = [seq_of(still)];
+        transport.release(&seqs, DeliveryStatus::Delivered).await;
+        let answer = waits.await.expect("push");
+        assert!(matches!(answer, SendResult::Ok), "{answer:?}");
     }
 
     #[tokio::test]

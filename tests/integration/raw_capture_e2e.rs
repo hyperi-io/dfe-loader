@@ -30,7 +30,7 @@ async fn create_landing_table(clickhouse: &str, table: &str) {
             `_source` LowCardinality(Nullable(String)) COMMENT '@source: first(_source) | topic_name - Data source label',
             `_raw` Nullable(String) COMMENT '@captured: raw_payload - Original event payload as text (full-text indexed)',
             `_json` JSON(max_dynamic_paths = 2048) COMMENT '@captured: raw_payload as JSON - Original event payload as structured JSON',
-            `_tags` JSON COMMENT '@source: first(tags/_tags/meta/metadata.tags) - Event metadata tags'
+            `_tags` JSON COMMENT '@source: first(_tags/tags/meta/metadata.tags) - Event metadata tags'
         ) ENGINE = MergeTree() ORDER BY (_timestamp_load, _timestamp, _org_id)"
     );
     query_client(clickhouse)

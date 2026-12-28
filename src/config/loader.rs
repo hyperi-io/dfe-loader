@@ -190,7 +190,6 @@ pub struct ClickHouseConfig {
     /// Row encoding for INSERT: `rowbinary` (default) or `jsoneachrow`. The
     /// documented spellings `row_binary` and `json_each_row` parse as aliases.
     pub insert_format: crate::clickhouse::InsertFormat,
-    pub tables: Vec<String>,
     pub tls: Option<TlsConfig>,
     /// Let the loader reach a host off loopback without TLS in production.
     /// Default `false`: production refuses it at startup.
@@ -215,7 +214,6 @@ impl Default for ClickHouseConfig {
             password: SensitiveString::default(),
             protocol: "http".to_string(),
             insert_format: crate::clickhouse::InsertFormat::default(),
-            tables: Vec::new(),
             tls: None,
             allow_insecure_transport: false,
             connect_timeout_ms: crate::clickhouse::config::default_connect_timeout(),
@@ -795,8 +793,8 @@ impl Config {
             ));
         }
 
-        // Buffer validation. A zero period panics tokio's interval, at startup
-        // and on a hot reload alike.
+        // A zero period panics tokio's interval, at startup and on a hot reload
+        // alike, and with a zero receive wait an idle loop uses a whole core.
         for (name, zero) in [
             ("buffer.flush_bytes", self.buffer.flush_bytes == 0),
             ("buffer.flush_rows", self.buffer.flush_rows == 0),
@@ -804,6 +802,10 @@ impl Config {
             (
                 "hot_reload.poll_interval_secs",
                 self.hot_reload.enabled && self.hot_reload.poll_interval_secs == 0,
+            ),
+            (
+                "grpc.recv_timeout_ms",
+                self.transport == TRANSPORT_GRPC && self.grpc.recv_timeout_ms == 0,
             ),
         ] {
             if zero {
@@ -1004,6 +1006,7 @@ impl Config {
                         path: "config.geoip.enabled".into(),
                         value: "true".into(),
                     }),
+                WritablePath::new("dlq", Config::default().routing.dlq.file_path).size_limit("1Gi"),
             ],
             termination_grace_seconds: 45,
             resources: ResourcesContract {
@@ -1018,9 +1021,6 @@ impl Config {
             },
             ..DeploymentContract::default()
         }
-        // The default DLQ cascade writes files, so the chart mounts its
-        // directory writable on the read-only root filesystem.
-        .with_dlq(&Config::default().routing.dlq.to_scalo_config())
     }
 
     /// The Secrets the chart mounts as env vars.
@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn test_sasl_config_unknown_mechanism_is_rejected() {
-        // 'gssapi' used to parse to SCRAM-SHA-512 and connect as that.
+        // 'gssapi' must not parse to SCRAM-SHA-512 and connect as that.
         let config = SaslConfig {
             enabled: true,
             mechanism: "gssapi".to_string(),
@@ -1813,7 +1813,6 @@ kafka:
         assert_eq!(config.clickhouse.database, "dfe");
         assert_eq!(config.clickhouse.username, "default");
         assert_eq!(config.clickhouse.protocol, "http");
-        assert_eq!(config.clickhouse.tables, [] as [std::string::String; 0]);
         assert!(config.clickhouse.tls.is_none());
     }
 
@@ -2100,7 +2099,6 @@ kafka:
             password: SensitiveString::from("pwd"),
             protocol: "native".to_string(),
             insert_format: crate::clickhouse::InsertFormat::default(),
-            tables: vec!["events".to_string()],
             tls: None,
             ..ClickHouseConfig::default()
         };
@@ -2125,7 +2123,6 @@ kafka:
             password: SensitiveString::default(),
             protocol: "http".to_string(),
             insert_format: crate::clickhouse::InsertFormat::default(),
-            tables: vec![],
             tls: None,
             ..ClickHouseConfig::default()
         };
@@ -2881,6 +2878,24 @@ logging:
         );
     }
 
+    /// The cascade writes dead letters to files under a read-only root, on a
+    /// volume with a size limit.
+    #[test]
+    fn the_file_dlq_writes_to_a_volume_with_a_limit() {
+        let dlq = Config::default().routing.dlq.to_scalo_config();
+        assert!(dlq.file.enabled);
+
+        let contract = Config::deployment_contract();
+        let volumes: Vec<_> = contract
+            .writable_paths
+            .iter()
+            .filter(|writable| dlq.file.path.starts_with(&writable.path))
+            .collect();
+        assert_eq!(volumes.len(), 1, "{:?}", contract.writable_paths);
+        assert_eq!(volumes[0].size_limit, "1Gi");
+        assert!(volumes[0].when.is_none());
+    }
+
     /// Committed reflectable artefacts under docs/ must not drift. Regenerate
     /// with `dfe-loader config-schema --dir docs`.
     #[test]
@@ -3007,12 +3022,13 @@ clickhouse:
         let _ = result;
     }
 
-    /// A zero flush threshold never flushes, and a zero period panics the
-    /// interval it builds, so each is refused by name.
+    /// A zero flush threshold never flushes, a zero period panics the interval
+    /// it builds, and a zero receive wait never lets an idle loop sleep, so
+    /// each is refused by name.
     #[test]
-    fn a_zero_buffer_or_poll_bound_is_refused() {
+    fn a_zero_buffer_poll_or_receive_bound_is_refused() {
         type Set = fn(&mut Config);
-        let cases: [(&str, Set, Option<&str>); 6] = [
+        let cases: [(&str, Set, Option<&str>); 9] = [
             (
                 "flush_rows",
                 |c| c.buffer.flush_rows = 0,
@@ -3045,6 +3061,27 @@ clickhouse:
                 None,
             ),
             ("flush_age_one", |c| c.buffer.flush_age_secs = 1, None),
+            (
+                "receive_wait",
+                |c| {
+                    c.transport = TRANSPORT_GRPC.into();
+                    c.grpc.recv_timeout_ms = 0;
+                },
+                Some("grpc.recv_timeout_ms"),
+            ),
+            (
+                "receive_wait_one",
+                |c| {
+                    c.transport = TRANSPORT_GRPC.into();
+                    c.grpc.recv_timeout_ms = 1;
+                },
+                None,
+            ),
+            (
+                "receive_wait_unread_on_kafka",
+                |c| c.grpc.recv_timeout_ms = 0,
+                None,
+            ),
         ];
         for (case, set, refused) in cases {
             let mut config = Config::default();

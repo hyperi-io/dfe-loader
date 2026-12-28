@@ -79,7 +79,6 @@ properties:
       password: ""
       protocol: http
       insert_format: rowbinary
-      tables: []
       tls: null
       allow_insecure_transport: false
       connect_timeout_ms: 5000
@@ -256,8 +255,8 @@ properties:
       extract_timestamp_collector: true
       collector_timestamp_path: tags.collector.timestamp
       tags_fields:
-      - tags
       - _tags
+      - tags
       - meta
       - metadata.tags
       tags_output: _tags
@@ -404,16 +403,17 @@ $defs:
         default: dfe-loader
       topics:
         description: |-
-          Explicit topic list. Empty = auto-discover every `*_load` / `*_land`
-          topic on the broker, with load-over-land fallback applied. The
-          loader's own DLQ topic is never discovered.
+          Explicit topic list. Empty = auto-discover every topic on the broker that
+          ends in one of `routing.topic_suffixes` (`_land` and `_load` unless set),
+          with load-over-land fallback applied. The loader's own DLQ topic is
+          never discovered.
         type: array
         items:
           type: string
         default: []
       topic_regex:
         description: |-
-          Regex that replaces the `*_load` / `*_land` match when auto-discovering.
+          Regex that replaces the `routing.topic_suffixes` match when auto-discovering.
           Ignored when `topics` is set.
         type:
         - string
@@ -822,7 +822,9 @@ $defs:
         minimum: 0
         default: 10000
       recv_timeout_ms:
-        description: Receive timeout in milliseconds (0 = non-blocking).
+        description: |-
+          Milliseconds a receive waits for a first record. Must be above 0,
+          because an idle loop that never waits uses a whole core.
         type: integer
         format: uint64
         minimum: 0
@@ -998,11 +1000,6 @@ $defs:
           documented spellings `row_binary` and `json_each_row` parse as aliases.
         $ref: "#/$defs/InsertFormat"
         default: rowbinary
-      tables:
-        type: array
-        items:
-          type: string
-        default: []
       tls:
         anyOf:
         - $ref: "#/$defs/TlsConfig"
@@ -1072,8 +1069,7 @@ $defs:
 
           - `"json_primary"` (default): Schema-guided SIMD extraction + zero-copy `_json` splice.
             Only schema-matching columns are extracted; everything else is captured via `_json`.
-            Requires schema resolution before per-column extraction works; messages arriving
-            before schema is resolved fall back to the legacy path.
+            A record that arrives before its table's schema is read waits for it.
 
           - `"legacy_flatten"`: Existing full-flatten + transform path. All fields are promoted
             to the top level; `_json` is injected as a UTF-8 string copy of the raw payload.
@@ -1122,11 +1118,8 @@ $defs:
       pending_max_per_table:
         description: |-
           Max messages buffered per table while waiting for schema resolution.
-          A table at this cap stops intake until its schema resolves: on Kafka by
-          pausing the assigned partitions, which needs `self_regulation.enabled`.
-          With self-regulation off, Kafka takes the cap once the table's first
-          schema fetch answers, and past it messages route to DLQ with a security
-          event.
+          A table at this cap stops intake until its schema resolves: Kafka pauses
+          its assigned partitions, and a gRPC sender waits for its answer.
         type: integer
         format: uint
         minimum: 0
@@ -1134,16 +1127,18 @@ $defs:
       pending_max_total:
         description: |-
           Max messages buffered across all tables. At this cap intake stops until
-          the buffer drains, except on Kafka with `self_regulation.enabled` off,
-          where the oldest entry across tables is evicted to the DLQ.
+          the buffer drains.
         type: integer
         format: uint
         minimum: 0
         default: 10000
       pending_max_age_secs:
         description: |-
-          Max age of a pending message before it is routed to DLQ. On gRPC with
-          no working DLQ, messages keep waiting for their schema instead.
+          Max age of a pending message before it is routed to DLQ, counted while
+          `ClickHouse` answers for its table. A message whose table can't be read
+          waits, and a full buffer stops intake. On gRPC with
+          `grpc.acknowledgements.enabled` its sender is answered to retry instead.
+          Where nothing re-delivers it and no DLQ works, it keeps waiting.
         type: integer
         format: uint64
         minimum: 0
@@ -1388,7 +1383,7 @@ $defs:
     description: |-
       Scaling pressure configuration for KEDA autoscaling.
 
-      Produces a 0-100 composite metric (`loader_scaling_pressure`) based on
+      Produces a 0-100 composite metric (`dfe_loader_scaling_pressure`) based on
       weighted application signals with two hard gates (circuit breaker, memory).
 
       Override weights at runtime via env vars:
@@ -1434,14 +1429,21 @@ $defs:
         format: double
         default: 100000.0
       saturation_buffer_depth:
+        description: "Rows buffered at once that count in full: the most since the last flush tick."
         type: number
         format: double
         default: 10000.0
       saturation_insert_latency:
+        description: |-
+          Seconds the last insert took that count in full. It reads 0 after a minute
+          and `buffer.flush_age_secs` with no insert.
         type: number
         format: double
         default: 5.0
       saturation_errors:
+        description: |-
+          Failed inserts that count in full, over the last minute and
+          `buffer.flush_age_secs`.
         type: number
         format: double
         default: 100.0
@@ -1565,7 +1567,9 @@ $defs:
     type: object
     properties:
       limit_bytes:
-        description: Maximum memory for buffers in bytes. 0 = auto-detect (67% of available)
+        description: |-
+          Maximum memory for buffers in bytes. 0 = auto-detect: 85% of the
+          container's limit, or of the host's memory where there is none.
         type: integer
         format: uint
         minimum: 0
@@ -1897,8 +1901,8 @@ $defs:
         items:
           type: string
         default:
-        - tags
         - _tags
+        - tags
         - meta
         - metadata.tags
       tags_output:
@@ -2014,7 +2018,7 @@ $defs:
         type: string
         default: rename
       builtin:
-        description: "Built-in mapping preset: \"ecs\", \"cim\", \"beats\", or \"none\""
+        description: "Built-in mapping preset: \"ecs\", \"ocsf\", \"cim\", \"beats\", or \"none\""
         type: string
         default: none
       files:

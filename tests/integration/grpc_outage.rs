@@ -41,6 +41,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::kafka_offset_floor::load_signals;
 use crate::common::containers::{
     TestInfrastructure, restart_clickhouse, start_clickhouse_on, stop_container,
 };
@@ -174,14 +175,14 @@ fn every_test_port_is_safe_to_bind_and_to_configure() {
 }
 
 /// A loopback TCP proxy that can refuse and cut every connection on demand.
-struct OutageProxy {
+pub(super) struct OutageProxy {
     port: u16,
     up: Arc<AtomicBool>,
     cut: watch::Sender<u64>,
 }
 
 impl OutageProxy {
-    async fn start(upstream: String) -> Self {
+    pub(super) async fn start(upstream: String) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", free_port()))
             .await
             .expect("bind proxy");
@@ -215,17 +216,17 @@ impl OutageProxy {
         Self { port, up, cut }
     }
 
-    fn address(&self) -> String {
+    pub(super) fn address(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
     /// Refuse new connections and sever every open one.
-    fn down(&self) {
+    pub(super) fn down(&self) {
         self.up.store(false, Ordering::SeqCst);
         self.cut.send_modify(|n| *n += 1);
     }
 
-    fn up(&self) {
+    pub(super) fn up(&self) {
         self.up.store(true, Ordering::SeqCst);
     }
 }
@@ -237,7 +238,7 @@ fn id_payload(id: u64) -> String {
 
 /// Push `body` until the listener answers OK or `until` passes. Returns whether
 /// it was answered OK and how many answers told the sender to retry.
-async fn push_until_accepted(
+pub(super) async fn push_until_accepted(
     client: &GrpcTransport,
     body: bytes::Bytes,
     until: tokio::time::Instant,
@@ -328,7 +329,7 @@ async fn push_id_arrays(
 }
 
 /// The ids `ClickHouse` holds for `table`, read over its HTTP interface.
-async fn landed_ids(clickhouse: &str, table: &str) -> BTreeSet<u64> {
+pub(super) async fn landed_ids(clickhouse: &str, table: &str) -> BTreeSet<u64> {
     query_ids(
         clickhouse,
         &format!("SELECT DISTINCT id FROM default.{table} FORMAT TabSeparated"),
@@ -406,7 +407,7 @@ pub(super) fn query_client(clickhouse: &str) -> ClickHouseQueryClient {
 }
 
 /// Create `default.{table}` with one `id` column, and `constraint` if given.
-async fn create_id_table(direct: &ClickHouseQueryClient, table: &str, constraint: &str) {
+pub(super) async fn create_id_table(direct: &ClickHouseQueryClient, table: &str, constraint: &str) {
     direct
         .execute(&format!(
             "CREATE TABLE default.{table} (id UInt64{constraint}) ENGINE = MergeTree() ORDER BY id"
@@ -779,6 +780,48 @@ pub(super) async fn wait_metric(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A row a short flush age takes within 200 ms is still in the depth the next
+/// flush tick reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_flushed_early_counts_as_buffered() {
+    let infra = TestInfrastructure::new(test_name!(), true, false).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let direct = query_client(&clickhouse);
+    let table = unique_table_name("grpc_early_depth");
+    create_id_table(&direct, &table, "").await;
+
+    let port = free_port();
+    let mut config = grpc_loader(port, clickhouse.clone(), &table);
+    config.buffer.flush_age_secs = 5;
+    let scaling = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        config.scaling.components(),
+    ));
+    let orchestrator = Orchestrator::new(config).with_scaling(Arc::clone(&scaling));
+    let (shutdown, loader, client) = start(orchestrator, port).await;
+    // Read as the row lands, since a second tick puts the depth back to 0.
+    let peak = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut depth = 0.0;
+        while depth == 0.0 && tokio::time::Instant::now() < deadline {
+            depth = load_signals(&scaling)[0];
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        depth
+    };
+    let ((), depth) = tokio::join!(wait_for_loader(&client, &clickhouse, &table), peak);
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+    assert_eq!(
+        depth, 1.0,
+        "the row was gone before the tick read the depth"
+    );
 }
 
 /// The gRPC code a raw Push of `body` is answered with, `None` for OK.
