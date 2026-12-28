@@ -26,7 +26,7 @@ use dfe_loader::buffer::{FlushBatch, KafkaOffset};
 use dfe_loader::clickhouse::client_http::build_client;
 use dfe_loader::clickhouse::config::{ClickHouseConfig, InsertFormat, Transport};
 use dfe_loader::clickhouse::{
-    ChClient, ClickHouseQueryClient, Inserter, InserterConfig, SchemaCache,
+    BatchDisposition, ChClient, ClickHouseQueryClient, Inserter, InserterConfig, SchemaCache,
 };
 
 use crate::common::clickhouse_client::ClickHouseTestExt;
@@ -1610,6 +1610,259 @@ async fn a_row_a_constraint_refuses_is_dead_lettered_alone(transport: Transport)
     );
     let count = client.query_count(&table, None).await.expect("count");
     assert_eq!(count, 4);
+}
+
+/// Inserts the server started for `table`, read from `system.query_log`.
+async fn inserts_started(client: &ClickHouseQueryClient, table: &str) -> usize {
+    client
+        .execute("SYSTEM FLUSH LOGS")
+        .await
+        .expect("flush the query log");
+    // The server logs its flush of an async INSERT as a query of another kind.
+    let inserts = format!(
+        "type = 'QueryStart' AND query_kind = 'Insert' AND query LIKE 'INSERT INTO %{table}%'"
+    );
+    client
+        .query_count("system.query_log", Some(&inserts))
+        .await
+        .expect("read the query log")
+}
+
+/// Each row `ids` names is stored once, beside the `_json` of its own record, and
+/// no other row is.
+async fn assert_stored(client: &ClickHouseQueryClient, table: &str, ids: &[usize], case: &str) {
+    let count = client.query_count(table, None).await.expect("count");
+    assert_eq!(count, ids.len(), "{case}");
+    // `query_count` takes no function in its filter.
+    let pairs = format!("{table}_pairs");
+    client
+        .execute(&format!(
+            "CREATE VIEW {pairs} AS SELECT id, toString(_json.id) AS json_id FROM {table}"
+        ))
+        .await
+        .expect("create the view");
+    for id in ids {
+        let pair = format!("id = {id} AND json_id = '{id}'");
+        let count = client
+            .query_count(&pairs, Some(&pair))
+            .await
+            .expect("count");
+        assert_eq!(count, 1, "{case}: row {id}");
+    }
+}
+
+/// Rows holding a value their column can't are found in the one pass that
+/// encodes the batch. The rest land with one INSERT, and each refused row comes
+/// back with its own column, offset and payload.
+#[test_case::test_case(Transport::Http ; "http")]
+#[test_case::test_case(Transport::Native ; "native")]
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_a_column_cant_hold_are_found_in_one_pass(transport: Transport) {
+    const ROWS: usize = 16;
+    let (_infra, client, ch) =
+        spin_up_over(&format!("refused_values_{transport}"), transport).await;
+    // An open native INSERT is ended even when it carries no row.
+    let when_none_land = usize::from(transport == Transport::Native);
+    let cases: [(&str, Vec<usize>, usize); 5] = [
+        ("none", vec![], 1),
+        ("quarter", (0..ROWS).skip(1).step_by(4).collect(), 1),
+        ("one", vec![7], 1),
+        ("first_and_last", vec![0, ROWS - 1], 1),
+        ("every", (0..ROWS).collect(), when_none_land),
+    ];
+    for (case, bad, inserts) in cases {
+        let table = unique_table_name(&format!("tc_refused_{case}"));
+        client
+            .execute(&format!(
+                "CREATE TABLE {table} (id UInt64, wide Nullable(Int64), narrow UInt8, \
+                 _json JSON) ENGINE = MergeTree() ORDER BY id"
+            ))
+            .await
+            .expect("create table");
+        let refused_column = |id: usize| {
+            if id.is_multiple_of(2) {
+                "wide"
+            } else {
+                "narrow"
+            }
+        };
+        let payloads: Vec<String> = (0..ROWS)
+            .map(|id| {
+                let mut row = json!({ "id": id, "wide": 1, "narrow": 1 });
+                if bad.contains(&id) {
+                    row[refused_column(id)] = "0x1f".into();
+                }
+                row.to_string()
+            })
+            .collect();
+        let inserter = Inserter::new(client.clone(), ch.clone(), InserterConfig::default())
+            .with_insert_format(InsertFormat::RowBinary);
+
+        let result = inserter
+            .insert_with_salvage(FlushBatch {
+                table: CompactString::from(table.as_str()),
+                rows: payloads
+                    .iter()
+                    .map(|row| serde_json::from_str(row).expect("a row"))
+                    .collect(),
+                offsets: (0..ROWS)
+                    .map(|id| KafkaOffset::new("t", 0, 40 + id as i64))
+                    .collect(),
+                raw_payloads: payloads.iter().cloned().map(Bytes::from).collect(),
+                reserved: Vec::new(),
+            })
+            .await;
+
+        assert!(result.is_settled(), "{case}: {:?}", result.disposition);
+        assert_eq!(result.inserted, ROWS - bad.len(), "{case}");
+        let found: Vec<usize> = result.failed.iter().map(|row| row.row_index).collect();
+        assert_eq!(found, bad, "{case}");
+        for row in &result.failed {
+            let id = row.row_index;
+            let offset = row.offset.as_ref().map(|at| at.offset);
+            assert_eq!(offset, Some(40 + id as i64), "{case}");
+            assert_eq!(result.batch.raw_payloads[id], payloads[id], "{case}");
+            assert!(
+                row.reason.contains(refused_column(id)),
+                "{case}: {}",
+                row.reason
+            );
+        }
+        let good: Vec<usize> = (0..ROWS).filter(|id| !bad.contains(id)).collect();
+        assert_stored(&client, &table, &good, case).await;
+        assert_eq!(inserts_started(&client, &table).await, inserts, "{case}");
+    }
+}
+
+/// A row refused against the cached schema of a table since altered is encoded
+/// again for the table as it is, by itself. A value the new column type holds
+/// lands, one it can't hold fails, and the rows beside it are stored once.
+#[test_case::test_case(Transport::Http ; "http")]
+#[test_case::test_case(Transport::Native ; "native")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_refused_for_an_old_schema_is_encoded_for_the_new_one(transport: Transport) {
+    let (_infra, client, ch) = spin_up_over(&format!("retyped_{transport}"), transport).await;
+    let retype = "MODIFY COLUMN v String";
+    let widen = "ADD COLUMN extra String DEFAULT ''";
+    let cases = [
+        ("alone", retype, vec!["0x1f"], vec![]),
+        ("in_a_batch", retype, vec!["2", "0x1f", "3"], vec![]),
+        ("still_refused", widen, vec!["2", "0x1f", "3"], vec![1]),
+    ];
+    for (case, alter, values, bad) in cases {
+        let table = unique_table_name(&format!("tc_retyped_{case}"));
+        client
+            .execute(&format!(
+                "CREATE TABLE {table} (id UInt64, v Int64) ENGINE = MergeTree() ORDER BY id"
+            ))
+            .await
+            .expect("create table");
+        let inserter = Inserter::new(client.clone(), ch.clone(), fast_fail_config())
+            .with_insert_format(InsertFormat::RowBinary);
+        let row = |id: usize, v: &str| {
+            let row = json!({ "id": id, "v": v });
+            row.as_object().expect("an object").clone()
+        };
+        inserter
+            .insert_rows(&table, &[row(0, "1")], &[])
+            .await
+            .expect("insert against the original schema");
+        client
+            .execute(&format!("ALTER TABLE {table} {alter}"))
+            .await
+            .expect("alter the table");
+
+        let result = inserter
+            .insert_with_salvage(FlushBatch {
+                table: CompactString::from(table.as_str()),
+                rows: (1..).zip(&values).map(|(id, v)| row(id, v)).collect(),
+                offsets: Vec::new(),
+                raw_payloads: Vec::new(),
+                reserved: Vec::new(),
+            })
+            .await;
+
+        assert!(result.is_settled(), "{case}: {:?}", result.disposition);
+        let failed: Vec<usize> = result.failed.iter().map(|row| row.row_index).collect();
+        assert_eq!(failed, bad, "{case}: {:?}", result.failed);
+        assert_eq!(result.inserted, values.len() - bad.len(), "{case}");
+        for (at, value) in values.iter().enumerate() {
+            let id = at + 1;
+            let (sent, stored) = if bad.contains(&at) {
+                (format!("id = {id}"), 0)
+            } else {
+                (format!("id = {id} AND v = '{value}'"), 1)
+            };
+            let count = client.query_count(&table, Some(&sent)).await;
+            assert_eq!(count.expect("count"), stored, "{case}: {value}");
+        }
+    }
+}
+
+/// Rows the server refuses are found over as many flushes as it takes: each
+/// stops at its deadline, and hands back what is left as far split as it got.
+/// Every good row lands once and every refused one fails once.
+#[test_case::test_case(Transport::Http ; "http")]
+#[test_case::test_case(Transport::Native ; "native")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_cut_short_by_its_deadline_finishes_over_later_flushes(transport: Transport) {
+    const ROWS: i64 = 32;
+    let (_infra, client, ch) = spin_up_over(&format!("cut_short_{transport}"), transport).await;
+    let table = unique_table_name("tc_cut_short");
+    client
+        .execute(&format!(
+            "CREATE TABLE {table} (id UInt64, _json JSON, CONSTRAINT kept CHECK id % 4 != 1) \
+             ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+    let inserter = Inserter::new(client.clone(), ch, InserterConfig::default())
+        .with_insert_format(InsertFormat::RowBinary);
+    let mut held = vec![FlushBatch {
+        table: CompactString::from(table.as_str()),
+        rows: (0..ROWS)
+            .map(|id| json!({ "id": id }).as_object().expect("an object").clone())
+            .collect(),
+        offsets: (0..ROWS).map(|id| KafkaOffset::new("t", 0, id)).collect(),
+        raw_payloads: (0..ROWS)
+            .map(|id| Bytes::from(json!({ "id": id }).to_string()))
+            .collect(),
+        reserved: Vec::new(),
+    }];
+
+    let mut flushes = 0;
+    let mut inserted = 0;
+    let mut refused = Vec::new();
+    let give_up = std::time::Instant::now() + Duration::from_secs(60);
+    while !held.is_empty() {
+        assert!(std::time::Instant::now() < give_up, "{held:?} never landed");
+        flushes += 1;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(5);
+        let results = inserter
+            .insert_batches_with_salvage(std::mem::take(&mut held), Some(deadline))
+            .await;
+        for result in results {
+            inserted += result.inserted;
+            for row in &result.failed {
+                assert_eq!(row.code, Some(469), "{}", row.reason);
+                let offset = row.offset.as_ref().expect("its offset").offset;
+                assert_eq!(result.batch.offsets[row.row_index].offset, offset);
+                refused.push(offset);
+            }
+            if !result.is_settled() {
+                assert_eq!(result.disposition, BatchDisposition::Unfinished);
+                held.push(result.batch);
+            }
+        }
+    }
+
+    assert!(flushes > 1, "no deadline passed before the split was done");
+    refused.sort_unstable();
+    let bad: Vec<i64> = (0..ROWS).filter(|id| id % 4 == 1).collect();
+    assert_eq!(refused, bad);
+    assert_eq!(inserted, 24);
+    let good: Vec<usize> = (0..32).filter(|id| id % 4 != 1).collect();
+    assert_stored(&client, &table, &good, "cut short").await;
 }
 
 /// A server code no list names refuses the row, whatever the server wrote

@@ -337,21 +337,26 @@ pub(super) async fn landed_ids(clickhouse: &str, table: &str) -> BTreeSet<u64> {
     .await
 }
 
-/// The ids `ClickHouse` holds more than one row of for `table`.
-async fn duplicated_ids(clickhouse: &str, table: &str) -> BTreeSet<u64> {
-    query_ids(
-        clickhouse,
-        &format!(
-            "SELECT id FROM default.{table} GROUP BY id HAVING count() > 1 FORMAT TabSeparated"
-        ),
-    )
-    .await
+/// The ids `ClickHouse` holds more than one row of for `table`. Panics where the
+/// query fails, which would read as no id stored twice.
+pub(super) async fn duplicated_ids(clickhouse: &str, table: &str) -> BTreeSet<u64> {
+    let sql = format!(
+        "SELECT id FROM default.{table} GROUP BY id HAVING count() > 1 FORMAT TabSeparated"
+    );
+    try_query_ids(clickhouse, &sql)
+        .await
+        .expect("the ids stored twice")
 }
 
 /// The ids a one-column `sql` query returns over the HTTP interface, or none
 /// when it fails.
 async fn query_ids(clickhouse: &str, sql: &str) -> BTreeSet<u64> {
-    let Ok(response) = reqwest::Client::new()
+    try_query_ids(clickhouse, sql).await.unwrap_or_default()
+}
+
+/// [`query_ids`], with the failure where there is one.
+async fn try_query_ids(clickhouse: &str, sql: &str) -> reqwest::Result<BTreeSet<u64>> {
+    let body = reqwest::Client::new()
         .get(format!("http://{clickhouse}/"))
         .basic_auth(
             "default",
@@ -359,14 +364,14 @@ async fn query_ids(clickhouse: &str, sql: &str) -> BTreeSet<u64> {
         )
         .query(&[("query", sql)])
         .send()
-        .await
-    else {
-        return BTreeSet::new();
-    };
-    let body = response.text().await.unwrap_or_default();
-    body.lines()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    Ok(body
+        .lines()
         .filter_map(|line| line.trim().parse().ok())
-        .collect()
+        .collect())
 }
 
 /// Wait until every id in `want` has landed, or the budget runs out.
@@ -1069,7 +1074,8 @@ async fn a_push_whose_rows_never_insert_is_answered_unavailable_and_not_counted_
 
 /// A row the encoder refuses against a cached schema is no answer from
 /// `ClickHouse`. Flushed in one cycle with a batch whose connection fails, it
-/// must not hold `clickhouse_connected` at 1 through the outage.
+/// must not hold `clickhouse_connected` at 1 through the outage, nor be dropped
+/// while its table can't be read again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_refused_before_sending_does_not_mask_an_outage() {
     let infra = TestInfrastructure::new(test_name!(), true, false).await;
@@ -1154,9 +1160,10 @@ async fn a_row_refused_before_sending_does_not_mask_an_outage() {
         "a Push whose landing row could not insert was answered {answer:?}"
     );
     assert!(
-        dropped_after > dropped_before && errors_after > errors_before,
-        "the cycle did not refuse the enum row locally ({dropped_before} -> {dropped_after} \
-         dropped) and fail the landing insert ({errors_before} -> {errors_after} errors)"
+        (dropped_after - dropped_before).abs() < f64::EPSILON
+            && errors_after >= errors_before + 2.0,
+        "the cycle did not hold the enum row ({dropped_before} -> {dropped_after} dropped) \
+         beside the failed landing insert ({errors_before} -> {errors_after} errors)"
     );
     assert!(
         connected.abs() < f64::EPSILON,

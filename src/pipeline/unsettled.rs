@@ -174,6 +174,12 @@ impl Unsettled {
                 self.missing_since.remove(&first);
             }
         }
+        self.hold_unreached(batch);
+    }
+
+    /// Hold a batch no insert was tried for. `ClickHouse` said nothing of its
+    /// table, so one already missing keeps its age.
+    pub(crate) fn hold_unreached(&mut self, batch: FlushBatch) {
         self.cost += rows_cost(&batch.rows);
         self.batches.push(batch);
     }
@@ -306,6 +312,13 @@ impl Unsettled {
             let delay = self.schedule.next().unwrap_or(Duration::from_secs(1));
             self.retry_at = Some(Instant::now() + delay);
         }
+    }
+
+    /// Start the schedule over, for held rows `ClickHouse` is taking and only
+    /// time kept back.
+    pub(crate) fn start_over(&mut self) {
+        self.schedule = self.backoff.delays();
+        self.retry_at = None;
     }
 
     /// Resolves when the next attempt is due, and never while nothing is held.

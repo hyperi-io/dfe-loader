@@ -56,7 +56,7 @@ dfe-loader reads records off Kafka or a direct gRPC listener, works out which Cl
 
 JSON is the only payload format and autoparse turns text into it. A MessagePack record is dead-lettered as not JSON: the JSON path (SIMD parsing with sonic-rs, zstd on the wire) is fast enough that MessagePack gave no CPU saving.
 
-A batch with a bad row is binary-split so only the bad rows are dead-lettered. A failed insert's batch is held and retried with backoff, with its offsets uncommitted. A schema drift error invalidates the cached schema before the retry.
+One pass finds every row holding a value its column can't, and a batch the server refuses is binary-split, so only the bad rows are dead-lettered. A failed insert's batch is held and retried with backoff, with its offsets uncommitted. A schema drift error invalidates the cached schema before the retry.
 
 ## Configuration essentials
 

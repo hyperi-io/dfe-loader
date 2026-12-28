@@ -54,9 +54,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use super::grpc_outage::{
     OutageProxy, SIGXFSZ, STOPPED, clickhouse_address, counter_value, create_id_table,
-    dead_lettered_ids, dead_letters, file_size_soft_limit, free_port, landed_ids, query_client,
-    readiness_state, set_file_size_soft_limit, start_ready, too_deep_record, wait_dead_lettered,
-    wait_landed, wait_metric, watch_readiness, with_file_dlq,
+    dead_lettered_ids, dead_letters, duplicated_ids, file_size_soft_limit, free_port, landed_ids,
+    query_client, readiness_state, set_file_size_soft_limit, start_ready, too_deep_record,
+    wait_dead_lettered, wait_landed, wait_metric, watch_readiness, with_file_dlq,
 };
 use super::kafka_rebalance::{EventCount, PARTITIONS, create_topic};
 use super::kafka_transport_e2e::{ensure_topic, make_producer, wait_for_broker};
@@ -298,14 +298,13 @@ pub(super) fn kafka_loader(
     config
 }
 
-/// Run the orchestrator until the returned token is cancelled.
+/// Run the orchestrator until the returned token is cancelled. The task panics
+/// where the loader stops with an error.
 pub(super) fn start_loader(config: Config) -> (CancellationToken, JoinHandle<()>) {
     let mut orchestrator = Orchestrator::new(config);
     let shutdown = orchestrator.shutdown_token();
     let loader = tokio::spawn(async move {
-        if let Err(error) = orchestrator.run().await {
-            tracing::error!(%error, "the loader stopped with an error");
-        }
+        orchestrator.run().await.expect("the loader's run");
     });
     (shutdown, loader)
 }
@@ -633,7 +632,7 @@ async fn records_waiting_on_their_schema_outlive_a_stop(redelivers: bool, others
         in_landing.is_disjoint(&parked),
         "records waiting on their schema landed in the default table instead"
     );
-    assert!(stopped.is_ok(), "the loader did not stop within 60s");
+    assert!(matches!(stopped, Ok(Ok(()))), "the stop: {stopped:?}");
     assert!(
         stopping.as_secs() < u64::from(grace),
         "the stop took {stopping:?}, past the pod's {grace} s"
@@ -1914,6 +1913,310 @@ async fn a_rejected_row_the_dlq_refuses_holds_the_commit_below_it() {
         after >= Some(last + 1),
         "the watermark never moved past the rejected row once the DLQ took it: {after:?}"
     );
+}
+
+/// Records in a slow split test, a quarter of them refused.
+const SPLIT: u64 = 64;
+
+/// [`SPLIT`] records waiting for a table whose every INSERT takes a pause,
+/// refused or not. Each partition holds a run of ids in order, so its offsets
+/// name them.
+struct SlowSplit {
+    _infra: TestInfrastructure,
+    clickhouse: String,
+    bootstrap: String,
+    producer: FutureProducer,
+    table: String,
+    topic: String,
+    group: String,
+    partitions: i32,
+    good: BTreeSet<u64>,
+    refused: BTreeSet<u64>,
+}
+
+impl SlowSplit {
+    /// `pause` is in seconds, as `sleep` takes it.
+    async fn new(test: &str, pause: &str, partitions: i32) -> Self {
+        let infra = TestInfrastructure::new(test, true, true).await;
+        let clickhouse = clickhouse_address(&infra).await;
+        let bootstrap = kafka_bootstrap(&infra).await;
+
+        let table = unique_table_name("kafka_slow_split");
+        create_id_table(
+            &query_client(&clickhouse),
+            &table,
+            &format!(
+                ", slept UInt8 MATERIALIZED sleep({pause}), CONSTRAINT kept CHECK id % 4 != 1"
+            ),
+        )
+        .await;
+        let topic = format!("split-{table}");
+        if partitions == 1 {
+            ensure_topic(&bootstrap, &topic).await;
+        } else {
+            assert_eq!(partitions, PARTITIONS);
+            create_topic(&bootstrap, &topic).await;
+        }
+        let (refused, good) = (0..SPLIT).partition(|id| id % 4 == 1);
+        let split = Self {
+            _infra: infra,
+            producer: make_producer(&bootstrap),
+            group: format!("dfe-{table}"),
+            clickhouse,
+            bootstrap,
+            table,
+            topic,
+            partitions,
+            good,
+            refused,
+        };
+        for partition in 0..partitions {
+            for id in split.ids_on(partition) {
+                let record = format!(r#"{{"id":{id}}}"#);
+                produce_to(&split.producer, &split.topic, partition, &record).await;
+            }
+        }
+        split
+    }
+
+    /// The ids on `partition`, in the order of their offsets.
+    fn ids_on(&self, partition: i32) -> std::ops::Range<u64> {
+        let each = SPLIT / u64::try_from(self.partitions).expect("a partition count");
+        let first = each * u64::try_from(partition).expect("a partition");
+        first..first + each
+    }
+
+    /// A loader that takes every record in one batch and dead-letters to `dlq`.
+    fn loader(&self, dlq: &Path) -> Config {
+        let clickhouse = self.clickhouse.clone();
+        let mut config = kafka_loader(
+            &self.bootstrap,
+            &self.topic,
+            &self.group,
+            clickhouse,
+            &self.table,
+        );
+        with_file_dlq(&mut config, dlq);
+        config.buffer.flush_rows = usize::try_from(SPLIT).expect("a row count");
+        config
+    }
+
+    /// Wait until the split has stored its first good rows.
+    async fn wait_started(&self) {
+        let deadline = tokio::time::Instant::now() + BUDGET;
+        while landed_ids(&self.clickhouse, &self.table).await.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no good row landed within {BUDGET:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// How many records the group has committed. Panics where one of them is
+    /// neither stored nor in a DLQ of `dlqs`: a crash then would lose it.
+    async fn committed(&self, dlqs: &[&Path]) -> u64 {
+        let mut committed = BTreeSet::new();
+        for partition in 0..self.partitions {
+            let next = committed_on(&self.bootstrap, &self.group, &self.topic, partition).await;
+            let count = usize::try_from(next.unwrap_or(0)).expect("an offset");
+            committed.extend(self.ids_on(partition).take(count));
+        }
+        // Read after the offsets, so a record placed in between is no gap.
+        let mut placed = landed_ids(&self.clickhouse, &self.table).await;
+        placed.extend(dlqs.iter().flat_map(|dlq| dead_lettered_ids(dlq)));
+        let lost: Vec<u64> = committed.difference(&placed).copied().collect();
+        assert!(lost.is_empty(), "committed and never placed: {lost:?}");
+        committed.len() as u64
+    }
+
+    /// Check the commit until it covers every record, or [`BUDGET`] runs out.
+    async fn wait_committed(&self, dlqs: &[&Path]) -> u64 {
+        let deadline = tokio::time::Instant::now() + BUDGET;
+        loop {
+            let committed = self.committed(dlqs).await;
+            if committed == SPLIT || tokio::time::Instant::now() >= deadline {
+                return committed;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Assert that every good record is stored and every refused one is in a DLQ
+    /// of `dlqs`, `once` where each has to be there once.
+    async fn assert_placed(&self, dlqs: &[&Path], once: bool) {
+        assert_eq!(landed_ids(&self.clickhouse, &self.table).await, self.good);
+        let dead_lettered: BTreeSet<u64> =
+            dlqs.iter().flat_map(|dlq| dead_lettered_ids(dlq)).collect();
+        assert_eq!(dead_lettered, self.refused);
+        if once {
+            let twice = duplicated_ids(&self.clickhouse, &self.table).await;
+            assert!(twice.is_empty(), "stored twice: {twice:?}");
+            let letters: usize = dlqs.iter().map(|dlq| dead_letters(dlq).len()).sum();
+            assert_eq!(letters, self.refused.len());
+        }
+    }
+}
+
+/// A batch whose refused rows take longer to find than `max.poll.interval.ms`
+/// allows between polls keeps the loader in its group: every good record lands
+/// once, every refused one is dead-lettered, and the offsets are committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_split_keeps_the_loader_in_its_group() {
+    let split = SlowSplit::new(test_name!(), "0.3", 1).await;
+    let dlq_dir = tempfile::tempdir().expect("DLQ spool directory");
+    let dlqs = [dlq_dir.path()];
+    let mut config = split.loader(dlq_dir.path());
+    for (key, value) in [
+        ("max.poll.interval.ms", "10000"),
+        ("session.timeout.ms", "6000"),
+    ] {
+        config
+            .kafka
+            .librdkafka_overrides
+            .insert(key.to_string(), value.to_string());
+    }
+    let (shutdown, loader) = start_loader(config);
+
+    let mut joined = BTreeSet::new();
+    let mut committed = 0;
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    while committed < SPLIT && tokio::time::Instant::now() < deadline {
+        joined.extend(members(&split.producer, &split.group).await);
+        committed = split.committed(&dlqs).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    joined.extend(members(&split.producer, &split.group).await);
+    shutdown.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(30), loader).await;
+
+    assert_eq!(committed, SPLIT, "members {joined:?}");
+    assert_eq!(joined.len(), 1, "the loader left its group: {joined:?}");
+    split.assert_placed(&dlqs, true).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "the stop: {stopped:?}");
+}
+
+/// A loader stopped part way through a split goes on with it as it drains. Where
+/// the rest fits the drain, the stop places every record once and commits them
+/// all. Where it doesn't, the next loader places what is left.
+#[test_case::test_case("0.05", true ; "the drain finishes it")]
+#[test_case::test_case("0.5", false ; "the next loader finishes it")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loader_stopped_mid_split_loses_no_record(pause: &str, finishes: bool) {
+    let split = SlowSplit::new(test_name!(), pause, 1).await;
+    let dlq_dir = tempfile::tempdir().expect("DLQ spool directory");
+    let dlqs = [dlq_dir.path()];
+    let (shutdown, loader) = start_loader(split.loader(dlq_dir.path()));
+    split.wait_started().await;
+
+    shutdown.cancel();
+    let asked = std::time::Instant::now();
+    let stopped = tokio::time::timeout(Duration::from_secs(60), loader).await;
+    let stopping = asked.elapsed();
+    let at_stop = split.committed(&dlqs).await;
+
+    assert!(matches!(stopped, Ok(Ok(()))), "the stop: {stopped:?}");
+    let grace = Config::deployment_contract().termination_grace_seconds;
+    assert!(
+        stopping.as_secs() < u64::from(grace),
+        "the stop took {stopping:?}, past the pod's {grace} s"
+    );
+    if finishes {
+        assert_eq!(at_stop, SPLIT, "the stop took {stopping:?}");
+        split.assert_placed(&dlqs, true).await;
+        return;
+    }
+    assert!(at_stop < SPLIT, "the stop left nothing to the next loader");
+
+    let (shutdown, loader) = start_loader(split.loader(dlq_dir.path()));
+    let committed = split.wait_committed(&dlqs).await;
+    shutdown.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(30), loader).await;
+
+    assert_eq!(committed, SPLIT, "{at_stop} were committed at the stop");
+    split.assert_placed(&dlqs, false).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "the stop: {stopped:?}");
+}
+
+/// A loader joining the group part way through another's split takes partitions
+/// from it. Every record is placed by one or the other, and neither commits one
+/// before it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loader_joining_mid_split_loses_no_record() {
+    let split = SlowSplit::new(test_name!(), "0.3", PARTITIONS).await;
+    let first_dlq = tempfile::tempdir().expect("DLQ spool directory");
+    let second_dlq = tempfile::tempdir().expect("DLQ spool directory");
+    let dlqs = [first_dlq.path(), second_dlq.path()];
+    let (stop_first, first) = start_loader(split.loader(first_dlq.path()));
+    split.wait_started().await;
+
+    let (stop_second, second) = start_loader(split.loader(second_dlq.path()));
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut at_join = split.committed(&dlqs).await;
+    while members(&split.producer, &split.group).await.len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the second loader never joined"
+        );
+        at_join = split.committed(&dlqs).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let committed = split.wait_committed(&dlqs).await;
+    stop_first.cancel();
+    stop_second.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(60), async {
+        (first.await, second.await)
+    })
+    .await;
+
+    assert!(at_join < SPLIT, "the split was over before the join");
+    assert_eq!(committed, SPLIT, "{at_join} were committed at the join");
+    split.assert_placed(&dlqs, false).await;
+    assert!(
+        matches!(stopped, Ok((Ok(()), Ok(())))),
+        "the stops: {stopped:?}"
+    );
+}
+
+/// Refused records the DLQ won't take part way through a split hold the commit
+/// below the first of them. Each is dead-lettered once the DLQ takes writes
+/// again, and no good record is stored twice.
+///
+/// Needs process-per-test (nextest): the file size limit is process-wide.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dlq_refusing_mid_split_holds_the_commit_below_it() {
+    let split = SlowSplit::new(test_name!(), "0.15", 1).await;
+    let dlq_dir = tempfile::tempdir().expect("DLQ spool directory");
+    let dlqs = [dlq_dir.path()];
+    let _xfsz = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(SIGXFSZ))
+        .expect("handle SIGXFSZ");
+    let unlimited = file_size_soft_limit();
+    let (shutdown, loader) = start_loader(split.loader(dlq_dir.path()));
+    split.wait_started().await;
+
+    set_file_size_soft_limit("0");
+    let until = tokio::time::Instant::now() + DLQ_DOWN;
+    let mut while_refused = 0;
+    while tokio::time::Instant::now() < until {
+        while_refused = while_refused.max(split.committed(&dlqs).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let taken = dead_letters(dlq_dir.path()).len();
+    set_file_size_soft_limit(&unlimited);
+
+    let committed = split.wait_committed(&dlqs).await;
+    shutdown.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(30), loader).await;
+
+    assert_eq!(taken, 0, "the DLQ took a write it should have refused");
+    // Offset 1 is the first refused record.
+    assert!(
+        while_refused <= 1,
+        "{while_refused} records committed while the DLQ refused the second"
+    );
+    assert_eq!(committed, SPLIT);
+    split.assert_placed(&dlqs, true).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "the stop: {stopped:?}");
 }
 
 /// Records produced while `ClickHouse` is stopped: several times what the

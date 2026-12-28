@@ -145,7 +145,7 @@ A TTL doesn't cover a schema change that happens mid-batch so the insert path re
 
 A column dropped or retyped by an out-of-band `ALTER` fails one attempt. An added column fails nothing, since the INSERT names its columns and it fills once the cached schema refreshes.
 
-`schema.refresh_on_error` (default `true`) switches this recovery. With `false` a drift error leaves both the encoder's entry and the loader's cached schema in place until they expire so the retries run against the stale schema. A schema fetch that failed is still discarded either way.
+`schema.refresh_on_error` (default `true`) switches this recovery. With `false` a drift error leaves both the encoder's entry and the loader's cached schema in place until they expire so the retries run against the stale schema. A schema fetch that failed is still discarded either way. A row the encoder refuses against a table that has changed is held until then too.
 
 ## Which codes hold a batch
 
@@ -159,7 +159,7 @@ The code is in the dead letter's reason, the error log and the `code` label of `
 
 Any other code on a RowBinary insert re-reads `system.columns`. A table unchanged since the rows were encoded puts the rejection on the rows: the insert returns it as permanent, salvage isolates the bad row for the DLQ and the rest land. A changed table is drift. JSONEachRow encodes against no cached types so its insert goes to salvage with no re-read.
 
-`TOO_MANY_PARTS` for one INSERT over `max_partitions_per_insert_block` goes to salvage, because the split is what lands it. A server failure with no code never reaches the DLQ. A value the encoder rejects does, since the encoder holds the schema it read the value against.
+`TOO_MANY_PARTS` for one INSERT over `max_partitions_per_insert_block` goes to salvage, because the split is what lands it. A server failure with no code never reaches the DLQ. A value the encoder rejects does, once the same re-read shows the table unchanged. If it changed, that row is encoded again against the current columns. If the re-read fails, the rejected rows are held and the cached schema stays.
 
 ## Where it lives
 

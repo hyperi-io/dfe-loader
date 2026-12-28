@@ -39,6 +39,7 @@ use crate::clickhouse::{
     SchemaCache, SharedSchemaCache,
 };
 use crate::column_meta::{ColumnMetaCache, parse_directives};
+use crate::config::loader::TERMINATION_GRACE_SECS;
 use crate::config::{Config, DlqLoadConfig, SharedConfig};
 use crate::kafka::transport::{PartitionRead, ReceivedBatch};
 use crate::kafka::{Fetch, TransportAdapter, TransportBackend};
@@ -97,8 +98,20 @@ pub struct Orchestrator {
     recent_errors: VecDeque<tokio::time::Instant>,
     /// When the last insert cycle ended, and the seconds it took.
     last_insert: Option<(tokio::time::Instant, f64)>,
+    /// When the first record since the last flush was taken to be parsed.
+    parsing_since: Option<tokio::time::Instant>,
+    /// How long the last flushed records took, from their parse to the end of
+    /// the insert.
+    store_time: Duration,
+    /// When the sender of the last record parsed is answered. A record not yet
+    /// parsed with the same answer time came with it.
+    part_parsed: Option<tokio::time::Instant>,
+    /// The longest a sender waits, as the transport was started with.
+    max_hold: Duration,
     /// The most rows buffered at once since the last flush tick.
     peak_buffered: usize,
+    /// How long the flushes of this part of the run go on starting inserts.
+    insert_limit: InsertLimit,
     /// Batches a failed insert handed back, and dead letters the DLQ did not
     /// take. On a transport with no re-delivery intake stays paused while any
     /// are held, and on Kafka each keeps the commit below it until it lands.
@@ -188,6 +201,7 @@ impl Orchestrator {
     pub fn new(config: Config) -> Self {
         let memory_guard = Arc::new(MemoryGuard::new(memory_guard_config(&config)));
         let unsettled = unsettled_for(&config);
+        let max_hold = Duration::from_millis(config.grpc.max_hold_ms);
         Self {
             unsettled,
             dlq_load: config.dlq_load.clone(),
@@ -204,7 +218,12 @@ impl Orchestrator {
             sink_circuit_open: false,
             recent_errors: VecDeque::new(),
             last_insert: None,
+            parsing_since: None,
+            store_time: Duration::ZERO,
+            part_parsed: None,
+            max_hold,
             peak_buffered: 0,
+            insert_limit: InsertLimit::Turn,
             received: Vec::new(),
             waiting: Vec::new(),
             dead_letters: Vec::new(),
@@ -601,6 +620,7 @@ impl Orchestrator {
         // Set on shutdown: the transport is closed and recv hands back what it
         // already accepted until it reports closed.
         let mut draining = false;
+        let mut stopping = None;
 
         // A Kafka consumer has to poll to stay in its group.
         let polls = transport.commits_offsets();
@@ -672,6 +692,7 @@ impl Orchestrator {
                         warn!(error = %e, "Error closing transport");
                     }
                     draining = true;
+                    stopping = Some(tokio::time::Instant::now());
                     poll_next = false;
                 }
 
@@ -950,6 +971,10 @@ impl Orchestrator {
                 // fills and Push answers RESOURCE_EXHAUSTED. The arm still
                 // fires on a short idle so pending-schema upkeep keeps running.
                 received = next_intake(&transport, intake, receive_bytes) => {
+                    // This poll was owed to a slow flush, so it brings on no other:
+                    // held work goes first, or it would wait for as long as each
+                    // receive has a flush of its own.
+                    let owed = poll_next;
                     if matches!(intake, Intake::Receive(_)) {
                         last_poll = std::time::Instant::now();
                         poll_next = false;
@@ -1050,7 +1075,14 @@ impl Orchestrator {
                                     self.split_received(&stages.autoparsers);
                                 }
                                 let share = value_share(self.memory_guard.limit_bytes());
-                                Ok(take_slice(&mut self.waiting, share))
+                                let slice = take_slice(&mut self.waiting, share);
+                                if self.holds_answers
+                                    && let Some(last) = slice.last()
+                                {
+                                    self.part_parsed =
+                                        transport.hold_deadline(&[seq_of(last.offset)]);
+                                }
+                                Ok(slice)
                             } else {
                                 Ok(Vec::new())
                             }
@@ -1071,6 +1103,12 @@ impl Orchestrator {
                             );
 
                             let batch_start = std::time::Instant::now();
+                            // Records that left no row to flush aren't timed.
+                            if buffer_manager.stats().pending_rows == 0 {
+                                self.parsing_since = None;
+                            }
+                            self.parsing_since
+                                .get_or_insert_with(tokio::time::Instant::now);
 
                             // === PRE-ROUTE PHASE (engine SIMD filter) ===
                             // A record a filter drops or dead-letters is never parsed.
@@ -1233,13 +1271,19 @@ impl Orchestrator {
                                 }
                             }
 
-                            let mut batches = buffer_manager.get_ready_for_flush();
-                            let crowded = !self.has_room(&buffer_manager);
+                            let mut batches = if owed {
+                                Vec::new()
+                            } else {
+                                buffer_manager.get_ready_for_flush()
+                            };
+                            let crowded = !owed && !self.has_room(&buffer_manager);
                             if crowded {
                                 batches.extend(buffer_manager.flush_all());
                             }
                             if !batches.is_empty() {
+                                let turn = std::time::Instant::now();
                                 self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, &mut buffer_manager, &mut pending_schema_buffer).await;
+                                poll_next = polls && !draining && turn.elapsed() >= SLOW_FLUSH;
                             }
                             let share = value_share(self.memory_guard.limit_bytes());
                             if crowded
@@ -1252,7 +1296,16 @@ impl Orchestrator {
                         // A drain continues past an empty batch, since a gRPC
                         // handler may still be filling queue space it reserved.
                         Ok(_) => {
-                            // Empty batch - no messages available, continue
+                            // The turn owed to a slow flush can leave the buffers full,
+                            // and nothing more is parsed until they empty.
+                            if !room && !owed {
+                                let batches = buffer_manager.flush_all();
+                                if !batches.is_empty() {
+                                    let turn = std::time::Instant::now();
+                                    self.flush_or_settle(&inserter, &transport, dlq.as_ref(), batches, &mut buffer_manager, &mut pending_schema_buffer).await;
+                                    poll_next = polls && !draining && turn.elapsed() >= SLOW_FLUSH;
+                                }
+                            }
                         }
                         Err(e) => {
                             // A closed transport reports an error once it holds
@@ -1298,6 +1351,9 @@ impl Orchestrator {
         if !final_batches.is_empty() {
             info!(batches = final_batches.len(), "Flushing remaining buffers");
         }
+        // Without a re-read these inserts are the rows' last chance.
+        self.insert_limit =
+            InsertLimit::Until(stopping.filter(|_| redelivers).and_then(final_inserts_by));
         self.flush_or_settle(
             &inserter,
             &transport,
@@ -1407,7 +1463,18 @@ impl Orchestrator {
         let start = Instant::now();
         // Salvage is on by default: one unencodable row costs one row, not the
         // whole batch it happened to share a flush with.
-        let results = inserter.insert_batches_with_salvage(batches).await;
+        let redelivers = self.rereads(transport);
+        // A Kafka consumer has to poll to stay in its group, and what a flush does
+        // not reach is held.
+        let deadline = match self.insert_limit {
+            InsertLimit::Turn => transport
+                .commits_offsets()
+                .then(|| tokio::time::Instant::now() + INSERT_TURN),
+            InsertLimit::Until(by) => by,
+        };
+        let results = inserter
+            .insert_batches_with_salvage(batches, deadline)
+            .await;
         let latency = start.elapsed().as_secs_f64();
 
         // Drain the in-flight gauge once the concurrent inserts complete.
@@ -1416,6 +1483,9 @@ impl Orchestrator {
         }
 
         self.last_insert = Some((tokio::time::Instant::now(), latency));
+        if let Some(since) = self.parsing_since.take() {
+            self.store_time = since.elapsed();
+        }
 
         // Track per-cycle insert outcomes to derive the ClickHouse sink
         // circuit-open scaling gate (sink dead == whole cycle failed).
@@ -1425,6 +1495,8 @@ impl Orchestrator {
         // went unanswered: one answer is enough to read it as reachable.
         let mut answered = false;
         let mut unanswered = false;
+        // Whether rows are held for want of time alone.
+        let mut unfinished = false;
 
         // Offsets are sorted into two piles across the WHOLE cycle and resolved
         // once at the end. Nothing commits inside the loop.
@@ -1435,9 +1507,6 @@ impl Orchestrator {
         // pod from the consumer group.
         let dlq_deadline = tokio::time::Instant::now() + DLQ_ROUTE_DEADLINE;
 
-        // Only a source that re-reads still has a row this process lost from
-        // memory, for a restart to re-read.
-        let redelivers = self.rereads(transport);
         // Everything only the DLQ can take -- queued dead letters and rows
         // ClickHouse rejected for good -- is held until the DLQ proves it
         // written.
@@ -1469,6 +1538,7 @@ impl Orchestrator {
             }
 
             let table_missing = result.table_missing();
+            let reached = result.reached_server();
             let batch = result.batch;
             match result.disposition {
                 BatchDisposition::Retry(reason) => {
@@ -1501,6 +1571,19 @@ impl Orchestrator {
                         );
                     }
                     self.unsettled.hold(batch, table_missing);
+                }
+                BatchDisposition::Unfinished => {
+                    info!(
+                        table = %batch.table,
+                        rows = batch.rows.len(),
+                        "Flush out of time, holding its last rows for the next one"
+                    );
+                    if reached {
+                        self.unsettled.hold(batch, table_missing);
+                    } else {
+                        self.unsettled.hold_unreached(batch);
+                    }
+                    unfinished = true;
                 }
                 BatchDisposition::Settled if result.failed.is_empty() => {
                     cycle_ok += 1;
@@ -1569,6 +1652,9 @@ impl Orchestrator {
             scaling.set_circuit_open(self.sink_circuit_open);
         }
 
+        if unfinished && answered {
+            self.unsettled.start_over();
+        }
         self.unsettled.rearm();
         self.stats.batches_flushed += batch_count as u64;
     }
@@ -1694,7 +1780,7 @@ impl Orchestrator {
             .collect();
         let answer_by = transport
             .hold_deadline(&seqs)
-            .unwrap_or_else(|| now + Duration::from_millis(self.config.grpc.max_hold_ms));
+            .unwrap_or_else(|| now + self.max_hold);
         let give_up = answer_by
             .checked_sub(HOLD_ANSWER_MARGIN)
             .filter(|at| *at > now)
@@ -2136,10 +2222,15 @@ impl Orchestrator {
     }
 
     /// Drop every record not yet parsed whose sender has been answered to
-    /// retry: the retry brings it again, and storing this copy only delays a
-    /// sender that can still be answered.
+    /// retry, or will be before the record could land: the retry brings it
+    /// again, and storing this copy only delays a sender that can still be
+    /// answered. One that came with records already parsed is dropped at its answer
+    /// alone, or each retry would store those again.
     fn drop_expired(&mut self, transport: &TransportBackend) {
+        // Capped, so a fresh record is tried however slow the last insert was.
         let now = tokio::time::Instant::now();
+        let lands_at = now + self.store_time.min(self.max_hold * 3 / 4);
+        let part_parsed = self.part_parsed;
         let mut last = None;
         let mut expired = |msg: &mut crate::kafka::KafkaMessage| {
             let seq = seq_of(msg.offset);
@@ -2147,7 +2238,9 @@ impl Orchestrator {
                 Some((asked, answer)) if asked == seq => answer,
                 _ => {
                     let deadline = transport.hold_deadline(&[seq]);
-                    let answer = deadline.is_some_and(|deadline| deadline <= now);
+                    let answer = deadline.is_some_and(|deadline| {
+                        deadline <= now || (deadline <= lands_at && part_parsed != Some(deadline))
+                    });
                     last = Some((seq, answer));
                     answer
                 }
@@ -2171,7 +2264,7 @@ impl Orchestrator {
             warn!(
                 messages = whole.len(),
                 records = split.len(),
-                "Dropped unparsed records whose senders were answered to retry (max 1 per 60s)"
+                "Dropped unparsed records whose senders are told to retry (max 1 per 60s)"
             );
         }
     }
@@ -3742,10 +3835,34 @@ const PAUSED_INTAKE_POLL: Duration = Duration::from_millis(100);
 /// Kafka source, a small part of any `max.poll.interval.ms`.
 const SLICE_POLL_GAP: Duration = Duration::from_secs(5);
 
-/// A flush on the tick or of held rows that takes this long is followed by a
-/// poll of a Kafka source. An insert `ClickHouse` never answers takes its whole
-/// timeout, and a few in a row would pass `max.poll.interval.ms`.
+/// A flush that takes this long is followed by a poll of a Kafka source. An
+/// insert `ClickHouse` never answers takes its whole timeout, and a few in a row
+/// would pass `max.poll.interval.ms`.
 const SLOW_FLUSH: Duration = Duration::from_secs(1);
+
+/// How long one flush of a Kafka source goes on starting inserts, a small part
+/// of any `max.poll.interval.ms`. Finding each row the server refuses can take an
+/// insert a row, and the rows not reached are held for the next turn.
+const INSERT_TURN: Duration = Duration::from_secs(5);
+
+/// How long a flush goes on starting inserts.
+#[derive(Clone, Copy)]
+enum InsertLimit {
+    /// [`INSERT_TURN`] on a Kafka source, and no limit on any other.
+    Turn,
+    /// The final flush, which nothing has to poll through. `None` is no limit.
+    Until(Option<tokio::time::Instant>),
+}
+
+/// When the final flush of a Kafka source starts its last insert, for a drain
+/// begun at `stopping`: half of scalo's drain deadline on, and never sooner than
+/// [`INSERT_TURN`] from now. The rest is for the insert in flight, the DLQ and
+/// the last commit. `None` where the drain has no deadline.
+fn final_inserts_by(stopping: tokio::time::Instant) -> Option<tokio::time::Instant> {
+    let grace = Duration::from_secs(TERMINATION_GRACE_SECS.into());
+    let drain = scalo::shutdown::drain_deadline(grace)?;
+    Some((stopping + drain / 2).max(tokio::time::Instant::now() + INSERT_TURN))
+}
 
 /// What the loop does for its next records.
 #[derive(Clone, Copy)]
@@ -4044,6 +4161,21 @@ fn expire_pending(
 mod tests {
     /// Bytes a part holds where a test cuts none.
     const PART: usize = usize::MAX;
+
+    /// The final flush takes half of the 35 s scalo leaves of a 45 s grace, and
+    /// never less than a turn once the drain has used that up.
+    #[tokio::test(start_paused = true)]
+    async fn the_final_flush_leaves_time_for_its_commit() {
+        let stopping = tokio::time::Instant::now();
+        for (drained_secs, inserts_until) in [(0, 17_500), (10, 17_500), (16, 21_000)] {
+            tokio::time::sleep_until(stopping + std::time::Duration::from_secs(drained_secs)).await;
+            let by = super::final_inserts_by(stopping).expect("a drain deadline");
+            assert_eq!(
+                by - stopping,
+                std::time::Duration::from_millis(inserts_until)
+            );
+        }
+    }
 
     /// Every part of an over-cap message fits the DLQ the config builds, at its
     /// payload cap and under a smaller `message.max.bytes`, header values copied
@@ -6422,6 +6554,44 @@ mod tests {
         build_inserter(config, http_client, ch_client)
     }
 
+    /// A flush out of time before it reaches a batch says nothing of its table, so
+    /// a missing one goes on ageing.
+    #[tokio::test]
+    async fn a_batch_a_flush_never_reached_keeps_its_tables_missing_age() {
+        let config = Config {
+            transport: "grpc".to_string(),
+            grpc: crate::config::GrpcConfig {
+                listen: Some("127.0.0.1:0".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let transport = TransportBackend::from_config(&config, None, None)
+            .await
+            .expect("gRPC backend binds on an ephemeral port");
+        let inserter = inserter_for(&config);
+        let mut orchestrator = Orchestrator::new(config);
+        orchestrator.insert_limit = InsertLimit::Until(Some(tokio::time::Instant::now()));
+        let batch = FlushBatch {
+            table: "dfe.gone".into(),
+            rows: vec![serde_json::Map::new()],
+            offsets: vec![KafkaOffset::new("t", 0, 7)],
+            raw_payloads: Vec::new(),
+            reserved: Vec::new(),
+        };
+        orchestrator.unsettled.hold(batch, true);
+        let held = orchestrator.unsettled.take().batches;
+
+        orchestrator
+            .flush_batches_transport(&inserter, &transport, None, held, Vec::new())
+            .await;
+
+        let expired = orchestrator
+            .unsettled
+            .take_missing_past(Duration::ZERO, |_| true);
+        assert_eq!(expired.len(), 1, "the table's missing age was forgotten");
+    }
+
     #[test]
     fn the_schema_settings_reach_the_inserter() {
         let mut config = Config::default();
@@ -7292,10 +7462,11 @@ mod tests {
         assert_eq!(pending.len(), 1);
     }
 
-    /// Only a record whose sender has been told to retry is dropped unparsed.
-    /// One whose sender still waits is kept, and answered on its own outcome.
+    /// A record is dropped unparsed once its sender was told to retry, or once
+    /// it can't land before that. Any other is kept, and answered on its own
+    /// outcome.
     #[tokio::test]
-    async fn a_record_is_dropped_unparsed_only_once_its_sender_was_told_to_retry() {
+    async fn a_record_that_cannot_land_in_time_is_dropped_unparsed() {
         use scalo::transport::{GrpcConfig, GrpcTransport, SendResult, TransportSender};
 
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -7371,6 +7542,34 @@ mod tests {
         transport.release(&seqs, DeliveryStatus::Delivered).await;
         let answer = waits.await.expect("push");
         assert!(matches!(answer, SendResult::Ok), "{answer:?}");
+
+        // Behind an insert that took as long as the hold, a fresh record is kept
+        // and one with a quarter of its hold gone is dropped, unless it came with
+        // records already parsed.
+        orchestrator.store_time = Duration::from_secs(2);
+        let late = push();
+        orchestrator.received = vec![receive().await];
+        let bytes = admitted_bytes(&orchestrator.received);
+        orchestrator.memory_guard.add_bytes(bytes);
+        orchestrator.drop_expired(&transport);
+        assert_eq!(orchestrator.received.len(), 1, "a fresh record is tried");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        orchestrator.part_parsed =
+            transport.hold_deadline(&[seq_of(orchestrator.received[0].offset)]);
+        orchestrator.drop_expired(&transport);
+        assert_eq!(
+            orchestrator.received.len(),
+            1,
+            "the rest of a push is tried"
+        );
+        orchestrator.part_parsed = None;
+        orchestrator.drop_expired(&transport);
+        assert!(orchestrator.received.is_empty());
+        for (status, seqs) in orchestrator.acks.take_settled() {
+            transport.release(&seqs, status).await;
+        }
+        let answer = late.await.expect("push");
+        assert!(matches!(answer, SendResult::Backpressured), "{answer:?}");
     }
 
     #[tokio::test]
