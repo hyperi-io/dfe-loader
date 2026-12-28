@@ -34,7 +34,7 @@ The coercions a source value gets on the way: a zoned timestamp lands at the ins
 - A timeout or a dropped connection returns the batch to be held.
 - A server refusal is read by its code. A retryable code holds the batch. Any other code is blamed on the rows once a fresh read shows the table unchanged since they were encoded (`DynamicSchema::same_columns`), and then salvage dead-letters them row by row. Otherwise the table changed under them, and the retry encodes against the current schema.
 - A stale, missing or unreadable schema drops the cached schemas and retries.
-- An encoder refusal (`EncodingError` naming its column) is the payload's, and goes to salvage.
+- An encoder refusal (`EncodingError` naming its column) leaves the insert open for the next row, so it never gets here. The row is dead-lettered once a fresh read shows the table unchanged, and encoded again if not.
 - A column type the crate cannot encode is a loader gap, so the rows are held.
 
 Both client crates come from crates.io, with no `[patch]` and no git source. `Cargo.toml` holds the version ranges:

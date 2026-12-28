@@ -215,7 +215,7 @@ Over HTTP every insert goes through `insert_formatted_with`: `FORMAT RowBinaryWi
 
 ## Scaling and failure
 
-A failed RowBinary insert ends one of three ways: held for a later flush, retried against a fresh schema, or split so only its bad rows reach the DLQ.
+A row the encoder refuses is left out of its INSERT, so one pass finds every such row and the others land. An INSERT the server fails ends one of three ways: held for a later flush, retried against a fresh schema, or split so only its bad rows reach the DLQ.
 
 ```mermaid
 ---
@@ -392,7 +392,9 @@ flowchart LR
 
 *Figure 4. L4 Detail -- Insert outcome, not retryable. Salvage to DLQ is the end that dead-letters rows.* Up: L4 Detail -- Insert outcome, above.
 
-`Inserter::dynamic_verdict` in `src/clickhouse/inserter.rs` makes the call. Retryable means a timeout, a dropped connection or a code `dfe-clickhouse` lists as retriable ([which ones](schema-cache.md#which-codes-hold-a-batch)). A stale or unreadable cached schema is retried on a fresh read without asking the table and a value the encoder rejects goes straight to salvage.
+`Inserter::dynamic_verdict` in `src/clickhouse/inserter.rs` makes the call. Retryable means a timeout, a dropped connection or a code `dfe-clickhouse` lists as retriable ([which ones](schema-cache.md#which-codes-hold-a-batch)). A stale or unreadable cached schema is retried on a fresh read without asking the table. A value the encoder rejects is dead-lettered with its own reason once a fresh read shows the table unchanged. If the table changed, that row alone is encoded again. If the read fails, that row alone is held and the cached schema stays.
+
+With a Kafka source a flush starts no insert after its first 5 seconds (`INSERT_TURN`), because the consumer has to poll to stay in its group. The rows not reached are held as far split as they got, below the commit, and the next flush goes on from there. The final flush at shutdown has no poll to make, so it goes on starting inserts for half of `shutdown.drain_deadline_secs`.
 
 The RowBinary path ships `FORMAT RowBinaryWithNamesAndTypes` through
 `insert_formatted_with`, and the header's types make the server refuse rows encoded against a type the column no longer has. A refusal is blamed on the rows once a fresh read shows

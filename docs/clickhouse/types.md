@@ -380,7 +380,7 @@ A `Point` is written as two little-endian `Float64`, x then y, where x is the lo
 | Array | `[-71.34, 41.12]` | lon, lat |
 | WKT | `"POINT (-71.34 41.12)"` | lon, lat |
 
-A third coordinate is read and ignored. A geohash, a latitude outside -90 to 90, a longitude outside -180 to 180, or a value no form reads is an encoding error for that row alone: salvage isolates it and it goes to the DLQ with the reason. An absent `Point` is `(0, 0)`, the type's default. ClickHouse rejects `Nullable(Point)`, so there is no null to write instead.
+A third coordinate is read and ignored. A geohash, a latitude outside -90 to 90, a longitude outside -180 to 180, or a value no form reads is an encoding error for that row alone, which goes to the DLQ with the reason. An absent `Point` is `(0, 0)`, the type's default. ClickHouse rejects `Nullable(Point)`, so there is no null to write instead.
 
 `Ring`, `LineString`, `Polygon`, `MultiLineString` and `MultiPolygon` are arrays of points on the wire, written from nested arrays with innermost elements in any form above. An absent one is the empty array.
 

@@ -141,7 +141,7 @@ The released chart scales on CPU, with its Kafka lag trigger off, because raw co
 
 ## Design considerations
 
-**Reliability.** The insert tail degrades rather than stalls. A data error splits the batch down to the bad rows, which go to the DLQ, and the rest land. An insert that got no answer, or a server code that says to try again, holds its batch and the partition's commit and retries with jittered backoff. A cycle in which every insert failed opens the circuit gate on the scaling signal, since more pods can't help a dead ClickHouse. [operations.md](operations.md#when-inserts-fail) has every case.
+**Reliability.** The insert tail degrades rather than stalls. A bad row goes to the DLQ and the rest of its batch lands. The encoder finds its bad rows in one pass, and a batch the server refuses is split down to them. An insert that got no answer, or a server code that says to try again, holds its batch and the partition's commit and retries with jittered backoff. A cycle in which every insert failed opens the circuit gate on the scaling signal, since more pods can't help a dead ClickHouse. [operations.md](operations.md#when-inserts-fail) has every case.
 
 **Performance.** Everything on the hot path follows one rule: do the cheap thing per message and defer the expensive thing to flush. The payload is parsed once and kept as a reference-counted `Bytes`. Only schema columns are promoted. The payload is spliced in as `_json` when the batch is serialised. The rest of the hot path is in [performance/overview.md](performance/overview.md).
 

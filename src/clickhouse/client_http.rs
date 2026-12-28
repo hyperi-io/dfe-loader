@@ -79,6 +79,19 @@ pub enum ChClient {
     Native(TcpClient),
 }
 
+impl ChClient {
+    /// This client with the server never merging an INSERT into another one.
+    /// `async_insert` merges the small ones for a table, and then a refusal can
+    /// be about the other one's rows.
+    pub(crate) fn unmerged(&self) -> Self {
+        const MERGE: (&str, &str) = ("async_insert", "0");
+        match self {
+            Self::Http(client) => Self::Http(client.clone().with_setting(MERGE.0, MERGE.1)),
+            Self::Native(client) => Self::Native(client.clone().with_setting(MERGE.0, MERGE.1)),
+        }
+    }
+}
+
 impl From<clickhouse::Client> for ChClient {
     fn from(client: clickhouse::Client) -> Self {
         Self::Http(client)

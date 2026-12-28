@@ -131,7 +131,7 @@ the throughput choice.
 
 ## How RowBinary is produced
 
-The dynamic encoder in `dfe-clickhouse`'s `dynamic` module turns one `Map<String, Value>` plus its reflected `ColumnDef` schema into RowBinary, sent in 1 MiB chunks as `INSERT INTO db.table (cols) FORMAT RowBinaryWithNamesAndTypes`. An INSERT names the required columns and the defaulted ones its rows supply, and the server fills the rest from their DEFAULT expressions (`_uuid`, `_timestamp_load`). Rows that supply a different set of defaulted columns go to a separate INSERT: HTTP keeps up to four open at once, and over native a different set commits the rows before it. A row that supplies no column at all goes as `RowBinaryWithDefaults`.
+The dynamic encoder in `dfe-clickhouse`'s `dynamic` module turns one `Map<String, Value>` plus its reflected `ColumnDef` schema into RowBinary, sent in 1 MiB chunks as `INSERT INTO db.table (cols) FORMAT RowBinaryWithNamesAndTypes`. An INSERT names the required columns and the defaulted ones its rows supply, and the server fills the rest from their DEFAULT expressions (`_uuid`, `_timestamp_load`). Rows that supply a different set of defaulted columns go to a separate INSERT: HTTP keeps up to four open at once, and over native a different set commits the rows before it. If a later INSERT of the batch is refused, the rows an earlier one committed go again and are stored twice. A row that supplies no column at all goes as `RowBinaryWithDefaults`.
 
 A JSON-typed column (including `_json`) is written as a length-prefixed string.
 On the RowBinary path the loader sets
@@ -148,6 +148,8 @@ error: a code that says the table changed, such as `NO_SUCH_COLUMN_IN_TABLE`, su
 invalidated so the next attempt re-fetches from `system.columns` and re-encodes.
 A non-drift error (network, auth) is returned as-is. See
 [schema-cache.md](schema-cache.md).
+
+The encoder refuses a value its column can't hold before the row is sent, so the row is left out of the INSERT and the rest land with it. JSONEachRow has no encoder, so there the server refuses the row and the batch is split. An INSERT of part of a batch, or of a one-row batch from Kafka, sets `async_insert=0`, because the server merges small inserts and would blame the wrong row.
 
 The same codes come back for a row the server can never accept, so the server's code decides, never the words beside it: a code on the retry list holds the batch, and any other refusal against a table unchanged since the rows were encoded is blamed on the rows, so salvage dead-letters the bad row and the rest land. The list and the reason for each group are in [schema-cache.md](schema-cache.md#mismatch-recovery).
 

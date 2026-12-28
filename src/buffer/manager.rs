@@ -223,6 +223,29 @@ impl FlushBatch {
         self.reserved.iter().sum()
     }
 
+    /// Move the rows at `picked` into a batch of their own, leaving an empty row
+    /// in the place of each.
+    #[must_use]
+    pub fn take_rows(&mut self, picked: &[usize]) -> Self {
+        // `offsets`, `raw_payloads` and `reserved` can each be empty.
+        fn at<T: Clone>(column: &[T], picked: &[usize]) -> Vec<T> {
+            picked
+                .iter()
+                .filter_map(|&row| column.get(row).cloned())
+                .collect()
+        }
+        Self {
+            table: self.table.clone(),
+            rows: picked
+                .iter()
+                .filter_map(|&row| self.rows.get_mut(row).map(std::mem::take))
+                .collect(),
+            offsets: at(&self.offsets, picked),
+            raw_payloads: at(&self.raw_payloads, picked),
+            reserved: at(&self.reserved, picked),
+        }
+    }
+
     /// Remove every row read from `topic`/`partition`, adding each to `purged`.
     pub fn purge_partition(&mut self, topic: &str, partition: i32, purged: &mut Purged) {
         purge_rows(

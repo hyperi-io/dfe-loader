@@ -20,25 +20,27 @@
 //!
 //! Errors are classified to determine retry strategy:
 //! - **Transient** (Server/Protocol): Geometric backoff retry, never DLQ
-//! - **Data**: Binary-split salvage to isolate bad rows, DLQ those rows only
+//! - **Data**: DLQ the rows at fault, store the rest
 //! - **Fatal**: Don't retry, fail immediately
 //!
-//! ## Batch Salvage (Data Errors Only)
+//! ## Rows at Fault (Data Errors Only)
 //!
-//! When a batch insert fails with a DATA error:
-//! 1. Split the failed batch in half
-//! 2. Recursively retry each half
-//! 3. Continue splitting until single-row failure is identified
-//! 4. Return failed rows for DLQ routing
+//! A value its column can't hold is refused by the encoder, which says which row
+//! it was. That row is left out of the INSERT, so one pass finds every such row.
+//!
+//! A refusal by the server names no row, so the batch is split in half until each
+//! refused row is alone. Splitting stops at the caller's deadline, and the rows
+//! not reached come back as batches of their own, to be held.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use rustc_hash::FxHashSet;
 use scalo::backoff::Backoff;
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::Result;
@@ -64,6 +66,15 @@ enum DynamicVerdict {
     Return(crate::Error),
     /// Drop the cached schemas and try again, with this as the last error.
     Retry(crate::Error),
+}
+
+/// A table's columns now, beside the ones its rows were encoded against.
+enum TableNow {
+    Unchanged,
+    /// Other columns, or none.
+    Changed,
+    /// The read failed, so nothing says the cached columns are old.
+    Unread,
 }
 
 /// Configuration for the inserter
@@ -123,6 +134,9 @@ pub enum BatchDisposition {
     /// Something can still clear. Withhold the offsets and let Kafka
     /// re-deliver -- the safe direction, since the payload is still in Kafka.
     Retry(String),
+    /// The caller's deadline passed before these rows were inserted. Withhold
+    /// the offsets and insert them on a later flush.
+    Unfinished,
 }
 
 /// Result of a batch insert with salvage
@@ -141,6 +155,9 @@ pub struct InsertResult {
     answered: bool,
     /// Whether the batch came back because its table does not exist.
     table_missing: bool,
+    /// The batch's other rows, where some are settled and some must be held.
+    /// Each result has its own rows, and `batch` none of them.
+    pub rest: Vec<InsertResult>,
 }
 
 impl InsertResult {
@@ -155,18 +172,25 @@ impl InsertResult {
             disposition: BatchDisposition::Settled,
             answered: inserted > 0,
             table_missing: false,
+            rest: Vec::new(),
         }
     }
 
-    /// A batch whose offsets must be withheld, because rows of it can still land.
-    pub fn retry(batch: FlushBatch, inserted: usize, reason: impl Into<String>) -> Self {
+    /// A batch whose offsets must be withheld, because its rows can still land.
+    pub fn retry(batch: FlushBatch, reason: impl Into<String>) -> Self {
+        Self::held(batch, BatchDisposition::Retry(reason.into()))
+    }
+
+    /// A batch with no row stored or dead-lettered.
+    fn held(batch: FlushBatch, disposition: BatchDisposition) -> Self {
         Self {
             batch,
-            inserted,
+            inserted: 0,
             failed: Vec::new(),
-            disposition: BatchDisposition::Retry(reason.into()),
-            answered: inserted > 0,
+            disposition,
+            answered: false,
             table_missing: false,
+            rest: Vec::new(),
         }
     }
 
@@ -237,28 +261,114 @@ fn names_missing_table(err: &crate::Error) -> bool {
     }
 }
 
-/// Running state of a binary-split salvage.
+/// The rows of a batch one insert carries, by index. Part of a batch is
+/// [`unmerged`](ChClient::unmerged), so a refusal is about its rows alone.
+#[derive(Debug, Clone, Copy)]
+enum Carried<'a> {
+    /// This many, from the first.
+    All(usize),
+    These(&'a [usize]),
+}
+
+impl<'a> Carried<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::All(count) => count,
+            Self::These(rows) => rows.len(),
+        }
+    }
+
+    fn rows(self) -> impl Iterator<Item = usize> + use<'a> {
+        (0..self.len()).map(move |nth| match self {
+            Self::All(_) => nth,
+            Self::These(rows) => rows[nth],
+        })
+    }
+}
+
+/// A row the encoder refused, by index, and why.
+type Refusal = (usize, String);
+
+/// What became of the rows one insert carried.
 #[derive(Debug, Default)]
+struct Inserted {
+    stored: usize,
+    /// Refused by the encoder against the columns the table has now.
+    refused: Vec<Refusal>,
+    /// Rows neither stored nor refused, and the error that left them so.
+    open: Option<(Vec<usize>, crate::Error)>,
+}
+
+/// Rows of a batch to hold, and why.
+struct HeldRows {
+    rows: Vec<usize>,
+    disposition: BatchDisposition,
+    table_missing: bool,
+}
+
+/// Running state of one batch's inserts.
+#[derive(Default)]
 struct Salvage {
     inserted: usize,
-    /// Rows isolated as unencodable -- these go to the DLQ.
+    /// Rows found at fault -- these go to the DLQ.
     failed: Vec<FailedRow>,
-    /// Set by the first row that failed for a reason that can still clear.
-    retry_reason: Option<String>,
+    held: Vec<HeldRows>,
     /// Whether `ClickHouse` answered any attempt.
     answered: bool,
 }
 
-/// Split a slice held parallel to the rows, tolerating a short or empty one.
-///
-/// `offsets` is empty on the gRPC path and `raw_payloads` is empty in
-/// `extracted_only` capture mode, so neither can be indexed blind.
-fn split_parallel<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
-    if s.len() < mid {
-        (s, &[])
-    } else {
-        s.split_at(mid)
+impl Salvage {
+    /// The result for `batch`. Rows still to insert get results of their own, so
+    /// what is settled is never inserted again.
+    fn into_result(mut self, mut batch: FlushBatch) -> InsertResult {
+        let answered = self.answered;
+        if self.held.is_empty() {
+            return InsertResult::settled(batch, self.inserted, self.failed)
+                .with_server_answer(answered);
+        }
+        let mut open = vec![false; batch.rows.len()];
+        for &row in self.held.iter().flat_map(|held| &held.rows) {
+            open[row] = true;
+        }
+        let settled: Vec<usize> = (0..open.len()).filter(|&row| !open[row]).collect();
+        let mut rest: Vec<InsertResult> = self
+            .held
+            .into_iter()
+            .map(|held| {
+                let mut result = InsertResult::held(batch.take_rows(&held.rows), held.disposition);
+                result.table_missing = held.table_missing;
+                result.with_server_answer(answered)
+            })
+            .collect();
+        if settled.is_empty()
+            && let Some(mut first) = rest.pop()
+        {
+            first.rest = rest;
+            return first;
+        }
+        // A failed row's index is its place in the batch it comes back with.
+        for row in &mut self.failed {
+            if let Ok(place) = settled.binary_search(&row.row_index) {
+                row.row_index = place;
+            }
+        }
+        let settled = batch.take_rows(&settled);
+        let mut result =
+            InsertResult::settled(settled, self.inserted, self.failed).with_server_answer(answered);
+        result.rest = rest;
+        result
     }
+}
+
+/// Whether `deadline` has passed. `None` never does.
+fn past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|at| Instant::now() >= at)
+}
+
+/// Whether the encoder refused one value, which leaves the insert as it was and
+/// ready for the next row. An error that names no column can be the insert's own.
+fn refuses_a_value(e: &DynamicError) -> bool {
+    matches!(e, DynamicError::EncodingError { column, code: None, .. } if !column.is_empty())
 }
 
 /// A row that failed to insert
@@ -275,6 +385,22 @@ pub struct FailedRow {
     /// The promoted row, serialised, for the DLQ to carry when the batch's
     /// parallel raw-payload slot is empty. Filled by `rejected_row_bytes`.
     pub row_json: Option<Vec<u8>>,
+}
+
+impl FailedRow {
+    /// Row `row_index` of `batch`, with what its dead letter has to hold.
+    fn of(batch: &FlushBatch, row_index: usize, code: Option<i32>, reason: String) -> Self {
+        Self {
+            row_index,
+            offset: batch.offsets.get(row_index).cloned(),
+            code,
+            reason,
+            row_json: rejected_row_bytes(
+                batch.raw_payloads.get(row_index),
+                batch.rows.get(row_index),
+            ),
+        }
+    }
 }
 
 /// Whether binary-split salvage can actually isolate this failure to a row.
@@ -525,21 +651,39 @@ impl Inserter {
         }
     }
 
-    /// Whether `table`'s columns, read from `ClickHouse` now, are the ones in
-    /// `encoded_against`. A read that fails, or no schema to compare, is not
-    /// proof, so answers `false`.
-    async fn schema_unchanged(
+    /// Read `db.tbl`'s columns from `ClickHouse` and compare them with
+    /// `encoded_against`. With no schema to compare, the answer is `Changed`.
+    async fn compare_table(
         &self,
         db: &str,
         tbl: &str,
         encoded_against: Option<&DynamicSchema>,
-    ) -> bool {
+    ) -> TableNow {
         let Some(encoded_against) = encoded_against else {
-            return false;
+            return TableNow::Changed;
         };
-        self.read_schema(db, tbl)
-            .await
-            .is_ok_and(|now| now.same_columns(encoded_against))
+        match self.read_schema(db, tbl).await {
+            Ok(now) if now.same_columns(encoded_against) => TableNow::Unchanged,
+            Ok(_) | Err(DynamicError::EmptySchema { .. }) => TableNow::Changed,
+            Err(e) => {
+                let text = e.to_string();
+                warn!(
+                    db,
+                    table = tbl,
+                    error = %cut_text(&text, ERROR_TEXT_CAP),
+                    "Columns could not be read to confirm refused rows, holding the rows"
+                );
+                TableNow::Unread
+            }
+        }
+    }
+
+    /// The client an insert of `carried` goes through.
+    fn client_for(&self, carried: Carried<'_>) -> ChClient {
+        match carried {
+            Carried::All(_) => self.ch_client.clone(),
+            Carried::These(_) => self.ch_client.unmerged(),
+        }
     }
 
     /// A dynamic insert for `db.tbl` on this inserter's client, against the
@@ -548,17 +692,15 @@ impl Inserter {
         &self,
         db: &str,
         tbl: &str,
+        carried: Carried<'_>,
     ) -> std::result::Result<DynamicInsert, DynamicError> {
         let schema = self.cached_schema(db, tbl).await?;
-        let insert = match &self.ch_client {
+        let insert = match self.client_for(carried) {
             // The schema is cached now, so the insert reads it from there.
-            ChClient::Http(client) => DynamicInsert::http(
-                client.clone(),
-                db,
-                tbl,
-                Arc::clone(&self.dynamic_schema_cache),
-            ),
-            ChClient::Native(client) => DynamicInsert::tcp(client.clone(), db, tbl, schema)
+            ChClient::Http(client) => {
+                DynamicInsert::http(client, db, tbl, Arc::clone(&self.dynamic_schema_cache))
+            }
+            ChClient::Native(client) => DynamicInsert::tcp(client, db, tbl, schema)
                 .with_schema_cache(Arc::clone(&self.dynamic_schema_cache)),
         };
         let refresh = if self.refresh_on_error {
@@ -580,7 +722,8 @@ impl Inserter {
     /// A refusal by the server is read by its code, never the rows it echoes:
     /// a retryable code returns the batch to be held, and any other code is
     /// the rows' own only once the table is shown unchanged since they were
-    /// encoded. Otherwise the table changed under them, which is drift.
+    /// encoded. A changed table is drift, and one that can't be read returns the
+    /// batch to be held with its cached schema kept.
     async fn dynamic_verdict(
         &self,
         table: &str,
@@ -611,16 +754,18 @@ impl Inserter {
                 Some(code) if retries(code, &text) => {
                     DynamicVerdict::Return(crate::Error::ClickHouse(message))
                 }
-                Some(_) if self.schema_unchanged(db, tbl, encoded_against).await => {
-                    debug!(
-                        table = %table,
-                        error = %e,
-                        "Server refused the rows against a current schema, returning for salvage"
-                    );
-                    DynamicVerdict::Return(crate::Error::ClickHousePermanent(message))
-                }
-                // The table changed under the rows.
-                Some(_) => DynamicVerdict::Retry(crate::Error::ClickHouse(message)),
+                Some(_) => match self.compare_table(db, tbl, encoded_against).await {
+                    TableNow::Unchanged => {
+                        debug!(
+                            table = %table,
+                            error = %e,
+                            "Server refused the rows against a current schema, returning for salvage"
+                        );
+                        DynamicVerdict::Return(crate::Error::ClickHousePermanent(message))
+                    }
+                    TableNow::Changed => DynamicVerdict::Retry(crate::Error::ClickHouse(message)),
+                    TableNow::Unread => DynamicVerdict::Return(crate::Error::ClickHouse(message)),
+                },
                 // No code: nothing was decided about the rows.
                 None => DynamicVerdict::Return(crate::Error::ClickHouse(message)),
             };
@@ -635,21 +780,35 @@ impl Inserter {
             DynamicError::SchemaMismatch { .. } | DynamicError::SchemaFetch { .. } => {
                 DynamicVerdict::Retry(crate::Error::ClickHouse(message))
             }
-            // Only an encoding failure is a verdict on the payload. A type
-            // this build cannot encode is a loader gap, so those offsets are
-            // withheld and the rows come back.
-            _ => DynamicVerdict::Return(match classify_dynamic_error(e) {
-                ErrorCategory::Data => {
-                    crate::Error::ClickHousePermanent(format!("{LOCAL_ENCODE}{e}"))
+            // Only an encoding failure against the table's current columns is a
+            // verdict on the payload.
+            _ if classify_dynamic_error(e) == ErrorCategory::Data => {
+                let message = format!("{LOCAL_ENCODE}{e}");
+                match self.compare_table(db, tbl, encoded_against).await {
+                    TableNow::Unchanged => {
+                        DynamicVerdict::Return(crate::Error::ClickHousePermanent(message))
+                    }
+                    TableNow::Changed => DynamicVerdict::Retry(crate::Error::ClickHouse(message)),
+                    TableNow::Unread => DynamicVerdict::Return(crate::Error::ClickHouse(message)),
                 }
-                _ => crate::Error::ClickHouse(format!("{LOCAL_ENCODE}{e}")),
-            }),
+            }
+            // A type this build cannot encode is a loader gap, so those offsets
+            // are withheld and the rows come back.
+            _ => DynamicVerdict::Return(crate::Error::ClickHouse(format!("{LOCAL_ENCODE}{e}"))),
         }
     }
 
     /// Calculate backoff delay for a given attempt.
     fn backoff_delay(&self, attempt: u32) -> Duration {
         calc_backoff(self.base_retry_delay_ms, attempt, self.max_retry_delay_ms)
+    }
+
+    /// The wait before the attempt after `attempt`, or `None` where that was the
+    /// last or the wait would end past `deadline`.
+    fn next_wait(&self, attempt: u32, deadline: Option<Instant>) -> Option<Duration> {
+        let delay = self.backoff_delay(attempt);
+        let in_time = deadline.is_none_or(|at| Instant::now() + delay < at);
+        (attempt < self.max_retries && in_time).then_some(delay)
     }
 
     /// Native-protocol connection pool stats, or `None` over HTTP, whose client
@@ -674,10 +833,10 @@ impl Inserter {
     /// - `JsonEachRow`: HTTP `JSONEachRow` via `ClickHouseQueryClient`
     ///
     /// - **Transient errors**: Geometric backoff retry up to `max_retries`
-    /// - **Data errors**: Returns immediately (caller should salvage)
+    /// - **Data errors**: Returned at once. The rows the encoder took may be stored
     /// - **Fatal errors**: Returns immediately (no retry)
     ///
-    /// `raw_payloads` is parallel to `rows` — used for zero-copy `_json` splice.
+    /// `raw_payloads` is parallel to `rows` -- used for zero-copy `_json` splice.
     /// For RowBinary: passed to `DynamicInsert::write_map_with_raw()` for direct
     /// byte encoding (no row cloning). For JSONEachRow: spliced into NDJSON body.
     pub async fn insert_rows(
@@ -686,106 +845,195 @@ impl Inserter {
         rows: &[Map<String, Value>],
         raw_payloads: &[Bytes],
     ) -> Result<usize> {
-        match self.insert_format {
-            InsertFormat::RowBinary => self.insert_rows_rowbinary(table, rows, raw_payloads).await,
-            InsertFormat::JsonEachRow => self.insert_rows_json(table, rows, raw_payloads).await,
+        let mut done = self
+            .insert_carried(table, rows, raw_payloads, Carried::All(rows.len()), None)
+            .await;
+        if let Some((_, e)) = done.open {
+            return Err(e);
+        }
+        match done.refused.pop() {
+            Some((_, reason)) => Err(crate::Error::ClickHousePermanent(reason)),
+            None => Ok(done.stored),
         }
     }
 
-    /// `RowBinary` insert path — schema-reflected binary encoding via `DynamicInsert`.
+    /// Insert the rows `carried` picks, in the configured format. No attempt
+    /// after the first starts past `deadline`, and the rows left come back open.
+    async fn insert_carried(
+        &self,
+        table: &str,
+        rows: &[Map<String, Value>],
+        raw_payloads: &[Bytes],
+        carried: Carried<'_>,
+        deadline: Option<Instant>,
+    ) -> Inserted {
+        if carried.len() == 0 {
+            return Inserted::default();
+        }
+        debug!(
+            table = %table,
+            rows = carried.len(),
+            format = ?self.insert_format,
+            "Insert started"
+        );
+        let started = std::time::Instant::now();
+        let done = match self.insert_format {
+            InsertFormat::RowBinary => {
+                self.insert_rows_rowbinary(table, rows, raw_payloads, carried, deadline)
+                    .await
+            }
+            InsertFormat::JsonEachRow => {
+                let outcome = self
+                    .insert_rows_json(table, rows, raw_payloads, carried, deadline)
+                    .await;
+                match outcome {
+                    Ok(stored) => Inserted {
+                        stored,
+                        ..Inserted::default()
+                    },
+                    Err(e) => Inserted {
+                        open: Some((carried.rows().collect(), e)),
+                        ..Inserted::default()
+                    },
+                }
+            }
+        };
+        if done.open.is_none() {
+            debug!(
+                table = %table,
+                rows = done.stored,
+                duration_ms = started.elapsed().as_millis(),
+                "Insert completed"
+            );
+        }
+        done
+    }
+
+    /// `RowBinary` insert path -- schema-reflected binary encoding via `DynamicInsert`.
     ///
     /// `ClickHouse` receives pre-columnarised data, zero server-side JSON parsing.
-    /// On schema mismatch, invalidates cache and retries once with fresh schema.
+    /// On schema mismatch, invalidates cache and retries with fresh schema. Rows
+    /// the encoder refused are retried the same way, on their own, where the table
+    /// has changed since they were encoded. Where it can't be read they come back
+    /// open and the cached schema stays.
     ///
-    /// `raw_payloads` is parallel to `rows` — non-empty entries are passed to
+    /// `raw_payloads` is parallel to `rows` -- non-empty entries are passed to
     /// `DynamicInsert::write_map_with_raw()` for zero-copy `_json` encoding.
     async fn insert_rows_rowbinary(
         &self,
         table: &str,
         rows: &[Map<String, Value>],
         raw_payloads: &[Bytes],
-    ) -> Result<usize> {
-        if rows.is_empty() {
-            return Ok(0);
-        }
-
-        debug!(
-            table = %table,
-            rows = rows.len(),
-            format = "RowBinary",
-            "Insert started"
-        );
-
-        let insert_start = std::time::Instant::now();
-
-        let mut last_error = None;
-        for attempt in 0..=self.max_retries {
+        carried: Carried<'_>,
+        deadline: Option<Instant>,
+    ) -> Inserted {
+        let (db, tbl) = parse_db_table(table, &self.database);
+        let mut done = Inserted::default();
+        // The rows a retry carries, once an attempt has stored the others.
+        let mut left: Option<Vec<usize>> = None;
+        let mut attempt = 0;
+        loop {
+            let carrying = left.as_deref().map_or(carried, Carried::These);
+            let mut refused = Vec::new();
             // Boxed: once per attempt, and inline the insert's future would size
             // every caller's to match.
-            let attempt_outcome = Box::pin(self.attempt_rowbinary(table, rows, raw_payloads)).await;
-            let (e, encoded_against) = match attempt_outcome {
-                Ok(count) => {
-                    debug!(
-                        table = %table,
-                        rows = count,
-                        duration_ms = insert_start.elapsed().as_millis(),
-                        "Insert completed"
-                    );
-                    return Ok(usize::try_from(count).unwrap_or(rows.len()));
+            let outcome =
+                Box::pin(self.attempt_rowbinary(table, rows, raw_payloads, carrying, &mut refused))
+                    .await;
+            let (error, schema_unread) = match outcome {
+                Ok((stored, encoded_against)) => {
+                    done.stored += stored;
+                    let Some((_, reason)) = refused.first() else {
+                        return done;
+                    };
+                    let error = crate::Error::ClickHouse(reason.clone());
+                    let now = self
+                        .compare_table(db, tbl, encoded_against.as_deref())
+                        .await;
+                    if matches!(now, TableNow::Unchanged) {
+                        done.refused = refused;
+                        return done;
+                    }
+                    let rows: Vec<usize> = refused.into_iter().map(|(row, _)| row).collect();
+                    if matches!(now, TableNow::Unread) {
+                        done.open = Some((rows, error));
+                        return done;
+                    }
+                    left = Some(rows);
+                    (error, false)
                 }
-                Err(failed) => failed,
-            };
-            let error = match self
-                .dynamic_verdict(table, &e, encoded_against.as_deref())
-                .await
-            {
-                DynamicVerdict::Return(error) => return Err(error),
-                DynamicVerdict::Retry(error) => error,
+                Err((e, encoded_against)) => {
+                    let verdict = self
+                        .dynamic_verdict(table, &e, encoded_against.as_deref())
+                        .await;
+                    match verdict {
+                        DynamicVerdict::Return(error) => {
+                            let mut open: Vec<usize> = carrying.rows().collect();
+                            // A permanent error comes back only against an
+                            // unchanged table, so the encoder's refusals stand.
+                            if is_salvageable(&error) {
+                                let at_fault: FxHashSet<usize> =
+                                    refused.iter().map(|(row, _)| *row).collect();
+                                open.retain(|row| !at_fault.contains(row));
+                                done.refused = refused;
+                            }
+                            done.open = Some((open, error));
+                            return done;
+                        }
+                        DynamicVerdict::Retry(error) => (
+                            error,
+                            matches!(
+                                e,
+                                DynamicError::SchemaFetch { .. } | DynamicError::EmptySchema { .. }
+                            ),
+                        ),
+                    }
+                }
             };
             // The retry encodes against the table as it is now. A schema read
             // that failed is dropped whatever the setting.
-            if self.refresh_on_error
-                || matches!(
-                    e,
-                    DynamicError::SchemaFetch { .. } | DynamicError::EmptySchema { .. }
-                )
-            {
+            if self.refresh_on_error || schema_unread {
                 self.forget_schema(table);
             }
-            last_error = Some(error);
-            if attempt < self.max_retries {
-                let delay = self.backoff_delay(attempt);
-                warn!(
-                    table = %table,
-                    attempt,
-                    error = %cut_text(&e.to_string(), ERROR_TEXT_CAP),
-                    delay_ms = delay.as_millis(),
-                    refresh_on_error = self.refresh_on_error,
-                    "Schema issue during the insert, retrying against the table's current schema"
-                );
-                sleep(delay).await;
-                continue;
-            }
-            break;
+            let Some(delay) = self.next_wait(attempt, deadline) else {
+                done.open = Some((left.unwrap_or_else(|| carried.rows().collect()), error));
+                return done;
+            };
+            warn!(
+                table = %table,
+                attempt,
+                error = %cut_text(&error.to_string(), ERROR_TEXT_CAP),
+                delay_ms = delay.as_millis(),
+                refresh_on_error = self.refresh_on_error,
+                "Schema issue during the insert, retrying against the table's current schema"
+            );
+            sleep(delay).await;
+            attempt += 1;
         }
-
-        Err(last_error.unwrap_or_else(|| crate::Error::Buffer("Max retries exceeded".into())))
     }
 
-    /// One RowBinary INSERT of `rows`. A failure comes back with the schema
-    /// the rows were encoded against, so a refusal can be told from drift.
+    /// One RowBinary INSERT of the rows `carried` picks, returning how many it
+    /// stored. A row with a value the encoder refuses is left out of it and added
+    /// to `refused`. The schema the rows were encoded against comes back either
+    /// way, so a refusal can be told from drift.
     async fn attempt_rowbinary(
         &self,
         table: &str,
         rows: &[Map<String, Value>],
         raw_payloads: &[Bytes],
-    ) -> std::result::Result<u64, (DynamicError, Option<Arc<DynamicSchema>>)> {
+        carried: Carried<'_>,
+        refused: &mut Vec<Refusal>,
+    ) -> std::result::Result<
+        (usize, Option<Arc<DynamicSchema>>),
+        (DynamicError, Option<Arc<DynamicSchema>>),
+    > {
         let (db, tbl) = parse_db_table(table, &self.database);
         let mut insert = self
-            .open_dynamic_insert(db, tbl)
+            .open_dynamic_insert(db, tbl, carried)
             .await
             .map_err(|e| (e, None))?;
-        for (i, row) in rows.iter().enumerate() {
+        for i in carried.rows() {
+            let row = &rows[i];
             if tracing::enabled!(tracing::Level::TRACE) {
                 trace!(table = %table, row_index = i, columns = row.len(), "Encoding row");
             }
@@ -797,11 +1045,25 @@ impl Inserter {
                 None => insert.write_map(row).await,
             };
             if let Err(e) = written {
-                return Err((e, insert.schema().cloned()));
+                if !refuses_a_value(&e) {
+                    return Err((e, insert.schema().cloned()));
+                }
+                refused.push((i, format!("{LOCAL_ENCODE}{e}")));
             }
         }
         let encoded_against = insert.schema().cloned();
-        insert.end().await.map_err(|e| (e, encoded_against))
+        // Over HTTP nothing has been sent yet. A native INSERT is open by now, and
+        // dropping it would cost its connection.
+        if insert.rows_written() == 0 && matches!(self.ch_client, ChClient::Http(_)) {
+            return Ok((0, encoded_against));
+        }
+        match insert.end().await {
+            Ok(count) => Ok((
+                usize::try_from(count).unwrap_or(carried.len() - refused.len()),
+                encoded_against,
+            )),
+            Err(e) => Err((e, encoded_against)),
+        }
     }
 
     /// `JSONEachRow` insert path — NDJSON via the client's `InsertFormatted`.
@@ -813,20 +1075,9 @@ impl Inserter {
         table: &str,
         rows: &[Map<String, Value>],
         raw_payloads: &[Bytes],
+        carried: Carried<'_>,
+        deadline: Option<Instant>,
     ) -> Result<usize> {
-        if rows.is_empty() {
-            return Ok(0);
-        }
-
-        debug!(
-            table = %table,
-            rows = rows.len(),
-            format = "JSONEachRow",
-            "Insert started"
-        );
-
-        let insert_start = std::time::Instant::now();
-
         let (db, tbl) = parse_db_table(table, &self.database);
 
         // This path serialises the row map as it stands, so a value bound for a
@@ -836,9 +1087,10 @@ impl Inserter {
         let shaped_columns = self.shaped_columns(table).await;
 
         // Serialise rows as NDJSON — sonic_rs for SIMD-accelerated encoding.
-        let estimated_size = rows.len() * 256;
+        let estimated_size = carried.len() * 256;
         let mut body = Vec::with_capacity(estimated_size);
-        for (idx, row) in rows.iter().enumerate() {
+        for idx in carried.rows() {
+            let row = &rows[idx];
             let shaped = shape_row(row, &shaped_columns);
             let row = shaped.as_ref().unwrap_or(row);
             match raw_payloads.get(idx) {
@@ -863,10 +1115,11 @@ impl Inserter {
         );
         let body = Bytes::from(body); // Cheap clone for retries (ref-counted)
 
-        let mut last_error = None;
-        for attempt in 0..=self.max_retries {
+        let client = self.client_for(carried);
+        let mut attempt = 0;
+        loop {
             // HTTP only: config validation refuses `json_each_row` over native.
-            let ChClient::Http(client) = &self.ch_client else {
+            let ChClient::Http(client) = &client else {
                 return Err(crate::Error::ClickHouse(
                     "JSONEachRow insert: insert_format json_each_row needs protocol http".into(),
                 ));
@@ -889,13 +1142,7 @@ impl Inserter {
             };
 
             let Err(e) = outcome else {
-                debug!(
-                    table = %table,
-                    rows = rows.len(),
-                    duration_ms = insert_start.elapsed().as_millis(),
-                    "Insert completed"
-                );
-                return Ok(rows.len());
+                return Ok(carried.len());
             };
 
             let text = error_text(&e);
@@ -914,291 +1161,150 @@ impl Inserter {
                 );
                 return Err(crate::Error::ClickHousePermanent(message));
             }
-            last_error = Some(crate::Error::ClickHouse(message));
-            if attempt < self.max_retries {
-                let delay = self.backoff_delay(attempt);
-                warn!(
-                    table = %table,
-                    attempt,
-                    delay_ms = delay.as_millis(),
-                    error = %text,
-                    "Transient error, backing off"
-                );
-                sleep(delay).await;
-                continue;
-            }
-            error!(
-                table = %table,
-                attempts = self.max_retries + 1,
-                error = %text,
-                "Max retries exhausted for transient error"
-            );
-        }
-
-        Err(last_error.unwrap_or_else(|| crate::Error::Buffer("Max retries exceeded".into())))
-    }
-
-    /// Insert a `FlushBatch` with error-aware retry and salvage.
-    ///
-    /// Error handling strategy:
-    /// - **Transient errors**: Retried with geometric backoff (handled by `insert_rows`)
-    /// - **Data errors**: Binary-split salvage to isolate bad rows for DLQ
-    /// - **Fatal errors**: Fail entire batch (no salvage, no DLQ)
-    pub async fn insert_with_salvage(&self, batch: FlushBatch) -> InsertResult {
-        let FlushBatch {
-            table,
-            rows,
-            offsets,
-            raw_payloads,
-            ..
-        } = &batch;
-        let num_rows = rows.len();
-
-        // Pass raw_payloads for zero-copy _json splice (json_primary path);
-        // salvage sub-batches keep their slice of it.
-        let first_answered = match self.insert_rows(table, rows, raw_payloads).await {
-            Ok(count) => {
-                return InsertResult::settled(batch, count, Vec::new());
-            }
-            Err(e) => {
-                // insert_rows has already classified this, so a permanent
-                // rejection is the only thing salvage can isolate. Splitting
-                // anything else issues 2N inserts against a sink that is
-                // already struggling, for rows that were never at fault.
-                let is_data_error = is_salvageable(&e);
-                let answered = answered_by_server(&e);
-
-                // max_dynamic_paths guidance: metric always, log debounced.
-                {
-                    use std::sync::atomic::AtomicU64;
-                    static MAX_PATHS_TS: AtomicU64 = AtomicU64::new(0);
-                    let err_str = e.to_string();
-                    if crate::clickhouse::error::is_max_dynamic_paths_error(&err_str) {
-                        // Metric: always (dashboards need accurate count)
-                        metrics::counter!(
-                            crate::metrics::names::JSON_MAX_PATHS_EXCEEDED_TOTAL,
-                            "table" => table.to_string()
-                        )
-                        .increment(1);
-                        // Log: debounced at 5 min (operator guidance, not spam)
-                        if scalo::logger::log_debounced(&MAX_PATHS_TS, 300_000) {
-                            warn!(
-                                table = %table,
-                                "Table _json column hit max_dynamic_paths limit. \
-                                 Paths beyond the limit are stored in shared data (slower queries). \
-                                 Fix: ALTER TABLE {table} MODIFY COLUMN \
-                                 _json JSON(max_dynamic_paths = 4096). \
-                                 Note: requires empty column. \
-                                 Consider capture_mode = 'raw_only' for high-cardinality tables."
-                            );
-                        }
-                    }
-                }
-
-                if !is_data_error {
-                    // A missing table or a missing grant is an operator fix,
-                    // not a bad payload, so the rows wait in Kafka for it.
-                    error!(
-                        table = %table,
-                        rows = num_rows,
-                        error = %e,
-                        "Insert failed, returning the batch for retry"
-                    );
-                    let mut result =
-                        InsertResult::retry(batch, 0, e.to_string()).with_server_answer(answered);
-                    result.table_missing = names_missing_table(&e);
-                    return result;
-                }
-
-                if num_rows <= 1 {
-                    let reason = e.to_string();
-                    let failed: Vec<FailedRow> = (0..num_rows)
-                        .map(|i| FailedRow {
-                            row_index: i,
-                            offset: offsets.get(i).cloned(),
-                            code: refusal_code(&e),
-                            reason: reason.clone(),
-                            row_json: rejected_row_bytes(raw_payloads.get(i), rows.get(i)),
-                        })
-                        .collect();
-                    return InsertResult::settled(batch, 0, failed).with_server_answer(answered);
-                }
-
-                info!(
-                    table = %table,
-                    rows = num_rows,
-                    error = %e,
-                    "Data error, starting batch salvage to isolate bad rows"
-                );
-                answered
-            }
-        };
-
-        // Binary-split salvage (only for data errors)
-        let mut salvage = Salvage {
-            answered: first_answered,
-            ..Salvage::default()
-        };
-
-        self.salvage_batch(table, rows, offsets, raw_payloads, 0, 0, &mut salvage)
-            .await;
-
-        info!(
-            table = %table,
-            inserted = salvage.inserted,
-            failed = salvage.failed.len(),
-            "Batch salvage complete"
-        );
-
-        // One row that needs to come back drags the batch's offsets with it:
-        // the offsets are committed as a block, so a partial commit would lose
-        // the rows behind it.
-        match salvage.retry_reason {
-            // The whole batch goes back, so rows salvage already landed arrive
-            // twice on a retry: duplicates, never loss.
-            Some(reason) => InsertResult::retry(batch, salvage.inserted, reason),
-            None => InsertResult::settled(batch, salvage.inserted, salvage.failed),
-        }
-        .with_server_answer(salvage.answered)
-    }
-
-    /// Recursively salvage a batch using binary split.
-    ///
-    /// Splits `rows` slice in half, retries each half. Recurses until
-    /// single-row failures are isolated for DLQ routing.
-    ///
-    /// `raw_payloads` is sliced in step with `rows` so a salvaged row keeps its
-    /// zero-copy `_json`; dropping it would land the row with an empty `_json`.
-    #[allow(clippy::too_many_arguments)]
-    fn salvage_batch<'a>(
-        &'a self,
-        table: &'a str,
-        rows: &'a [Map<String, Value>],
-        offsets: &'a [KafkaOffset],
-        raw_payloads: &'a [Bytes],
-        start_index: usize,
-        depth: u32,
-        out: &'a mut Salvage,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            let num_rows = rows.len();
-
-            if depth > self.max_salvage_depth {
+            let Some(delay) = self.next_wait(attempt, deadline) else {
                 error!(
                     table = %table,
-                    depth = depth,
-                    rows = num_rows,
+                    attempts = attempt + 1,
+                    error = %text,
+                    "Transient error outlasted its retries, returning the batch to be held"
+                );
+                return Err(crate::Error::ClickHouse(message));
+            };
+            warn!(
+                table = %table,
+                attempt,
+                delay_ms = delay.as_millis(),
+                error = %text,
+                "Transient error, backing off"
+            );
+            sleep(delay).await;
+            attempt += 1;
+        }
+    }
+
+    /// Insert a `FlushBatch` with error-aware retry and salvage, however long
+    /// that takes.
+    ///
+    /// Error handling strategy:
+    /// - **Transient errors**: Retried with geometric backoff, then held
+    /// - **Data errors**: the rows at fault go to the DLQ and the rest land
+    /// - **Fatal errors**: Hold the entire batch (no salvage, no DLQ)
+    pub async fn insert_with_salvage(&self, batch: FlushBatch) -> InsertResult {
+        self.salvage(batch, None).await
+    }
+
+    /// [`insert_with_salvage`](Self::insert_with_salvage), starting no insert once
+    /// `deadline` has passed.
+    ///
+    /// The rows not inserted by then come back split as far as they were, so each
+    /// call leaves smaller batches and a refused row is always found.
+    async fn salvage(&self, batch: FlushBatch, deadline: Option<Instant>) -> InsertResult {
+        if past(deadline) {
+            return InsertResult::held(batch, BatchDisposition::Unfinished);
+        }
+        let mut out = Salvage::default();
+        // One row under a deadline goes unmerged from the start: merged first and
+        // then asked again, a slow server could hold it at each deadline for ever.
+        let alone = (deadline.is_some() && batch.rows.len() == 1).then(|| vec![0]);
+        let mut refused_before = false;
+        // Popped from the end. `None` is the whole batch.
+        let mut queue: Vec<(Option<Vec<usize>>, u32)> = vec![(alone, 0)];
+        while let Some((rows, depth)) = queue.pop() {
+            let whole = rows.is_none();
+            let rows = match rows {
+                Some(rows) if past(deadline) => {
+                    out.held.push(HeldRows {
+                        rows,
+                        disposition: BatchDisposition::Unfinished,
+                        table_missing: false,
+                    });
+                    continue;
+                }
+                rows => rows,
+            };
+            let carried = rows
+                .as_deref()
+                .map_or(Carried::All(batch.rows.len()), Carried::These);
+            let done = self
+                .insert_carried(
+                    &batch.table,
+                    &batch.rows,
+                    &batch.raw_payloads,
+                    carried,
+                    deadline,
+                )
+                .await;
+            out.inserted += done.stored;
+            for (row, reason) in done.refused {
+                out.failed.push(FailedRow::of(&batch, row, None, reason));
+            }
+            let Some((mut open, e)) = done.open else {
+                continue;
+            };
+            out.answered |= answered_by_server(&e);
+            if !std::mem::replace(&mut refused_before, true) {
+                note_max_dynamic_paths(&batch.table, &e);
+            }
+            // Only a permanent rejection can be put down to a row. Splitting
+            // anything else issues 2N inserts against a sink that is already
+            // struggling, for rows that were never at fault.
+            if !is_salvageable(&e) {
+                out.held.push(HeldRows {
+                    rows: open,
+                    table_missing: names_missing_table(&e),
+                    disposition: BatchDisposition::Retry(e.to_string()),
+                });
+                continue;
+            }
+            if open.len() <= 1 {
+                // The server may have merged it with another INSERT, so it is asked
+                // again by itself.
+                if whole && !open.is_empty() {
+                    queue.push((Some(open), 0));
+                    continue;
+                }
+                for row in open {
+                    out.failed
+                        .push(FailedRow::of(&batch, row, refusal_code(&e), e.to_string()));
+                }
+                continue;
+            }
+            if depth >= self.max_salvage_depth {
+                error!(
+                    table = %batch.table,
+                    depth,
+                    rows = open.len(),
                     "Max salvage depth exceeded, marking all rows as failed"
                 );
-                for i in 0..num_rows {
-                    out.failed.push(FailedRow {
-                        row_index: start_index + i,
-                        offset: offsets.get(i).cloned(),
-                        code: None,
-                        reason: "Max salvage depth exceeded".to_string(),
-                        row_json: rejected_row_bytes(raw_payloads.get(i), rows.get(i)),
-                    });
+                for row in open {
+                    let reason = "Max salvage depth exceeded".to_string();
+                    out.failed.push(FailedRow::of(&batch, row, None, reason));
                 }
-                return;
+                continue;
             }
-
-            // Base case: single row
-            if num_rows == 1 {
-                match self.insert_rows(table, rows, raw_payloads).await {
-                    Ok(_) => {
-                        out.inserted += 1;
-                    }
-                    Err(e) => {
-                        out.answered |= answered_by_server(&e);
-                        if is_salvageable(&e) {
-                            out.failed.push(FailedRow {
-                                row_index: start_index,
-                                offset: offsets.first().cloned(),
-                                code: refusal_code(&e),
-                                reason: e.to_string(),
-                                row_json: rejected_row_bytes(raw_payloads.first(), rows.first()),
-                            });
-                        } else {
-                            out.retry_reason.get_or_insert_with(|| e.to_string());
-                        }
-                    }
-                }
-                return;
+            if depth == 0 {
+                info!(
+                    table = %batch.table,
+                    rows = open.len(),
+                    error = %e,
+                    "Server refused rows of the batch, splitting it to find which"
+                );
             }
-
-            // Try the whole slice first (might succeed now, e.g., transient
-            // error). Skipped at depth 0: the caller has just made that exact
-            // attempt, and repeating it doubles the cost of every rejection.
-            //
-            // Splitting is only ever right for a DATA error. A transient one
-            // here means the sink is struggling, and halving on it issues ~2N
-            // more inserts into that -- for rows that were never at fault. The
-            // is_data_error guard at the entry point only covers depth 0, so
-            // the same classification has to happen on every deeper attempt.
-            if depth > 0 {
-                match self.insert_rows(table, rows, raw_payloads).await {
-                    Ok(count) => {
-                        out.inserted += count;
-                        return;
-                    }
-                    Err(e) if !is_salvageable(&e) => {
-                        out.answered |= answered_by_server(&e);
-                        debug!(
-                            table = %table,
-                            depth = depth,
-                            rows = num_rows,
-                            error = %e,
-                            "Transient failure mid-salvage, withholding instead of splitting"
-                        );
-                        out.retry_reason.get_or_insert_with(|| e.to_string());
-                        return;
-                    }
-                    Err(e) => out.answered |= answered_by_server(&e),
-                }
-            }
-            // Split and recurse
-
-            // Split in half
-            let mid = num_rows / 2;
-            let (left_rows, right_rows) = rows.split_at(mid);
-            let (left_offsets, right_offsets) = split_parallel(offsets, mid);
-            let (left_raw, right_raw) = split_parallel(raw_payloads, mid);
-
-            debug!(
-                table = %table,
-                depth = depth,
-                left_rows = mid,
-                right_rows = num_rows - mid,
-                "Splitting batch for salvage"
-            );
-
-            self.salvage_batch(
-                table,
-                left_rows,
-                left_offsets,
-                left_raw,
-                start_index,
-                depth + 1,
-                out,
-            )
-            .await;
-
-            self.salvage_batch(
-                table,
-                right_rows,
-                right_offsets,
-                right_raw,
-                start_index + mid,
-                depth + 1,
-                out,
-            )
-            .await;
-        })
+            let right = open.split_off(open.len() / 2);
+            queue.push((Some(right), depth + 1));
+            queue.push((Some(open), depth + 1));
+        }
+        out.into_result(batch)
     }
 
     /// Insert multiple batches with salvage, `max_concurrent_inserts` at a time,
-    /// and hand each back with its result, as it finishes.
-    pub async fn insert_batches_with_salvage(&self, batches: Vec<FlushBatch>) -> Vec<InsertResult> {
+    /// and hand each back with its result, as it finishes. No insert starts once
+    /// `deadline` has passed, and the rows left then come back `Unfinished`.
+    pub async fn insert_batches_with_salvage(
+        &self,
+        batches: Vec<FlushBatch>,
+        deadline: Option<Instant>,
+    ) -> Vec<InsertResult> {
         let mut inserts: tokio::task::JoinSet<_> = batches
             .into_iter()
             .map(|batch| {
@@ -1206,14 +1312,18 @@ impl Inserter {
                 async move {
                     // Never closed, so a permit always comes.
                     let _permit = inserter.semaphore.acquire().await;
-                    inserter.insert_with_salvage(batch).await
+                    inserter.salvage(batch, deadline).await
                 }
             })
             .collect();
         let mut results = Vec::with_capacity(inserts.len());
         while let Some(insert) = inserts.join_next().await {
             match insert {
-                Ok(result) => results.push(result),
+                Ok(mut result) => {
+                    let rest = std::mem::take(&mut result.rest);
+                    results.push(result);
+                    results.extend(rest);
+                }
                 // The rows go with their task, so a panic in one is the caller's.
                 Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                 // Only a runtime shutting down cancels an insert, and it drops this call next.
@@ -1221,6 +1331,33 @@ impl Inserter {
             }
         }
         results
+    }
+}
+
+/// Count an insert that hit `max_dynamic_paths`, and say how to raise it.
+fn note_max_dynamic_paths(table: &str, e: &crate::Error) {
+    use std::sync::atomic::AtomicU64;
+    static MAX_PATHS_TS: AtomicU64 = AtomicU64::new(0);
+    if !crate::clickhouse::error::is_max_dynamic_paths_error(&e.to_string()) {
+        return;
+    }
+    // Metric: always (dashboards need accurate count)
+    metrics::counter!(
+        crate::metrics::names::JSON_MAX_PATHS_EXCEEDED_TOTAL,
+        "table" => table.to_string()
+    )
+    .increment(1);
+    // Log: debounced at 5 min (operator guidance, not spam)
+    if scalo::logger::log_debounced(&MAX_PATHS_TS, 300_000) {
+        warn!(
+            table = %table,
+            "Table _json column hit max_dynamic_paths limit. \
+             Paths beyond the limit are stored in shared data (slower queries). \
+             Fix: ALTER TABLE {table} MODIFY COLUMN \
+             _json JSON(max_dynamic_paths = 4096). \
+             Note: requires empty column. \
+             Consider capture_mode = 'raw_only' for high-cardinality tables."
+        );
     }
 }
 
@@ -1294,7 +1431,7 @@ mod tests {
     #[test]
     fn a_settled_batch_drops_its_rows_alone_and_a_retry_keeps_them() {
         let settled = InsertResult::settled(two_rows(), 2, Vec::new());
-        let retry = InsertResult::retry(two_rows(), 0, "connection reset by peer");
+        let retry = InsertResult::retry(two_rows(), "connection reset by peer");
         assert!(settled.is_settled() && !retry.is_settled());
         for (result, rows) in [(settled, 0), (retry, 2)] {
             assert_eq!(result.batch.rows.len(), rows, "{:?}", result.disposition);
@@ -1341,13 +1478,13 @@ mod tests {
         InsertResult::settled(two_rows(), 0, Vec::new()).with_server_answer(true), true
         ; "rows_refused_by_the_server"
     )]
-    #[test_case::test_case(InsertResult::retry(two_rows(), 0, "connection reset by peer"), false ; "connection_reset")]
+    #[test_case::test_case(InsertResult::retry(two_rows(), "connection reset by peer"), false ; "connection_reset")]
     #[test_case::test_case(
-        InsertResult::retry(two_rows(), 0, "connection reset by peer").with_server_answer(true), true
+        InsertResult::retry(two_rows(), "connection reset by peer").with_server_answer(true), true
         ; "salvage_saw_an_answer_before_the_reset"
     )]
     #[test_case::test_case(
-        InsertResult::retry(two_rows(), 0, "server error code 252").with_server_answer(false), false
+        InsertResult::retry(two_rows(), "server error code 252").with_server_answer(false), false
         ; "a_reason_alone_is_no_evidence"
     )]
     fn only_an_answer_from_the_server_reads_as_reached(result: InsertResult, reached: bool) {
@@ -1447,27 +1584,216 @@ mod tests {
         assert!(schema_cache.get("default.other").is_some());
     }
 
-    /// A value the encoder refuses is a permanent failure by the error's variant,
-    /// never by its words.
+    /// The encoder's refusal of a value is told by the error's variant, never by
+    /// its words.
+    #[test_case::test_case("n", None, true ; "a value")]
+    #[test_case::test_case("type mismatch", None, true ; "a column named like drift")]
+    #[test_case::test_case("incorrect_data", None, true ; "a column named like a server code")]
+    #[test_case::test_case("", None, false ; "no column named")]
+    #[test_case::test_case("n", Some(117), false ; "the server's refusal")]
+    fn only_the_encoder_naming_a_column_refuses_a_value(
+        column: &str,
+        code: Option<i32>,
+        refused: bool,
+    ) {
+        let e = DynamicError::EncodingError {
+            code,
+            column: column.into(),
+            message: "UInt8 value out of range".into(),
+        };
+        assert_eq!(refuses_a_value(&e), refused);
+        let unsupported = DynamicError::UnsupportedType {
+            column: column.into(),
+            type_str: "Nested".into(),
+        };
+        assert!(!refuses_a_value(&unsupported));
+    }
+
+    /// Requests a [`fake_server`] has answered.
+    #[derive(Default)]
+    struct Answered {
+        inserts: std::sync::atomic::AtomicUsize,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A server that answers each INSERT after `delay`, with success or with
+    /// `refusal`, and fails every read at once with no code.
+    async fn fake_server(
+        refusal: Option<&'static str>,
+        delay: Duration,
+    ) -> (std::net::SocketAddr, Arc<Answered>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answered = Arc::new(Answered::default());
+        let counts = Arc::clone(&answered);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counts = Arc::clone(&counts);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let insert = loop {
+                        let mut chunk = [0u8; 4096];
+                        match socket.read(&mut chunk).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                        let text = String::from_utf8_lossy(&request);
+                        let insert = text.lines().next().is_some_and(|l| l.contains("INSERT"));
+                        // An INSERT's body is chunked, so it ends in an empty chunk.
+                        let end = if insert { "0\r\n\r\n" } else { "\r\n\r\n" };
+                        if text.contains(end) {
+                            break insert;
+                        }
+                    };
+                    let error = if insert {
+                        tokio::time::sleep(delay).await;
+                        counts.inserts.fetch_add(1, Ordering::SeqCst);
+                        refusal
+                    } else {
+                        counts.reads.fetch_add(1, Ordering::SeqCst);
+                        Some("not now")
+                    };
+                    let status = error.map_or("200 OK", |_| "500 Internal Server Error");
+                    let body = error.unwrap_or_default();
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (addr, answered)
+    }
+
+    /// While the table can't be read, the row the encoder refused is held alone:
+    /// the rows beside it are stored, and both caches keep the schema that the
+    /// table's next rows are encoded against.
     #[tokio::test]
-    async fn a_value_the_encoder_refuses_is_a_permanent_failure() {
+    async fn an_unread_table_holds_the_refused_row_alone_and_keeps_its_schema() {
+        let (addr, answered) = fake_server(None, Duration::ZERO).await;
+        let schema_cache = Arc::new(SchemaCache::new(300));
+        schema_cache.insert(
+            "default.t".to_string(),
+            crate::clickhouse::TableSchema {
+                database: "default".to_string(),
+                table: "t".to_string(),
+                columns: Vec::new(),
+                comment: String::new(),
+            },
+        );
+        let inserter = inserter_with_short_bounds(addr, InsertFormat::RowBinary)
+            .with_schema_cache(Arc::clone(&schema_cache));
+        let mut batch = numbered(3);
+        batch.raw_payloads.clear();
+        batch.rows = [serde_json::json!(1), "0x1f".into(), 3.into()]
+            .map(|id| row_map(serde_json::json!({ "id": id })))
+            .into();
+
+        let result = inserter.insert_with_salvage(batch).await;
+
+        assert!(result.is_settled(), "{:?}", result.disposition);
+        assert_eq!((result.inserted, result.failed.len()), (2, 0));
+        let [held] = result.rest.as_slice() else {
+            panic!("expected one held row, got {:?}", result.rest);
+        };
+        assert!(matches!(held.disposition, BatchDisposition::Retry(_)));
+        let offsets: Vec<i64> = held.batch.offsets.iter().map(|o| o.offset).collect();
+        assert_eq!(offsets, [101]);
+        assert!(inserter.dynamic_schema_cache.get("default.t").is_some());
+        assert!(schema_cache.get("default.t").is_some());
+        let inserts = answered.inserts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(inserts, 1);
+    }
+
+    /// Past its deadline a flush starts no other attempt, whatever would have
+    /// brought one on, and the rows left come back to be held.
+    #[test_case::test_case(
+        InsertFormat::JsonEachRow, Some("Code: 159. DB::Exception: Timeout exceeded"), 2, (1, 0)
+        ; "a_transient_refusal"
+    )]
+    #[test_case::test_case(
+        InsertFormat::RowBinary, Some("Code: 159. DB::Exception: Timeout exceeded"), 2, (0, 1)
+        ; "a_schema_that_cant_be_read"
+    )]
+    #[test_case::test_case(
+        InsertFormat::JsonEachRow, Some("Code: 469. DB::Exception: Constraint violated"), 2, (1, 0)
+        ; "a_refusal_to_split"
+    )]
+    #[tokio::test]
+    async fn no_attempt_starts_past_the_deadline(
+        format: InsertFormat,
+        refusal: Option<&'static str>,
+        rows: usize,
+        (inserts, reads): (usize, usize),
+    ) {
+        use std::sync::atomic::Ordering;
+        let (addr, answered) = fake_server(refusal, Duration::from_millis(60)).await;
+        let inserter = inserter_with_short_bounds(addr, format);
+        if format == InsertFormat::RowBinary {
+            inserter.forget_schema("default.t");
+        }
+        let mut batch = numbered(rows);
+        batch.raw_payloads.clear();
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let results = inserter
+            .insert_batches_with_salvage(vec![batch], Some(deadline))
+            .await;
+
+        assert_eq!(answered.inserts.load(Ordering::SeqCst), inserts);
+        // The JSONEachRow path reads no schema that is cached.
+        assert_eq!(answered.reads.load(Ordering::SeqCst), reads);
+        let held: usize = results.iter().map(|result| result.batch.rows.len()).sum();
+        assert_eq!(held, rows);
+        assert!(results.iter().all(|result| !result.is_settled()));
+    }
+
+    /// One row under a deadline is sent by itself from the start, so the server's
+    /// refusal stands however late it comes.
+    #[tokio::test]
+    async fn a_refused_row_is_settled_by_one_insert_however_slow() {
+        let refusal = Some("Code: 469. DB::Exception: Constraint violated");
+        let (addr, answered) = fake_server(refusal, Duration::from_millis(60)).await;
+        let inserter = inserter_with_short_bounds(addr, InsertFormat::JsonEachRow);
+        let mut batch = numbered(1);
+        batch.raw_payloads.clear();
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let results = inserter
+            .insert_batches_with_salvage(vec![batch], Some(deadline))
+            .await;
+
+        let inserts = answered.inserts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(inserts, 1);
+        assert!(results[0].is_settled(), "{:?}", results[0].disposition);
+        assert_eq!(results[0].failed[0].code, Some(469));
+    }
+
+    /// A table that can't be read is not shown unchanged, so the row the encoder
+    /// refused is held and never dead-lettered.
+    #[tokio::test]
+    async fn a_row_refused_against_an_unread_table_is_held() {
         let addr = server_that_never_answers().await;
         let inserter = inserter_with_short_bounds(addr, InsertFormat::RowBinary);
-        for column in ["n", "type mismatch", "unknown column", "incorrect_data"] {
-            let refused = DynamicError::EncodingError {
-                code: None,
-                column: column.into(),
-                message: "UInt8 value out of range".into(),
-            };
-            let verdict = inserter.dynamic_verdict("default.t", &refused, None).await;
-            assert!(
-                matches!(
-                    verdict,
-                    DynamicVerdict::Return(crate::Error::ClickHousePermanent(_))
-                ),
-                "{column}"
-            );
-        }
+        let refused = DynamicError::EncodingError {
+            code: None,
+            column: String::new(),
+            message: "a row over the cap".into(),
+        };
+        let verdict = inserter
+            .dynamic_verdict(
+                "default.t",
+                &refused,
+                Some(&DynamicSchema::from_columns("default.t", Vec::new())),
+            )
+            .await;
+        assert!(matches!(
+            verdict,
+            DynamicVerdict::Return(crate::Error::ClickHouse(_))
+        ));
     }
 
     #[tokio::test]
@@ -1490,7 +1816,7 @@ mod tests {
             .with_timeouts(short.timeouts);
         let results = tokio::time::timeout(
             Duration::from_secs(10),
-            inserter.insert_batches_with_salvage(vec![two_rows()]),
+            inserter.insert_batches_with_salvage(vec![two_rows()], None),
         )
         .await
         .expect("the batch waited for a permit that never comes");
@@ -1539,21 +1865,94 @@ mod tests {
         }
     }
 
+    /// A batch of `count` rows at offsets 100 up, each with its number as its
+    /// payload and its reservation.
+    fn numbered(count: usize) -> FlushBatch {
+        let numbers = 0..count;
+        FlushBatch {
+            table: "default.t".into(),
+            rows: numbers
+                .clone()
+                .map(|n| row_map(serde_json::json!({ "n": n })))
+                .collect(),
+            offsets: numbers
+                .clone()
+                .map(|n| KafkaOffset::new("events", 0, 100 + n as i64))
+                .collect(),
+            raw_payloads: numbers.clone().map(|n| n.to_string().into()).collect(),
+            reserved: numbers.map(|n| n as u64).collect(),
+        }
+    }
+
+    /// Settled and held rows part ways with their own offsets, payloads and
+    /// reservations, and a failed row still points at its own.
     #[test]
-    fn split_parallel_tolerates_a_short_or_empty_companion() {
-        // offsets is empty on the gRPC path and raw_payloads is empty in
-        // extracted_only capture mode.
-        let full = [1, 2, 3, 4];
-        assert_eq!(split_parallel(&full, 2), (&full[..2], &full[2..]));
+    fn held_rows_leave_a_batch_with_what_is_theirs() {
+        let batch = numbered(6);
+        let held = |rows: &[usize], disposition| HeldRows {
+            rows: rows.to_vec(),
+            disposition,
+            table_missing: false,
+        };
+        let failed = [1, 5].map(|row| FailedRow::of(&batch, row, None, "refused".into()));
+        let salvage = Salvage {
+            inserted: 1,
+            failed: failed.into(),
+            held: vec![
+                held(&[0, 4], BatchDisposition::Unfinished),
+                held(&[2], BatchDisposition::Retry("reset".into())),
+            ],
+            answered: true,
+        };
 
-        let empty: [i32; 0] = [];
-        assert_eq!(split_parallel(&empty, 2), (&empty[..], &empty[..]));
+        let settled = salvage.into_result(batch);
 
-        let short = [1];
-        assert_eq!(split_parallel(&short, 2), (&short[..], &empty[..]));
+        assert!(settled.is_settled() && settled.inserted == 1);
+        for row in &settled.failed {
+            let offset = row.offset.as_ref().expect("its offset").offset;
+            assert_eq!(settled.batch.offsets[row.row_index].offset, offset);
+            assert_eq!(
+                settled.batch.raw_payloads[row.row_index],
+                (offset - 100).to_string()
+            );
+        }
+        let offsets = |batch: &FlushBatch| batch.offsets.iter().map(|o| o.offset).collect();
+        let parted: Vec<Vec<i64>> = std::iter::once(&settled)
+            .chain(&settled.rest)
+            .map(|result| offsets(&result.batch))
+            .collect();
+        assert_eq!(parted, [vec![101, 103, 105], vec![100, 104], vec![102]]);
+        assert_eq!(settled.batch.reserved_bytes(), 9);
+        for held in &settled.rest {
+            assert!(!held.is_settled() && held.reached_server());
+            assert_eq!(held.batch.rows.len(), held.batch.offsets.len());
+            assert!(held.batch.rows.iter().all(|row| !row.is_empty()));
+        }
+    }
 
-        // An exact-length split leaves an empty right half, not a panic.
-        assert_eq!(split_parallel(&full, 4), (&full[..], &empty[..]));
+    /// Offsets are empty on the gRPC path and payloads in `extracted_only`.
+    #[test]
+    fn rows_are_taken_from_a_batch_with_empty_companions() {
+        let mut batch = numbered(3);
+        batch.offsets.clear();
+        batch.raw_payloads.clear();
+        let taken = batch.take_rows(&[1, 2]);
+        assert_eq!(taken.rows.len(), 2);
+        assert!(taken.offsets.is_empty() && taken.raw_payloads.is_empty());
+        assert_eq!(taken.reserved, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_batch_reached_after_the_deadline_comes_back_whole_and_unsent() {
+        let inserter =
+            inserter_with_short_bounds(server_that_never_answers().await, InsertFormat::RowBinary);
+        let results = inserter
+            .insert_batches_with_salvage(vec![numbered(3)], Some(Instant::now()))
+            .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].disposition, BatchDisposition::Unfinished);
+        assert_eq!(results[0].batch.rows.len(), 3);
+        assert!(!results[0].reached_server());
     }
 
     /// A jittered delay lies within 20% of `step`.

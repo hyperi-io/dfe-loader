@@ -122,6 +122,9 @@ pub const HOT_PATH_ROUTING: &str = "routing";
 /// rest of `metadata`, so a source change rolls no pods.
 pub const HOT_PATH_CAPTURE: &str = "metadata.table_capture_modes";
 
+/// The pod's termination grace, which also sets scalo's default drain deadline.
+pub(crate) const TERMINATION_GRACE_SECS: u32 = 45;
+
 fn default_transport() -> String {
     TRANSPORT_KAFKA.to_string()
 }
@@ -1008,7 +1011,7 @@ impl Config {
                     }),
                 WritablePath::new("dlq", Config::default().routing.dlq.file_path).size_limit("1Gi"),
             ],
-            termination_grace_seconds: 45,
+            termination_grace_seconds: TERMINATION_GRACE_SECS,
             resources: ResourcesContract {
                 requests: ResourceList {
                     cpu: "200m".into(),
