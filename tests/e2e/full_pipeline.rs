@@ -145,7 +145,7 @@ async fn test_full_pipeline_e2e() {
              AND user.id = {user_id} AND user.name = '{user}'"
         );
         let landed = client.query_count(&table_name, Some(&row)).await;
-        assert_eq!(landed.expect("count"), 1, "{row}");
+        assert_eq!(landed.expect("count"), 1, "row {id}");
     }
 
     drop_http_test_table(&client, &table_name).await;
