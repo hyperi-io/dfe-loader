@@ -2878,8 +2878,8 @@ logging:
         );
     }
 
-    /// The cascade writes dead letters to files under a read-only root, and
-    /// nothing in the loader caps their size, so the volume does.
+    /// The cascade writes dead letters to files under a read-only root, on a
+    /// volume with a size limit.
     #[test]
     fn the_file_dlq_writes_to_a_volume_with_a_limit() {
         let dlq = Config::default().routing.dlq.to_scalo_config();

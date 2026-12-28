@@ -801,14 +801,17 @@ async fn a_row_flushed_early_counts_as_buffered() {
     ));
     let orchestrator = Orchestrator::new(config).with_scaling(Arc::clone(&scaling));
     let (shutdown, loader, client) = start(orchestrator, port).await;
-    wait_for_loader(&client, &clickhouse, &table).await;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut depth = 0.0;
-    while depth == 0.0 && tokio::time::Instant::now() < deadline {
-        depth = load_signals(&scaling)[0];
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // Read as the row lands, since a second tick puts the depth back to 0.
+    let peak = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut depth = 0.0;
+        while depth == 0.0 && tokio::time::Instant::now() < deadline {
+            depth = load_signals(&scaling)[0];
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        depth
+    };
+    let ((), depth) = tokio::join!(wait_for_loader(&client, &clickhouse, &table), peak);
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;

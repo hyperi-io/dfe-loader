@@ -13,7 +13,7 @@
 The `instr` bench counts the instructions an operation of the loader's per-batch path costs, on fixed fixtures and one quiet host. What the shipped binary is built with, the dials that change throughput at run time and how to profile are in [performance/overview.md](performance/overview.md). Every count table shares this provenance:
 
 - CPU: x86_64, a 12th-generation Intel Core mobile CPU with performance and efficiency cores, the run pinned to one logical CPU on each of two performance cores, their SMT siblings idle. DFE's default nodes are arm64 and there is no arm64 bench host, so there are no arm64 counts.
-- The rows below are from that CPU, instruction counts, each the median of three reads of one build. They are [provisional](performance/history.md#the-first-instruction-counts).
+- Each count is the median of three reads of one build and is [provisional](performance/history.md#the-first-instruction-counts). `Runs` names a row's runs in [performance.tsv](performance.tsv) so `none` means none was recorded there.
 - Build: the `bench` profile, which is the release profile's opt-level 3 and one codegen unit with thin LTO, plus debug info and unwinding panics, built for `x86-64-v3` by `.cargo/config.toml`. The shipped release build adds fat LTO, PGO and BOLT, aborts on panic and strips, so a count here is not the shipped binary's.
 - Allocator: jemalloc, through the `jemalloc` feature, as shipped.
 - Runner: Gungraun and `gungraun-runner` at the version `Cargo.lock` resolves, recorded with each row.
@@ -66,7 +66,7 @@ W1 is a Kafka batch of B = 100 messages, one record each, cycled from 8 records 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `control_copy_batch_b100` | A copy of each payload, the drift check no loader change touches | control | 10,000 | 100 | batch | 16,207 | - | 1f3b426 | 6806735485406819615 | provisional (#1613) | no | none |
-| `fan_out_batch_b100` | The owned batch the transport hands over, then the intake's split, depth guard, memory bound and header-key check, and the slice to parse | intake, plain records | 10,000 | 100 | batch | 211,146 | - | 1f3b426 | 6806735485406819615 | provisional (#1613) | no | none |
+| `fan_out_batch_b100` | The owned batch the transport hands over, then the intake's split, depth guard, memory bound, header-key check and slice to parse | intake, plain records | 10,000 | 100 | batch | 211,146 | - | 1f3b426 | 6806735485406819615 | provisional (#1613) | no | none |
 | `process_batch_b100` | Parse, the external-tenant check, routing and the header extraction, with the payload kept for `_json` | json_primary, full capture | 10,000 | 100 | batch | 3,585,063 | - | 1f3b426 | 6806735485406819615 | provisional (#1613) | no | none |
 | `encode_batch_b100` | Each processed message encoded as a RowBinary row | json_primary, full capture, rowbinary | 10,000 | 100 | batch | 4,107,570 | - | 1f3b426 | 6806735485406819615 | provisional (#1613) | no | none |
 | `sink_batch_b100` | Each encoded row folded into the sink's digest, then dropped | json_primary, full capture, rowbinary, sink | 10,000 | 100 | batch | 4,282,481 whole arm, 4,107,640 net | - | 1f3b426 | 6806735485406819615 | provisional (#1613) | no | none |
@@ -82,7 +82,7 @@ W2 is a batch of messages that each carry several records: 20 messages of 5 reco
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `control_copy_batch_b100` | A copy of each record, the drift check no loader change touches | control | 10,000 | 100 | batch | 16,329 | - | 1f3b426 | 15478622964130329498 | provisional (#1613) | no | none |
 | `split_batch_b100` | The owned batch the transport hands over, then the split of each array and newline-separated message into records | intake, array and ndjson | 10,000 | 100 | batch | 200,580 | - | 1f3b426 | 15478622964130329498 | provisional (#1613) | no | none |
-| `fan_out_batch_b100` | The depth guard, the memory bound and the header-key check on each record, and the slice to parse | intake, array and ndjson | 10,000 | 100 | batch | 381,215 | - | 1f3b426 | 15478622964130329498 | provisional (#1613) | no | none |
+| `fan_out_batch_b100` | The depth guard, the memory bound, the header-key check and the slice to parse, on each record | intake, array and ndjson | 10,000 | 100 | batch | 381,215 | - | 1f3b426 | 15478622964130329498 | provisional (#1613) | no | none |
 
 None of W2's arms drops its output, so none needs a sink row. Outside every arm: the same as W1.
 

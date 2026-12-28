@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::Fetch;
 use crate::Result;
 use crate::buffer::KafkaOffset;
 use crate::config::{KafkaConfig, RoutingConfig};
@@ -30,9 +31,9 @@ use scalo::memory::MemoryGuard;
 use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::kafka::PartitionLease;
 use scalo::transport::{
-    AckControl, DeliveryStatus, GrpcConfig as TransportGrpcConfig, GrpcToken, GrpcTransport,
-    KafkaConfig as TransportKafkaConfig, KafkaToken, KafkaTransport, RecvLimits, TransportBase,
-    TransportError, TransportReceiver,
+    AckControl, AcknowledgementsConfig, DeliveryStatus, GrpcConfig as TransportGrpcConfig,
+    GrpcToken, GrpcTransport, KafkaConfig as TransportKafkaConfig, KafkaToken, KafkaTransport,
+    RecvLimits, TransportBase, TransportError, TransportReceiver,
 };
 use tracing::{debug, trace};
 
@@ -280,12 +281,20 @@ impl TransportAdapter {
         dlq_load: &[String],
         governor: Option<&SelfRegulationGovernor>,
     ) -> Result<Self> {
-        let transport_config = Self::convert_config(config, routing, dlq_load);
+        let consumer = Self::convert_config(config, routing, dlq_load);
+        Self::start(&consumer, config.acknowledgements, governor).await
+    }
 
-        let transport = KafkaTransport::receiver(&transport_config)
+    /// Start the consumer `transport_config` describes.
+    async fn start(
+        transport_config: &TransportKafkaConfig,
+        acknowledgements: AcknowledgementsConfig,
+        governor: Option<&SelfRegulationGovernor>,
+    ) -> Result<Self> {
+        let transport = KafkaTransport::receiver(transport_config)
             .await
             .map_err(|e| start_error("Transport error", e))?
-            .with_acknowledgements(config.acknowledgements);
+            .with_acknowledgements(acknowledgements);
 
         // Attach the self-regulation pause-partitions gate over the runtime's
         // shared pressure (the gate is evaluated automatically inside `recv`).
@@ -819,15 +828,28 @@ impl TransportBackend {
             let adapter = GrpcTransportAdapter::new(&config.grpc, governor, memory_guard).await?;
             Ok(Self::Grpc(adapter))
         } else {
-            let adapter = TransportAdapter::new(
-                &config.kafka,
-                &config.routing,
-                &config.dlq_load.topics,
-                governor,
-            )
-            .await?;
-            Ok(Self::Kafka(adapter))
+            Self::kafka(config, governor, None).await
         }
+    }
+
+    /// Create the Kafka backend, its consumer fetching what `fetch` says.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_config`](Self::from_config).
+    pub async fn kafka(
+        config: &crate::config::Config,
+        governor: Option<&SelfRegulationGovernor>,
+        fetch: Option<&Fetch>,
+    ) -> Result<Self> {
+        let kafka = &config.kafka;
+        let mut consumer =
+            TransportAdapter::convert_config(kafka, &config.routing, &config.dlq_load.topics);
+        if let Some(fetch) = fetch {
+            fetch.apply(&mut consumer);
+        }
+        let adapter = TransportAdapter::start(&consumer, kafka.acknowledgements, governor).await?;
+        Ok(Self::Kafka(adapter))
     }
 
     /// Receive a batch (messages + inbound-filter DLQ entries). Kafka reads no

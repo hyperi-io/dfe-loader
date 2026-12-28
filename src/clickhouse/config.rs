@@ -213,10 +213,8 @@ pub(crate) const fn default_request_timeout() -> u64 {
     60000
 }
 
-/// 60 s is ~270x the ClickHouse CPU cost of a 20,000-row flush at a measured
-/// 91,000 rows per CPU-second, and two rounds of timed-out concurrent inserts
-/// still fit Kafka's 300 s `max.poll.interval.ms`, which a blocked flush cycle
-/// counts against.
+/// Two rounds of timed-out concurrent inserts still fit Kafka's 300 s
+/// `max.poll.interval.ms`, which a blocked flush cycle counts against.
 pub(crate) const fn default_insert_timeout() -> u64 {
     60000
 }

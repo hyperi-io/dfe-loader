@@ -25,6 +25,7 @@ use scalo::transport::KafkaToken;
 use tokio::time::Instant;
 
 use crate::buffer::{FlushBatch, KafkaOffset, Purged, lowest_offsets};
+use crate::payload::cost::rows_cost;
 
 /// First wait before a held row's insert is attempted again.
 const HOLD_RETRY_BASE: Duration = Duration::from_millis(100);
@@ -87,7 +88,7 @@ fn first_row(batch: &FlushBatch) -> Option<FirstRow> {
 /// Held rows and the schedule their next attempt runs on.
 pub(crate) struct Unsettled {
     batches: Vec<FlushBatch>,
-    /// Memory the held batches' values take, a purged row's included until the next attempt.
+    /// Memory the held batches' values take.
     cost: u64,
     /// Since when each held batch has failed for a missing table, by the offset
     /// of its first row. A failure for any other reason starts it over.
@@ -173,11 +174,7 @@ impl Unsettled {
                 self.missing_since.remove(&first);
             }
         }
-        self.cost += batch
-            .rows
-            .iter()
-            .map(crate::payload::cost::row_cost)
-            .sum::<u64>();
+        self.cost += rows_cost(&batch.rows);
         self.batches.push(batch);
     }
 
@@ -206,6 +203,7 @@ impl Unsettled {
             });
         self.batches = kept;
         for batch in &expired {
+            self.cost -= rows_cost(&batch.rows);
             if let Some(first) = first_row(batch) {
                 self.missing_since.remove(&first);
             }
@@ -263,9 +261,11 @@ impl Unsettled {
             batch.purge_partition(topic, partition, purged);
         }
         self.batches.retain(|batch| !batch.rows.is_empty());
-        if self.batches.is_empty() {
-            self.cost = 0;
-        }
+        self.cost = self
+            .batches
+            .iter()
+            .map(|batch| rows_cost(&batch.rows))
+            .sum();
         purge_dead_letters(&mut self.dead_letters, topic, partition, purged);
         self.awaiting_reread
             .retain(|off| !off.is_from(topic, partition));
@@ -499,6 +499,26 @@ mod tests {
         // Only a restart re-reads them, so taking the hold leaves them in place.
         let _ = held.take();
         assert_eq!(floors(&held).len(), 2);
+    }
+
+    /// A batch leaves the hold whole, or loses one partition's rows, and either
+    /// way only what is still held counts.
+    #[tokio::test(start_paused = true)]
+    async fn the_cost_is_that_of_the_rows_still_held() {
+        let row = crate::payload::cost::row_cost(&serde_json::Map::new());
+        let mut held = Unsettled::new(Duration::from_secs(5));
+        let mut mixed = batch_at("t", 0, 0..3);
+        mixed.offsets[1].partition = 1;
+        held.hold(mixed, false);
+        held.hold(batch_at("t", 1, 7..9), true);
+        assert_eq!(held.cost(), 5 * row);
+
+        held.purge_partition("t", 0, &mut Purged::default());
+        assert_eq!(held.cost(), 3 * row, "after a purge");
+
+        let expired = held.take_missing_past(Duration::ZERO, |_| true);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(held.cost(), row, "after a batch was given up");
     }
 
     #[test]

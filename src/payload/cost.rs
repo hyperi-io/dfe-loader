@@ -11,7 +11,6 @@ use serde_json::{Map, Value};
 
 use crate::payload::depth::MAX_PARSE_DEPTH;
 
-/// One value in an array.
 const VALUE: u64 = size_of::<Value>() as u64;
 
 /// One field in an object: its name, its value and the name's hash.
@@ -61,6 +60,12 @@ pub fn at_most(payload: &[u8]) -> u64 {
 #[must_use]
 pub fn row_cost(row: &Map<String, Value>) -> u64 {
     RECORD + fields_cost(row)
+}
+
+/// The memory `rows` keep between them until their insert.
+#[must_use]
+pub fn rows_cost(rows: &[Map<String, Value>]) -> u64 {
+    rows.iter().map(row_cost).sum()
 }
 
 /// The memory `value` takes beyond the slot it sits in.

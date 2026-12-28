@@ -28,7 +28,7 @@ Loads records from Kafka or a gRPC push into ClickHouse. Point it at a topic, gi
 
 [architecture.md](architecture.md) has the loader's parts, its dependencies and the diagram of how a record flows through it.
 
-With `kafka.acknowledgements.enabled` (the default) Kafka offsets commit once per flush cycle, never past a row not yet placed. A pre-route filter drops a record on purpose, a dead letter no DLQ can hold is dropped and counted, and a revoked partition's rows are discarded and counted. See [pre-route filters](configuration.md#pre-route-filters) and [operations.md](operations.md).
+With `kafka.acknowledgements.enabled` (the default) Kafka offsets commit once per flush cycle, never past a row not yet placed. Two kinds of record are dropped for good and counted: one a pre-route filter drops and a dead letter no DLQ can hold. A revoked partition's rows are discarded here and read again by its next owner. See [pre-route filters](configuration.md#pre-route-filters) and [operations.md](operations.md).
 
 The docs, by area:
 

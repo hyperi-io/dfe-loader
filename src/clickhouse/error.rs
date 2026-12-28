@@ -68,21 +68,6 @@ pub enum ErrorCategory {
     Fatal,
 }
 
-/// Returns true if the error message suggests the RowBinary schema may be stale.
-///
-/// These are errors where ClickHouse rejected data because the encoding
-/// doesn't match the current table schema, beyond what
-/// `DynamicError::SchemaMismatch` already carries.
-pub fn is_schema_drift_error(err: &str) -> bool {
-    let lower = err.to_lowercase();
-    lower.contains("cannot parse")
-        || lower.contains("type mismatch")
-        || lower.contains("incorrect_data")
-        || lower.contains("incorrect data")
-        || lower.contains("unknown column")
-        || lower.contains("no such column")
-}
-
 /// Returns true if the error indicates ClickHouse JSON column hit `max_dynamic_paths` limit.
 ///
 /// Data is NOT lost — paths exceeding the limit are stored in shared data (slower queries).
@@ -126,259 +111,13 @@ pub fn classify_dynamic_error(err: &DynamicError) -> ErrorCategory {
     }
 }
 
-/// Whether a dynamic-insert error is the server refusing the rows rather than
-/// the encoder: the crate reports both as `EncodingError`, and only an
-/// encoder refusal names the column.
+/// Whether a dynamic-insert error is the server rejecting the rows rather than
+/// the encoder: the crate reports both as `EncodingError`, and only the
+/// server's has a code.
 #[must_use]
 pub fn is_server_refusal(err: &DynamicError) -> bool {
-    matches!(err, DynamicError::EncodingError { column, .. } if column.is_empty())
+    matches!(err, DynamicError::EncodingError { code: Some(_), .. })
 }
-
-/// Server codes that hold a batch for another attempt, beyond the driver's own
-/// [`is_retriable_code`](dfe_clickhouse::Error::is_retriable_code) less
-/// [`ROW_CODES`].
-///
-/// A code is listed only where no value in a row can raise it, through the
-/// insert itself or a view, because a hold stops the table and a dead letter
-/// keeps the row. A code that could be either is off the list, and so is a limit
-/// on the batch's size, which salvage clears by splitting.
-///
-/// The exception is a server short of time or memory (159, 173 and 241): every
-/// batch raises those while it lasts, though one very large row can too.
-///
-/// Names and throw sites are from the source of the server the tests pin. A
-/// code its source never throws is listed only where it is ClickHouse Cloud's.
-const RETRY_CODES: &[i32] = &[
-    // Stopped on purpose, or cut short by a restart, and the insert is still wanted.
-    394,  // QUERY_WAS_CANCELLED
-    667,  // NOT_INITIALIZED
-    668,  // INVALID_STATE
-    694,  // ASYNC_LOAD_CYCLE
-    695,  // ASYNC_LOAD_FAILED
-    696,  // ASYNC_LOAD_CANCELED
-    722,  // ASYNC_LOAD_WAIT_FAILED
-    735,  // QUERY_WAS_CANCELLED_BY_CLIENT
-    1004, // STARTUP_SCRIPTS_ERROR
-    // A server fault that names no row. `LOGICAL_ERROR` and the catch-alls for an
-    // exception the server did not wrap are off the list, since one row can trip a bug.
-    263, // CANNOT_COMPILE_CODE
-    710, // FAULT_INJECTED
-    734, // CANNOT_WRITE_AFTER_BUFFER_CANCELED
-    // The OS, or the disk under the table. `file()` in a view opens a path a row
-    // names, and an executable function a row crashes breaks its pipe, so the codes
-    // for opening, reading and writing a file are off the list.
-    23,  // CANNOT_READ_FROM_ISTREAM
-    24,  // CANNOT_WRITE_TO_OSTREAM
-    77,  // CANNOT_CLOSE_FILE
-    83,  // DIRECTORY_DOESNT_EXIST
-    84,  // DIRECTORY_ALREADY_EXISTS
-    87,  // CANNOT_SEEK_THROUGH_FILE
-    88,  // CANNOT_TRUNCATE_FILE
-    109, // CANNOT_BLOCK_SIGNAL
-    110, // CANNOT_UNBLOCK_SIGNAL
-    111, // CANNOT_MANIPULATE_SIGSET
-    112, // CANNOT_WAIT_FOR_SIGNAL
-    114, // CANNOT_CLOCK_GETTIME
-    172, // CANNOT_CREATE_DIRECTORY
-    204, // CANNOT_FSYNC
-    214, // CANNOT_STATVFS
-    239, // CANNOT_MUNMAP
-    240, // CANNOT_MREMAP
-    243, // NOT_ENOUGH_SPACE
-    272, // CANNOT_IO_SUBMIT
-    273, // CANNOT_IO_GETEVENTS
-    274, // AIO_READ_ERROR
-    275, // AIO_WRITE_ERROR
-    294, // CANNOT_WRITE_TO_FILE
-    298, // CANNOT_PIPE
-    299, // CANNOT_FORK
-    300, // CANNOT_DLSYM
-    301, // CANNOT_CREATE_CHILD_PROCESS
-    303, // CANNOT_SELECT
-    304, // CANNOT_WAITPID
-    361, // SEEK_POSITION_OUT_OF_BOUND
-    363, // CANNOT_CREATE_IO_BUFFER
-    380, // CANNOT_KILL
-    400, // CANNOT_STAT
-    402, // CANNOT_IOSETUP
-    411, // PTHREAD_ERROR
-    412, // NETLINK_ERROR
-    413, // CANNOT_SET_SIGNAL_HANDLER
-    423, // CANNOT_GETTIMEOFDAY
-    424, // CANNOT_LINK
-    425, // SYSTEM_ERROR -- an OS resource such as open files
-    429, // FAILED_TO_GETPWUID
-    430, // MISMATCHING_USERS_FOR_PROCESS_AND_DATA
-    445, // CANNOT_MPROTECT
-    458, // CANNOT_UNLINK
-    459, // CANNOT_SET_THREAD_PRIORITY
-    460, // CANNOT_CREATE_TIMER
-    461, // CANNOT_SET_TIMER_PERIOD
-    463, // CANNOT_FCNTL
-    466, // INSECURE_PATH
-    468, // CANNOT_PTHREAD_ATTR
-    481, // PATH_ACCESS_DENIED
-    502, // CANNOT_SIGQUEUE
-    504, // FILE_ALREADY_EXISTS
-    521, // ATOMIC_RENAME_FAIL
-    531, // CANNOT_FSTAT
-    555, // ROCKSDB_ERROR
-    566, // CANNOT_RMDIR
-    573, // EPOLL_ERROR
-    586, // CANNOT_CREATE_FILE
-    590, // CANNOT_SYSCONF
-    615, // CANNOT_ADVISE
-    625, // IO_SETUP_ERROR
-    631, // UNKNOWN_FILE_SIZE
-    635, // CANNOT_POLL
-    641, // CANNOT_APPEND_TO_FILE
-    661, // CANNOT_SEND_SIGNAL
-    662, // FS_METADATA_ERROR
-    678, // IO_URING_INIT_FAILED
-    679, // IO_URING_SUBMIT_ERROR
-    757, // CANNOT_GET_THREAD_PRIORITY
-    // Bytes damaged on the disk or in transit. No function decompresses a value
-    // or decrypts one as a file.
-    40,  // CHECKSUM_DOESNT_MATCH
-    271, // CANNOT_DECOMPRESS
-    592, // DATA_ENCRYPTION_ERROR
-    // A part, a replica or a Distributed table's shard.
-    91,   // SIZES_OF_MARKS_FILES_ARE_INCONSISTENT
-    218,  // TABLE_IS_DROPPED
-    221,  // NO_SUCH_INTERSERVER_IO_ENDPOINT
-    224,  // REPLICA_IS_ALREADY_ACTIVE
-    226,  // NO_FILE_IN_DATA_PART
-    227,  // UNEXPECTED_FILE_IN_DATA_PART
-    228,  // BAD_SIZE_OF_FILE_IN_DATA_PART
-    230,  // NOT_FOUND_EXPECTED_DATA_PART
-    231,  // TOO_MANY_UNEXPECTED_DATA_PARTS
-    232,  // NO_SUCH_DATA_PART
-    234,  // NO_REPLICA_HAS_PART
-    235,  // DUPLICATE_DATA_PART
-    251,  // NO_SUCH_REPLICA
-    255,  // TOO_MANY_RETRIES_TO_FETCH_PARTS
-    265,  // NO_AVAILABLE_REPLICA
-    266,  // MISMATCH_REPLICAS_DATA_SOURCES
-    297,  // SHARD_HAS_NO_CONNECTIONS
-    308,  // UNEXPECTED_NODE_IN_ZOOKEEPER
-    341,  // UNFINISHED
-    342,  // METADATA_MISMATCH
-    345,  // TABLE_DIFFERS_TOO_MUCH
-    371,  // INCONSISTENT_CLUSTER_DEFINITION
-    415,  // ALL_REPLICAS_LOST
-    519,  // NO_REMOTE_SHARD_AVAILABLE
-    564,  // INTERSERVER_SCHEME_DOESNT_MATCH
-    568,  // RAFT_ERROR
-    571,  // DATABASE_REPLICATION_FAILED
-    587,  // CONCURRENT_ACCESS_NOT_SUPPORTED
-    588,  // DISTRIBUTED_BROKEN_BATCH_INFO
-    589,  // DISTRIBUTED_BROKEN_BATCH_FILES
-    593,  // ZERO_COPY_REPLICATION_ERROR
-    692,  // TOO_MANY_MUTATIONS
-    701,  // CLUSTER_DOESNT_EXIST
-    709,  // CANNOT_GET_REPLICATED_DATABASE_SNAPSHOT
-    713,  // BROKEN_PROJECTION
-    714,  // UNEXPECTED_CLUSTER
-    740,  // POTENTIALLY_BROKEN_DATA_PART
-    741,  // TABLE_UUID_MISMATCH
-    774,  // TABLE_IS_PERMANENTLY_READ_ONLY
-    775,  // STATELESS_WORKER_DISCOVERY_ERROR
-    780,  // SW_SERVER_NO_WORKERS_AVAILABLE
-    1010, // UNIQUE_KEY_DENSE_INDEX_UNREADABLE
-    // The network, a session, or a peer server that answered badly.
-    99,   // UNKNOWN_PACKET_FROM_CLIENT
-    100,  // UNKNOWN_PACKET_FROM_SERVER
-    101,  // UNEXPECTED_PACKET_FROM_CLIENT
-    102,  // UNEXPECTED_PACKET_FROM_SERVER
-    113,  // THERE_IS_NO_SESSION
-    216,  // QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING
-    217,  // CLIENT_HAS_CONNECTED_TO_WRONG_PORT
-    295,  // RECEIVED_EMPTY_DATA
-    372,  // SESSION_NOT_FOUND
-    373,  // SESSION_IS_LOCKED
-    410,  // EXTERNAL_SERVER_IS_NOT_RESPONDING
-    483,  // TOO_MANY_REDIRECTS
-    530,  // CANNOT_CONNECT_RABBITMQ
-    614,  // POSTGRESQL_CONNECTION_FAILURE
-    665,  // CANNOT_CONNECT_NATS
-    706,  // LIBSSH_ERROR
-    751,  // ARROWFLIGHT_CONNECTION_FAILURE
-    902,  // PROTOCOL_VERSION_MISMATCH
-    1003, // SSH_EXCEPTION
-    // Object storage and its caches. S3_ERROR and AZURE_BLOB_STORAGE_ERROR also
-    // cover a rejected credential.
-    499,  // S3_ERROR
-    500,  // AZURE_BLOB_STORAGE_ERROR
-    629,  // HTTP_RANGE_NOT_SATISFIABLE
-    660,  // HDFS_ERROR
-    693,  // AWS_ERROR
-    707,  // GCP_ERROR
-    711,  // FILECACHE_ACCESS_DENIED
-    736,  // DATALAKE_DATABASE_ERROR
-    747,  // FILECACHE_CANNOT_WRITE_THROUGH_CACHE_WITH_CONCURRENT_READS
-    771,  // CACHE_CANNOT_WRITE_TO_CACHE_DISK
-    900,  // DISTRIBUTED_CACHE_ERROR
-    901,  // CANNOT_USE_DISTRIBUTED_CACHE
-    903,  // DISTRIBUTED_CACHE_REGISTRY_SHUTDOWN
-    905,  // DISTRIBUTED_CACHE_SERVER_IN_BACKOFF
-    1008, // TEMPORARY_DATA_NOT_IN_CACHE
-    1009, // S3_OBJECT_CHANGED_DURING_READ
-    1015, // FILE_CHANGED_DURING_READ
-    1021, // AZURE_OBJECT_CHANGED_DURING_READ
-    // A quota or a workload limit.
-    199, // UNKNOWN_QUOTA
-    496, // QUOTA_REQUIRES_CLIENT_KEY
-    674, // RESOURCE_NOT_FOUND
-    776, // RESOURCE_LIMIT_EXCEEDED
-    777, // MEMORY_RESERVATION_KILLED
-    778, // MEMORY_RESERVATION_FAILED
-    // A dictionary or an external store a materialized view or a default reads.
-    156, // DICTIONARIES_WAS_NOT_LOADED
-    281, // DICTIONARY_IS_EMPTY
-    484, // INTERNAL_REDIS_ERROR
-    // An operator fix: true of every row, and the same rows land once fixed.
-    60,  // UNKNOWN_TABLE
-    81,  // UNKNOWN_DATABASE
-    115, // UNKNOWN_SETTING
-    137, // UNKNOWN_ELEMENT_IN_CONFIG
-    138, // EXCESSIVE_ELEMENT_IN_CONFIG
-    139, // NO_ELEMENTS_IN_CONFIG
-    164, // READONLY
-    180, // THERE_IS_NO_PROFILE
-    192, // UNKNOWN_USER
-    193, // WRONG_PASSWORD
-    194, // REQUIRED_PASSWORD
-    195, // IP_ADDRESS_NOT_ALLOWED
-    318, // INVALID_CONFIG_PARAMETER
-    344, // SUPPORT_IS_DISABLED
-    347, // CANNOT_LOAD_CONFIG
-    392, // QUERY_IS_PROHIBITED
-    452, // SETTING_CONSTRAINT_VIOLATION
-    471, // INVALID_SETTING_VALUE
-    472, // READONLY_SETTING
-    478, // UNKNOWN_POLICY
-    482, // DICTIONARY_ACCESS_DENIED
-    492, // ACCESS_ENTITY_NOT_FOUND
-    495, // ACCESS_STORAGE_READONLY
-    497, // ACCESS_DENIED
-    511, // UNKNOWN_ROLE
-    512, // SET_NON_GRANTED_ROLE
-    516, // AUTHENTICATION_FAILED
-    523, // UNKNOWN_ROW_POLICY
-    525, // INCORRECT_DISK_INDEX
-    532, // LDAP_ERROR
-    548, // UNKNOWN_VOLUME
-    576, // KERBEROS_ERROR
-    581, // TOO_LARGE_DISTRIBUTED_DEPTH
-    620, // QUERY_NOT_ALLOWED
-    669, // NAMED_COLLECTION_DOESNT_EXIST
-    673, // RESOURCE_ACCESS_DENIED
-    702, // CLIENT_INFO_DOES_NOT_MATCH
-    720, // USER_EXPIRED
-    763, // SESSION_REFUSED
-    764, // DEDUPLICATION_IS_NOT_POSSIBLE
-    767, // REQUIRED_SECOND_FACTOR
-];
 
 /// `UNKNOWN_TABLE` and `UNKNOWN_DATABASE`: the server has no such table.
 #[must_use]
@@ -386,33 +125,22 @@ pub fn is_missing_table_code(code: i32) -> bool {
     matches!(code, 60 | 81)
 }
 
-/// Codes the driver retries and one row can raise, so its batch is salvaged.
-const ROW_CODES: &[i32] = &[
-    160, // TOO_SLOW -- a sequence match over its iteration limit
-    290, // LIMIT_EXCEEDED -- a function's limit on what one value expands to
-];
-
-/// Whether a failure with the server code `code` leaves the rows retryable.
-#[must_use]
-pub fn is_retry_code(code: i32) -> bool {
-    RETRY_CODES.contains(&code)
-        || (dfe_clickhouse::Error::is_retriable_code(code) && !ROW_CODES.contains(&code))
-}
-
-/// `TOO_MANY_PARTS`, which the server also raises for one INSERT spanning more
-/// partitions than `max_partitions_per_insert_block`.
-const TOO_MANY_PARTS: i32 = 252;
-
 /// Whether a failure carrying the server code `code` and the server's own
-/// `message` leaves the rows retryable.
+/// `message` leaves the rows retryable, by the driver's list of codes.
 ///
-/// A batch over the partition limit is refused again on every retry and lands
-/// once salvage splits it, so that one `TOO_MANY_PARTS` is a refusal. Its
-/// wording is the server's fixed text and echoes no row.
+/// The list has the codes about the server and not the rows, so the same batch
+/// can land at a later attempt. The message matters for
+/// `TOO_MANY_PARTS` alone: a batch over the partition limit is rejected with it
+/// on every retry and lands once salvage splits it.
 #[must_use]
 pub fn retries(code: i32, message: &str) -> bool {
-    is_retry_code(code)
-        && !(code == TOO_MANY_PARTS && message.contains("partitions for single INSERT block"))
+    dfe_clickhouse::Error::ServerException {
+        code,
+        name: None,
+        message: message.to_owned(),
+        stack_trace: None,
+    }
+    .is_retriable()
 }
 
 /// Classify a `JSONEachRow` insert failure from the client's own error type.
@@ -437,13 +165,13 @@ pub fn retries(code: i32, message: &str) -> bool {
 /// between promoting a JSON path and its `ALTER` landing never surfaces as an
 /// insert failure at all.
 ///
-/// A server code decides: one that [`retries`] retries, any other is the
+/// A server code decides: one the driver retries, any other is the
 /// server's refusal of the rows. A failure with no code -- a transport fault, a
 /// proxy's page, an unreadable body -- decided nothing about them, so it retries.
 #[must_use]
 pub fn classify_json_insert_error(err: &clickhouse::error::Error) -> ErrorCategory {
     match ServerException::parse(err) {
-        Some(exception) if !retries(exception.code, &exception.message) => ErrorCategory::Data,
+        Some(exception) if !exception.is_retriable() => ErrorCategory::Data,
         _ => ErrorCategory::Transient,
     }
 }
@@ -586,24 +314,6 @@ mod tests {
         assert!(absent.to_string().contains("dfe.acme_widgets"));
     }
 
-    #[test]
-    fn test_is_schema_drift_error() {
-        assert!(super::is_schema_drift_error(
-            "Cannot parse JSON object here"
-        ));
-        assert!(super::is_schema_drift_error(
-            "DB::Exception: INCORRECT_DATA"
-        ));
-        assert!(super::is_schema_drift_error(
-            "Type mismatch for column 'foo'"
-        ));
-        assert!(super::is_schema_drift_error("Unknown column 'bar'"));
-        assert!(super::is_schema_drift_error("No such column 'baz'"));
-        assert!(!super::is_schema_drift_error("Network timeout"));
-        assert!(!super::is_schema_drift_error("Authentication failed"));
-        assert!(!super::is_schema_drift_error("Server overloaded"));
-    }
-
     // ========================================================================
     // Transient-first classification -- nothing reaches a permanent verdict
     // without passing through here.
@@ -723,37 +433,37 @@ mod tests {
             Some(469)
         );
         assert!(is_server_refusal(&DynamicError::EncodingError {
-            code: None,
+            code: Some(469),
             column: String::new(),
             message: "bad response: Code: 469. DB::Exception".into(),
         }));
-        assert!(!is_server_refusal(&DynamicError::EncodingError {
-            code: None,
-            column: "v".into(),
-            message: "UInt8 value out of range".into(),
-        }));
+        for column in ["v", ""] {
+            assert!(!is_server_refusal(&DynamicError::EncodingError {
+                code: None,
+                column: column.into(),
+                message: "UInt8 value out of range".into(),
+            }));
+        }
     }
 
-    /// Every code that holds a batch, the driver's among them. Each was checked
-    /// against where the server throws it: no value in a row can raise it, or it is
-    /// a server short of time or memory.
+    /// Every code that holds a batch, the driver's among them.
     #[rustfmt::skip]
     const HELD: &[i32] = &[
-            23, 24, 40, 60, 77, 81, 83, 84, 87, 88, 91, 95, 96, 99, 100, 101, 102, 109, 110, 111,
-            112, 113, 114, 115, 137, 138, 139, 156, 159, 164, 172, 173, 180, 192, 193, 194, 195,
-            198, 199, 201, 202, 203, 204, 209, 210, 214, 216, 217, 218, 221, 224, 225, 226, 227,
-            228, 230, 231, 232, 234, 235, 236, 239, 240, 241, 242, 243, 244, 251, 252, 254, 255,
-            263, 265, 266, 271, 272, 273, 274, 275, 279, 281, 285, 286, 289, 294, 295, 297, 298,
-            299, 300, 301, 303, 304, 308, 318, 319, 341, 342, 344, 345, 347, 361, 363, 364, 369,
-            371, 372, 373, 380, 384, 392, 394, 400, 402, 410, 411, 412, 413, 415, 416, 423, 424,
-            425, 429, 430, 439, 445, 452, 458, 459, 460, 461, 463, 466, 468, 471, 472, 473, 478,
-            481, 482, 483, 484, 492, 495, 496, 497, 499, 500, 502, 504, 511, 512, 516, 519, 521,
-            523, 525, 529, 530, 531, 532, 548, 555, 564, 566, 568, 571, 573, 574, 576, 581, 586,
-            587, 588, 589, 590, 592, 593, 614, 615, 620, 625, 629, 631, 635, 641, 659, 660, 661,
-            662, 665, 667, 668, 669, 673, 674, 678, 679, 692, 693, 694, 695, 696, 700, 701, 702,
-            706, 707, 709, 710, 711, 713, 714, 720, 722, 733, 734, 735, 736, 738, 740, 741, 745,
-            747, 749, 751, 757, 762, 763, 764, 767, 771, 774, 775, 776, 777, 778, 780, 900, 901,
-            902, 903, 904, 905, 999, 1003, 1004, 1008, 1009, 1010, 1015, 1021,
+        23, 24, 40, 60, 74, 75, 76, 77, 81, 83, 84, 87, 88, 91, 95, 96, 99, 100, 101, 102, 109, 110,
+        111, 112, 113, 114, 115, 137, 138, 139, 156, 159, 164, 172, 173, 180, 192, 193, 194, 195,
+        198, 199, 201, 202, 203, 204, 209, 210, 214, 216, 217, 218, 221, 224, 225, 226, 227, 228,
+        230, 231, 232, 234, 235, 236, 239, 240, 241, 242, 243, 244, 251, 252, 254, 255, 263, 265,
+        266, 271, 272, 273, 274, 275, 279, 281, 285, 286, 289, 294, 295, 297, 298, 299, 300, 301,
+        303, 304, 308, 318, 319, 341, 342, 344, 345, 347, 361, 363, 364, 369, 371, 372, 373, 380,
+        384, 392, 394, 400, 402, 410, 411, 412, 413, 415, 416, 423, 424, 425, 429, 430, 439, 445,
+        452, 458, 459, 460, 461, 463, 466, 468, 471, 472, 473, 478, 481, 482, 483, 484, 492, 495,
+        496, 497, 499, 500, 502, 504, 511, 512, 516, 519, 521, 523, 525, 529, 530, 531, 532, 548,
+        555, 564, 566, 568, 571, 573, 574, 576, 581, 586, 587, 588, 589, 590, 592, 593, 614, 615,
+        620, 625, 629, 631, 635, 641, 659, 660, 661, 662, 665, 667, 668, 669, 673, 674, 678, 679,
+        692, 693, 694, 695, 696, 700, 701, 702, 706, 707, 709, 710, 711, 713, 714, 720, 722, 733,
+        734, 735, 736, 738, 740, 741, 745, 747, 749, 751, 757, 762, 763, 764, 767, 771, 774, 775,
+        776, 777, 778, 780, 900, 901, 902, 903, 904, 905, 999, 1003, 1004, 1008, 1009, 1010, 1015,
+        1021,
     ];
 
     #[test]

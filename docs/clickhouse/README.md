@@ -209,7 +209,7 @@ flowchart TB
 
 `ChClient` is the official `clickhouse::Client` over HTTP, or `dfe_clickhouse::TcpClient` with `clickhouse.protocol: native`. The schema cache both clients read is in [schema-cache.md](schema-cache.md).
 
-Over HTTP every insert goes through `insert_formatted_with`: `FORMAT RowBinaryWithNamesAndTypes`, one INSERT for each set of defaulted columns the batch's rows supply, or `JSONEachRow`. With `clickhouse.protocol: native` the rows go out as `FORMAT Native` blocks through `TcpClient::insert_native`, and `JSONEachRow` is refused at startup. See [clickhouse-ext.md](clickhouse-ext.md).
+Over HTTP every insert goes through `insert_formatted_with`: `FORMAT RowBinaryWithNamesAndTypes`, one INSERT for each set of defaulted columns the batch's rows supply, or `JSONEachRow`. With `clickhouse.protocol: native` the rows go out as `FORMAT Native` blocks through `TcpClient::insert_native` and `JSONEachRow` is rejected at startup. See [clickhouse-ext.md](clickhouse-ext.md).
 
 `capture_mode` decides whether the full payload is kept beside the promoted columns, as `_json`, `_raw` or neither, resolved per table from the DDL tag, then per-table config, then the global default. Under the default `full` a JSON record is stored once, in `_json`. [capture-modes.md](../pipeline/capture-modes.md) has the four modes.
 
@@ -392,7 +392,7 @@ flowchart LR
 
 *Figure 4. L4 Detail -- Insert outcome, not retryable. Salvage to DLQ is the end that dead-letters rows.* Up: L4 Detail -- Insert outcome, above.
 
-`Inserter::dynamic_verdict` in `src/clickhouse/inserter.rs` makes the call. Retryable means a timeout, a dropped connection or a code on the retry list in `src/clickhouse/error.rs`. A stale or unreadable cached schema is retried on a fresh read without asking the table, and an encoder refusal of a value goes straight to salvage.
+`Inserter::dynamic_verdict` in `src/clickhouse/inserter.rs` makes the call. Retryable means a timeout, a dropped connection or a code `dfe-clickhouse` lists as retriable ([which ones](schema-cache.md#which-codes-hold-a-batch)). A stale or unreadable cached schema is retried on a fresh read without asking the table and a value the encoder rejects goes straight to salvage.
 
 The RowBinary path ships `FORMAT RowBinaryWithNamesAndTypes` through
 `insert_formatted_with`, and the header's types make the server refuse rows encoded against a type the column no longer has. A refusal is blamed on the rows once a fresh read shows

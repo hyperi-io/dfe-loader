@@ -87,7 +87,6 @@ flowchart LR
     config(["<b>Validated config</b>"])
     cascade --> config
   class defaults,file,nested,flat,config part
-  class defaults,file,nested,flat,config part
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
   classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
@@ -118,21 +117,23 @@ Nested ENV names are derived from the key: `clickhouse.protocol` -> `DFE_LOADER_
 
 A file that `--config` or `DFE_LOADER_CONFIG` names must exist. A missing one stops startup rather than running on the defaults.
 
-A `.env` is read when neither `--config` nor `DFE_LOADER_CONFIG` names a file, and then just the one in the working directory, into the environment the two ENV layers read. A `.env` in a parent directory belongs to another project and is never loaded.
+When neither `--config` nor `DFE_LOADER_CONFIG` names a file, the loader reads the `.env` in the working directory into the environment the two ENV layers read. A `.env` in a parent directory belongs to another project and is never loaded.
 
-scalo's cascade, which builds the scaling engine KEDA reads, takes the named config file and the nested ENV form as well (`DFE_LOADER_SCALING__ENABLED` or `DFE_LOADER__SCALING__ENABLED`), so `scaling.enabled` and `scaling.memory_gate_threshold` set either way reach it.
+scalo's cascade, which builds the scaling engine KEDA reads, takes the named config file and the nested ENV form as well (`DFE_LOADER_SCALING__ENABLED` or `DFE_LOADER__SCALING__ENABLED`) so `scaling.enabled` and `scaling.memory_gate_threshold` set either way reach it.
 
 ## Settings that change behaviour
 
+The tests check a setting by what it does to a row, not by its parsed value: routing and capture in `src/pipeline/processor.rs`, inserts in `tests/integration/` and the environment spellings in `tests/integration/config_reachability.rs`.
+
 ### Kafka topics
 
-`kafka.topics` names the topics the consumer group `kafka.group` (default `dfe-loader`) reads. With the list empty, the loader subscribes to the topics ending in one of `routing.topic_suffixes`, or matching `kafka.topic_regex` when that is set, and `{source}_load` suppresses `{source}_land` where both exist. Its DLQ topics are never discovered, the `dlq_load` ones aside ([loading dead letters](#loading-dead-letters)).
+`kafka.topics` names the topics the consumer group `kafka.group` (default `dfe-loader`) reads. With the list empty, the loader subscribes to the topics ending in one of `routing.topic_suffixes`, or to those matching `kafka.topic_regex` when that is set. A `{source}_load` topic suppresses `{source}_land` where both exist. Whatever the regex, a topic starting with `__` or ending in `_dlq` and the loader's own DLQ topics are never discovered, the `dlq_load` ones aside ([loading dead letters](#loading-dead-letters)).
 
-`kafka.acknowledgements.enabled: false` commits offsets as records arrive, so a crash loses the records still in memory.
+`kafka.acknowledgements.enabled: false` commits offsets as records arrive so a crash loses the records still in memory.
 
 ### Pre-route filters
 
-`batch_processing.pre_route_filters` run on a record's bytes before the full parse, and only when `batch_processing.routing_field` is set. The first match wins:
+`batch_processing.pre_route_filters` run on a record's bytes before the full parse and only when `batch_processing.routing_field` is set. The first match wins:
 
 ```yaml
 batch_processing:
@@ -145,7 +146,7 @@ batch_processing:
       value: test
 ```
 
-`drop_field_missing` drops the record: it is not dead-lettered, and `records_filtered_total` counts it. `dlq_field_value` sends it to the DLQ.
+`drop_field_missing` drops the record. It isn't dead-lettered and `records_filtered_total` counts it. `dlq_field_value` sends it to the DLQ.
 
 ### Field mapping
 
@@ -240,11 +241,11 @@ Precedence, highest wins: **DDL tag > per-table > global**.
 | `dlq_load.topics` | `dfe_receiver_dlq`, `dfe_loader_dlq`, `dfe_archiver_dlq`, `dfe_fetcher_dlq`, `dfe_transform_dlq` | Kafka DLQ topics the loader subscribes to as well as its data topics. An empty list loads none |
 | `dlq_load.table` | `dlq` | the table every record from those topics lands in, whatever it names |
 
-A dead letter holds the `_source` of the record it wraps, so routing it by its fields would send it back to the table that rejected it. Each `dlq_load` topic routes to `dlq_load.table` instead, in the database `routing` picks for its tenant. The dlq table's `_json` column reads the entry's `_json` key (`@source: _json`), so the original record lands there rather than the whole entry.
+A dead letter holds the `_source` of the record it wraps so routing it by its fields would send it back to the table that rejected it. Each `dlq_load` topic routes to `dlq_load.table` instead, in the database `routing` picks for its tenant. The dlq table's `_json` column reads the entry's `_json` key (`@source: _json`) so the original record lands there rather than the whole entry.
 
-A dead letter never falls back to the default table. When `dlq_load.table` doesn't exist, in the default database or a tenant's, dead letters wait in the pending-schema buffer with their offsets uncommitted. A batch of them with a failed insert is held for the table. Each retires once ClickHouse has answered for `schema.pending_max_age_secs` that the table is missing. An outage retires none, and neither does an insert that fails for any other reason: they wait like the records of any other table.
+A dead letter never falls back to the default table. When `dlq_load.table` doesn't exist, in the default database or a tenant's, dead letters wait in the pending-schema buffer with their offsets uncommitted. A batch of them with a failed insert is held for the table. Each retires once ClickHouse has answered for `schema.pending_max_age_secs` that the table is missing. An outage retires none and neither does an insert that fails for any other reason: they wait like the records of any other table.
 
-While the table is missing they never stop intake for other tables: the excess past `schema.pending_max_per_table` is dropped and counted as below. While ClickHouse can't be read they count towards a full buffer like any record. With `self_regulation.enabled` off a full buffer holds no intake, so past `schema.pending_max_total` the oldest records go, a dead letter among them dropped. A held batch counts towards the memory limit like any other.
+While the table is missing they never stop intake for other tables: the excess past `schema.pending_max_per_table` is dropped and counted as below. While ClickHouse can't be read they count towards a full buffer like any record. A held batch counts towards the memory limit like any other.
 
 `dlq_load.table` holds dead letters alone. A record from any other topic with routing that names it, through `table_fields`, `source_to_table` or its topic, lands in the default table, as one naming an unknown table does. So `routing.default_table` cannot be `dlq_load.table` when `dlq_load.topics` lists a topic. Startup rejects it, and so does a reload, checked against the `dlq_load` the process started with.
 
@@ -271,6 +272,6 @@ Config hot-reloads on change: `hot_reload.enabled` is on unless set false, and t
 
 - Safe to reload: buffer thresholds, `metadata` (capture modes included), `timestamp_dq`, `field_sanitization`, and `routing` other than `routing.dlq`.
 - Restart-required, with a warning: `transport`, `kafka`, `grpc`, `clickhouse` (protocol, hosts, `insert_format`, TLS and the timeouts are built into the client), `payload`, `metrics`, `logging`, `scaling`, `hot_reload`, `schema`, `geoip`, `computed_columns`, `column_directives`, `routing.dlq`, `dlq_load`, `field_mapping`, `enrichment` and `memory`.
-- Restart-required, with no warning: `batch_processing`. scalo's runtime builds the batch engine from it once, at startup (`ServiceRuntime` in scalo-rs `src/cli/runtime.rs`).
+- Restart-required, with no warning: `batch_processing`, `worker_pool`, `self_regulation` and `sink_stack`. scalo's runtime (`ServiceRuntime` in scalo-rs `src/cli/runtime.rs`) and the transport's start read them once.
 
 On Kubernetes the deployment contract lists `routing` and `metadata.table_capture_modes` in `hot_paths`, so the chart leaves both out of the pod's config checksum. An edit to either reaches the running pods through the refreshed ConfigMap, and an edit anywhere else still rolls them.

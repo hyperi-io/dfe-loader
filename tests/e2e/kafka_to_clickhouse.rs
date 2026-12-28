@@ -471,8 +471,8 @@ async fn test_kafka_to_clickhouse_bulk_load() {
 
     eprintln!("ClickHouse rows: {count} / {total_produced} produced");
     assert!(
-        count >= total_produced as u64 * 9 / 10,
-        "Expected ≥90% of {total_produced} rows in ClickHouse, found {count}"
+        count >= total_produced as u64,
+        "{count} of {total_produced} rows reached ClickHouse"
     );
 
     ch_execute(
@@ -679,8 +679,8 @@ async fn test_kafka_to_clickhouse_org_routing() {
 
     eprintln!("Per-org {org_db}.{org_table}: {per_org_count} rows");
     assert!(
-        per_org_count > 0,
-        "Expected routed org rows in {org_db}.{org_table}, got 0"
+        per_org_count >= 100,
+        "{per_org_count} of 100 routed rows reached {org_db}.{org_table}"
     );
 
     // Benchmark Atomic DB — no sync needed; sum across all nodes.
@@ -696,8 +696,8 @@ async fn test_kafka_to_clickhouse_org_routing() {
     .await;
     eprintln!("Shared {shared_full}: {shared_count} rows");
     assert!(
-        shared_count > 0,
-        "Expected non-routed org rows in {shared_full}, got 0"
+        shared_count >= 50,
+        "{shared_count} of 50 unrouted rows reached {shared_full}"
     );
 
     for stmt in [

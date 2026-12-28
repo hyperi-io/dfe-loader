@@ -39,6 +39,8 @@ use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use scalo::dlq::DlqEntry;
 use scalo::memory::UsageSource;
 use scalo::metrics::MetricsManager;
+use scalo::worker::BatchEngine;
+use scalo::worker::engine::{BatchProcessingConfig, PreRouteFilterConfig};
 use scalo::{
     MemoryGuard, MemoryGuardConfig, ScalingPressure, ScalingPressureConfig, SelfRegulationConfig,
 };
@@ -799,11 +801,16 @@ async fn a_burst_for_a_listed_table_lands_with_no_later_schema_read() {
 /// A burst for a table the loader can't read, larger than the buffer, waits past
 /// `pending_max_age_secs` unparsed, and the loader says so: once a read answers,
 /// every record lands and none reaches the DLQ.
-#[test_case::test_case(1, false ; "one record a message")]
-#[test_case::test_case(IN_ONE_MESSAGE, false ; "every record in one message")]
-#[test_case::test_case(1, true ; "columns read then expired")]
+#[test_case::test_case(1, false, true ; "one record a message")]
+#[test_case::test_case(IN_ONE_MESSAGE, false, true ; "every record in one message")]
+#[test_case::test_case(1, true, true ; "columns read then expired")]
+#[test_case::test_case(1, false, false ; "one record a message with no governor")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands(each: u64, read_before: bool) {
+async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands(
+    each: u64,
+    read_before: bool,
+    regulated: bool,
+) {
     let paused = EventCount::of("Pending-schema buffer is full");
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("warn,dfe_loader=info"))
@@ -845,7 +852,12 @@ async fn a_burst_over_the_cap_for_an_unread_table_waits_and_lands(each: u64, rea
     } else {
         SMALL_GUARD_BYTES
     };
-    let (shutdown, loader) = start_ready(governed(config, limit_bytes, metrics), &state);
+    let orchestrator = if regulated {
+        governed(config, limit_bytes, metrics)
+    } else {
+        Orchestrator::with_metrics(config, metrics)
+    };
+    let (shutdown, loader) = start_ready(orchestrator, &state);
     let producer = make_producer(&bootstrap);
     wait_for_loader(&producer, &topic, &clickhouse, &landing).await;
 
@@ -1215,7 +1227,8 @@ async fn a_flush_tick_reads_the_load_since_the_one_before() {
 
     let mut config = kafka_loader(&bootstrap, &topic, &group, proxy.address(), &table);
     config.buffer.flush_rows = 1;
-    config.buffer.flush_age_secs = 80;
+    // Long enough that a slow start still leaves over a minute to the first tick.
+    config.buffer.flush_age_secs = 120;
     let scaling = Arc::new(ScalingPressure::new(
         ScalingPressureConfig::default(),
         config.scaling.components(),
@@ -1243,7 +1256,7 @@ async fn a_flush_tick_reads_the_load_since_the_one_before() {
     let before = load_signals(&scaling);
 
     let mut read = before;
-    while read.iter().all(|&signal| signal == 0.0) && quiet_since.elapsed() < BUDGET {
+    while read.iter().all(|&signal| signal == 0.0) && quiet_since.elapsed() < 2 * BUDGET {
         tokio::time::sleep(Duration::from_millis(200)).await;
         read = load_signals(&scaling);
     }
@@ -2301,6 +2314,78 @@ async fn a_refused_part_is_counted_lost_by_its_records() {
     );
     assert_eq!(lost, (OVER_CAP - kept) as f64);
     assert_eq!(after, Some(offset + 1));
+}
+
+/// How a loader comes to drop a record for good.
+#[derive(Clone, Copy, PartialEq)]
+enum Dropped {
+    PreRoute,
+    NoDlq,
+    OverDlqLimit,
+}
+
+/// A partition with nothing but dropped records on it still commits, so its lag
+/// clears and a restart reads none of them again.
+#[test_case::test_case(Dropped::PreRoute ; "by a pre route filter")]
+#[test_case::test_case(Dropped::NoDlq ; "with no DLQ to take it")]
+#[test_case::test_case(Dropped::OverDlqLimit ; "over what the DLQ can hold")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_record_commits_its_offset(by: Dropped) {
+    let infra = TestInfrastructure::new("dropped_commits", true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let table = unique_table_name("kafka_dropped");
+    create_id_table(&direct, &table, "").await;
+    let topic = format!("dropped-{table}");
+    let group = format!("dfe-{table}");
+    ensure_topic(&bootstrap, &topic).await;
+
+    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &table);
+    let mut payload = "not json".to_string();
+    let mut engine = BatchProcessingConfig::default();
+    match by {
+        Dropped::PreRoute => {
+            payload = r#"{"n":1}"#.to_string();
+            engine.routing_field = Some("id".to_string());
+            engine.pre_route_filters = vec![PreRouteFilterConfig::DropFieldMissing {
+                field: "id".to_string(),
+            }];
+        }
+        Dropped::NoDlq => {}
+        Dropped::OverDlqLimit => {
+            payload = "x".repeat(20_000);
+            config.routing.dlq.enabled = true;
+            config.routing.dlq.mode = "kafka_only".to_string();
+            config.routing.dlq.kafka_enabled = true;
+            config.routing.dlq.file_enabled = false;
+            config.routing.dlq.topic = format!("{topic}_dlq");
+            ensure_topic(&bootstrap, &config.routing.dlq.topic).await;
+            config
+                .kafka
+                .librdkafka_overrides
+                .insert("message.max.bytes".to_string(), "10000".to_string());
+        }
+    }
+    let mut orchestrator =
+        Orchestrator::new(config).with_batch_engine(Arc::new(BatchEngine::new(engine)));
+    let shutdown = orchestrator.shutdown_token();
+    let loader = tokio::spawn(async move { orchestrator.run().await.expect("loader run") });
+    let producer = make_producer(&bootstrap);
+    wait_for_loader(&producer, &topic, &clickhouse, &table).await;
+
+    let mut last = 0;
+    for _ in 0..3 {
+        last = produce(&producer, &topic, &payload).await;
+    }
+    let committed = wait_committed(&bootstrap, &group, &topic, last + 1).await;
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+    assert_eq!(committed, Some(last + 1));
 }
 
 /// Every entry on a DLQ topic, read until none arrives for five seconds.

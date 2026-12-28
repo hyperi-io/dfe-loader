@@ -10,7 +10,7 @@ The general rules are hyperi-ai's testing standard (`standards/universal/testing
 | full | nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`) | `env HYPERCI_TEST_TIER=full cargo nextest run --features jemalloc,testcontainers --run-ignored all --ignore-default-filter` |
 | stack | dfe-infra's post-deploy acceptance, not this repo | - |
 
-CI runs each tier once per feature set `.hyperi-ci.yaml` lists under `quality.rust.features`. The container tests run on jemalloc, the allocator the release ships.
+CI runs a tier once, with every feature on, which includes jemalloc, the allocator the release ships. Its Quality job compiles each feature set `.hyperi-ci.yaml` lists under `quality.rust.features`.
 
 Core is nextest's default selection. The `default-filter` in `.config/nextest.toml` holds every test that needs a real ClickHouse or Kafka out of it, bar the two in `tests/integration/shared_services.rs`. The `#[ignore]` tests in `tests/e2e/` run only under full, against the shared ClickHouse and Kafka (`require_e2e_services`). A missing service fails them, it never skips them. hyperi-ci runs core on push and PR, and full on the schedule, on a release, or on a dispatch with `test-tier: full`.
 
@@ -21,7 +21,7 @@ Core holds:
 - `integration::shared_services::clickhouse_main_cases`: schema fetch, a RowBinary insert, the count back and a missing table, over HTTP, native, HTTPS and native TLS
 - `integration::shared_services::kafka_main_cases`: records produced before the consumer starts arrive in order, and a commit holds for the group
 
-Full adds every test the `default-filter` holds out and the `#[ignore]` tests in `tests/e2e/`. The decision rule for a new test: if the server changed how it behaves, is this the test that should catch it? Yes means a real server, in full unless it is one of the main cases. No means a captured fixture, in core.
+Full adds every test the `default-filter` holds out and every `#[ignore]` test: those in `tests/e2e/`, and `write_artifacts_to_tmp`, which writes to `.tmp/generated`. The decision rule for a new test: if the server changed how it behaves, is this the test that should catch it? Yes means a real server, in full unless it is one of the main cases. No means a captured fixture, in core.
 
 ## Services, one instance each per run
 
@@ -52,7 +52,11 @@ Docker is whatever the environment names: `DOCKER_HOST`, else the current docker
 
 In CI the runner's daemon is used and a missing daemon fails the run.
 
-Tests on the shared instances keep to their own names: unique tables (`unique_table_name`), a probe user per process, and topics and consumer groups named for the test. A test that needs a whole server or broker to itself uses `TestInfrastructure::exclusive`, which starts a container only it holds, removed when the test drops it or its process exits: topic auto-discovery, the hygiene check of per-test names, the broker started after the loader and the one made to refuse commits (`start_kafka_on`), and the ClickHouse restarts (`start_clickhouse_on`, whose pinned HTTP port survives a restart).
+Tests on the shared instances keep to their own names: unique tables (`unique_table_name`), a probe user per process, and topics and consumer groups named for the test. A test that needs a whole server or broker to itself starts a container only it holds, removed when the test drops it or its process exits:
+
+- `TestInfrastructure::exclusive`: topic auto-discovery, the topic lifecycle and the hygiene check of per-test names
+- `start_kafka_on`: the broker started after the loader and the one made to reject commits
+- `start_clickhouse_on`: the ClickHouse restarts, on a pinned HTTP port that survives one
 
 ## Pets for local core runs
 

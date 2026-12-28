@@ -713,7 +713,7 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
             _org_id LowCardinality(String),
             _source LowCardinality(String),
             message String,
-            _tags JSON COMMENT '@source: first(tags/_tags/meta/metadata.tags)'
+            _tags JSON COMMENT '@source: first(_tags/tags/meta/metadata.tags)'
         ) ENGINE = MergeTree() ORDER BY (_org_id, _timestamp)"
     );
     client.execute(&ddl).await.expect("create table");
@@ -753,7 +753,7 @@ async fn test_rowbinary_tags_source_comment_lands_in_the_json_tags_column() {
         .expect("the @source comment must compile into a _tags rule");
     assert_eq!(
         tags_rule.source_fields,
-        vec!["tags", "_tags", "meta", "metadata.tags"]
+        vec!["_tags", "tags", "meta", "metadata.tags"]
     );
 
     let event = br#"{"timestamp":"2026-09-03 10:00:00.000","org_id":"acme","source":"filebeat","message":"Accepted publickey for derek","tags":["preserve_original_event","forwarded"]}"#;
@@ -1915,6 +1915,33 @@ async fn a_batch_encoded_for_an_old_column_type_is_refused_then_lands_as_sent() 
     );
 }
 
+/// A JSONEachRow row that doesn't match its table lands with what fits.
+#[tokio::test]
+async fn a_jsoneachrow_row_of_another_shape_lands_with_what_fits() {
+    let (_infra, client, unified) = spin_up(test_name!()).await;
+    let table = unique_table_name("json_shape");
+    create_simple_table(&client, &table).await;
+    let inserter = Inserter::new(Arc::clone(&client), unified, InserterConfig::default())
+        .with_insert_format(InsertFormat::JsonEachRow);
+    let cases = [
+        (json!({"id": 1, "name": 1.5}), "id = 1 AND name = '1.5'"),
+        (json!({"id": 2}), "id = 2 AND name = ''"),
+        (
+            json!({"id": 3, "name": "x", "extra": "y"}),
+            "id = 3 AND name = 'x'",
+        ),
+    ];
+    for (row, landed) in cases {
+        let row = row.as_object().expect("an object").clone();
+        inserter
+            .insert_rows(&table, std::slice::from_ref(&row), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{row:?}: {e}"));
+        let count = client.query_count(&table, Some(landed)).await;
+        assert_eq!(count.expect("count"), 1, "{landed}");
+    }
+}
+
 // ============================================================================
 // Inserter: empty batch is a no-op
 // ============================================================================
@@ -2258,7 +2285,7 @@ async fn create_per_source_table(client: &ClickHouseQueryClient, table: &str) {
             `_source` LowCardinality(Nullable(String)) COMMENT '@source: first(_source) | topic_name - Data source label',
             `_raw` Nullable(String) COMMENT 'Original event payload as text, when capture_mode writes one',
             `_json` JSON(max_dynamic_paths = 2048) COMMENT 'Original event payload as structured JSON, when capture_mode writes one',
-            `_tags` JSON COMMENT '@source: first(tags/_tags/meta/metadata.tags) - Event metadata tags',
+            `_tags` JSON COMMENT '@source: first(_tags/tags/meta/metadata.tags) - Event metadata tags',
             `message` String COMMENT '@source: message - Log line content',
             `source_ip` Nullable(IPv6) COMMENT '@source: source.ip - Source address (ECS source.ip)'
         ) ENGINE = MergeTree() ORDER BY (_timestamp_load, _timestamp, _org_id)"

@@ -255,8 +255,8 @@ properties:
       extract_timestamp_collector: true
       collector_timestamp_path: tags.collector.timestamp
       tags_fields:
-      - tags
       - _tags
+      - tags
       - meta
       - metadata.tags
       tags_output: _tags
@@ -1118,12 +1118,8 @@ $defs:
       pending_max_per_table:
         description: |-
           Max messages buffered per table while waiting for schema resolution.
-          A table at this cap stops intake until its schema resolves: on Kafka by
-          pausing the assigned partitions, which needs `self_regulation.enabled`.
-          With self-regulation off, Kafka takes the cap once the table's first
-          schema fetch answers, and past it messages route to DLQ with a security
-          event. With `kafka.acknowledgements.enabled` off as well, Kafka pauses its
-          partitions instead.
+          A table at this cap stops intake until its schema resolves: Kafka pauses
+          its assigned partitions, and a gRPC sender waits for its answer.
         type: integer
         format: uint
         minimum: 0
@@ -1131,9 +1127,7 @@ $defs:
       pending_max_total:
         description: |-
           Max messages buffered across all tables. At this cap intake stops until
-          the buffer drains. On Kafka with `self_regulation.enabled` off and
-          `kafka.acknowledgements.enabled` on, the oldest entry across tables is
-          evicted to the DLQ instead.
+          the buffer drains.
         type: integer
         format: uint
         minimum: 0
@@ -1907,8 +1901,8 @@ $defs:
         items:
           type: string
         default:
-        - tags
         - _tags
+        - tags
         - meta
         - metadata.tags
       tags_output:

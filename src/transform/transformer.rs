@@ -443,12 +443,7 @@ impl Default for Transformer {
             trim_underscores: true,
 
             // Common Header v2 defaults
-            tags_fields: vec![
-                "tags".to_string(),
-                "_tags".to_string(),
-                "meta".to_string(),
-                "metadata.tags".to_string(),
-            ],
+            tags_fields: MetadataConfig::default().tags_fields,
             tags_output: "_tags".to_string(),
             drop_tags: false,
 
@@ -1300,10 +1295,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_transformer_tags_object_passes_through_unchanged() {
+    #[test_case::test_case(br#"{"event": "x", "tags": {"collector": {"host": "beat-1"}, "env": "prod"}}"# ; "in_tags")]
+    #[test_case::test_case(br#"{"tags": ["forwarded"], "_tags": {"collector": {"host": "beat-1"}, "env": "prod"}}"# ; "in_underscore_tags_beside_an_ecs_array")]
+    fn test_transformer_tags_object_passes_through_unchanged(raw: &[u8]) {
         let transformer = Transformer::default();
-        let raw = br#"{"event": "x", "tags": {"collector": {"host": "beat-1"}, "env": "prod"}}"#;
         let value: Value = serde_json::from_slice(raw).unwrap();
         let result = transformer.transform_with_raw(value, None, None).unwrap();
 

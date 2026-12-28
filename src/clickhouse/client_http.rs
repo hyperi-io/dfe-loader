@@ -11,7 +11,7 @@
 
 //! `ClickHouse` client for DDL, schema queries, and the access probe.
 //!
-//! Uses a single `clickhouse::Client` over HTTP or HTTPS. Data inserts go
+//! Speaks HTTP or the native protocol, either with TLS. Data inserts go
 //! through `DynamicInsert`
 //! (`RowBinary`, via `dfe_clickhouse::dynamic`) or `InsertFormatted` (`JSONEachRow`)
 //! -- see `Inserter` for insert dispatch.
@@ -683,6 +683,10 @@ impl ClickHouseQueryClient {
     /// The columns and COMMENT of every one of `tables` that exists, in one
     /// query on `system.columns` and one on `system.tables`.
     pub async fn fetch_table_schemas(&self, tables: &[String]) -> Result<Vec<TableSchema>> {
+        // `IN ()` is a syntax error.
+        if tables.is_empty() {
+            return Ok(Vec::new());
+        }
         let wanted: Vec<String> = tables
             .iter()
             .map(|table| {
@@ -859,6 +863,16 @@ mod tests {
         };
         let result = ClickHouseQueryClient::new(&config);
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn no_tables_to_read_asks_the_server_nothing() {
+        let config = ClickHouseConfig {
+            hosts: vec!["127.0.0.1:1".to_string()],
+            ..Default::default()
+        };
+        let client = ClickHouseQueryClient::new(&config).unwrap();
+        assert!(client.fetch_table_schemas(&[]).await.unwrap().is_empty());
     }
 
     #[test]

@@ -43,7 +43,8 @@ struct DlqCause {
 }
 
 impl DlqCauses {
-    /// Count a dead letter made from `msg` under `cause`.
+    /// Count a dead letter made from `msg` under `cause`, or with the rest once
+    /// [`MAX_CAUSES`] are named.
     pub(crate) fn count(
         &mut self,
         action: &'static str,
@@ -107,6 +108,9 @@ impl DlqCauses {
 }
 
 /// Emit the `data.dlq_routed` security event, naming what was dead-lettered.
+///
+/// scalo's own `record_dlq` sets no `resource`, where readers of the event look
+/// for the record's location.
 pub(crate) fn record_dlq_routed(action: &str, reason: &str, resource: &str) {
     use scalo::logger::security::{SecurityEvent, SecurityOutcome};
 
@@ -315,7 +319,6 @@ mod tests {
                 max_per_table: 100,
                 max_total: 1000,
                 max_age: std::time::Duration::from_secs(30),
-                on_full: crate::pipeline::pending_schema::OnFull::DeadLetter,
             },
         )
     }
@@ -987,7 +990,6 @@ mod tests {
                 max_per_table: 100,
                 max_total: 1000,
                 max_age: std::time::Duration::from_secs(30),
-                on_full: crate::pipeline::pending_schema::OnFull::DeadLetter,
             },
         );
 
@@ -1015,7 +1017,7 @@ mod tests {
         assert!(outcome.dead_letters.is_empty(), "nothing should go to DLQ");
     }
 
-    /// What ClickHouse said about `dfe.t1` before a poll batch for it arrives.
+    /// What ClickHouse said about a table before a poll batch for it arrives.
     enum Before {
         Nothing,
         FetchFailed,
@@ -1023,32 +1025,31 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_batch_over_the_per_table_cap_waits_only_for_its_first_fetch() {
+    fn a_poll_batch_over_the_per_table_cap_waits_unless_it_is_dead_letters_with_no_table() {
         use crate::clickhouse::{SchemaCache, TableSchema};
-        use crate::pipeline::pending_schema::{OnFull, PendingSchemaBuffer, PendingSchemaConfig};
+        use crate::pipeline::pending_schema::{PendingSchemaBuffer, PendingSchemaConfig};
 
-        // (case, before the batch, records held, offsets dead-lettered)
+        // (case, table, before the batch, records held, offsets handed back)
         let cases = [
+            ("first fetch not back", "dfe.t1", Before::Nothing, 5, vec![]),
+            ("fetch failed", "dfe.t1", Before::FetchFailed, 6, vec![]),
+            ("table absent", "dfe.t1", Before::AnsweredAbsent, 5, vec![]),
             (
-                "new table, first fetch not back",
-                Before::Nothing,
-                5,
+                "dead letters, fetch failed",
+                "dfe.dlq",
+                Before::FetchFailed,
+                6,
                 vec![],
             ),
             (
-                "fetch failed, still held",
-                Before::FetchFailed,
-                2,
-                vec![11, 12, 13, 14],
-            ),
-            (
-                "answered absent, being re-checked",
+                "dead letters, table absent",
+                "dfe.dlq",
                 Before::AnsweredAbsent,
                 2,
                 vec![12, 13, 14],
             ),
         ];
-        for (case, before, held, dead_lettered) in cases {
+        for (case, table, before, held, dead_lettered) in cases {
             let mut buffer_manager = BufferManager::new(&BufferConfig::default());
             let mut capture_overrides = CaptureOverrides::new(&MetadataConfig::default());
             let mut fmc: Option<crate::transform::FieldMappingCache> = None;
@@ -1061,8 +1062,8 @@ mod tests {
                 max_per_table: 2,
                 max_total: 1000,
                 max_age: std::time::Duration::from_secs(30),
-                on_full: OnFull::DeadLetter,
-            });
+            })
+            .with_dlq_load(&crate::config::DlqLoadConfig::default());
             let mut absent = AbsentTables::new(std::time::Duration::ZERO, 16);
             let pending_for = |offsets: std::ops::Range<i64>| {
                 let messages: Vec<KafkaMessage> = offsets
@@ -1072,7 +1073,7 @@ mod tests {
                     .iter()
                     .map(|_| {
                         Err(crate::Error::SchemaPending {
-                            table: "dfe.t1".into(),
+                            table: table.into(),
                         })
                     })
                     .collect();
@@ -1093,12 +1094,12 @@ mod tests {
                         &mut pending,
                     )
                     .apply_results(results, &messages);
-                    pending.record_answer("dfe.t1", false, std::time::Instant::now());
+                    pending.record_answer(table, false, std::time::Instant::now());
                 }
                 Before::AnsweredAbsent => {
                     let now = std::time::Instant::now();
-                    absent.insert("dfe.t1", now);
-                    assert_eq!(absent.expired(now), vec!["dfe.t1".to_string()], "{case}");
+                    absent.insert(table, now);
+                    assert_eq!(absent.expired(now), vec![table.to_string()], "{case}");
                 }
             }
 
@@ -1116,7 +1117,7 @@ mod tests {
             }
             .apply_results(results, &messages);
 
-            assert_eq!(pending.len_per_table("dfe.t1"), held, "{case}");
+            assert_eq!(pending.len_per_table(table), held, "{case}");
             let offsets: Vec<i64> = outcome
                 .dead_letters
                 .iter()
@@ -1134,10 +1135,10 @@ mod tests {
             // The schema resolves, and every held record loads into the table.
             let schema_cache = SchemaCache::new(300);
             schema_cache.insert(
-                "dfe.t1".into(),
+                table.into(),
                 TableSchema {
                     database: "dfe".into(),
-                    table: "t1".into(),
+                    table: table["dfe.".len()..].into(),
                     columns: vec![],
                     comment: String::new(),
                 },
@@ -1145,7 +1146,7 @@ mod tests {
             let ready = pending.take_ready(&schema_cache, &absent);
             assert_eq!(ready.len(), held, "{case}");
             let results: Vec<crate::Result<ProcessedMessage>> =
-                ready.iter().map(|_| Ok(make_processed("dfe.t1"))).collect();
+                ready.iter().map(|_| Ok(make_processed(table))).collect();
             let loaded = make_coordinator(
                 &mut buffer_manager,
                 &mut capture_overrides,

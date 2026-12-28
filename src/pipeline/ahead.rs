@@ -16,8 +16,10 @@ use crate::buffer::{KafkaOffset, lowest_per_partition};
 
 /// One partition's offsets still to be committed.
 struct Ahead {
-    /// The highest offset written.
-    highest: i64,
+    /// The highest offset written, with the token its record was read with.
+    highest: KafkaOffset,
+    /// The lowest offset written. Nothing below it is owed a commit.
+    lowest: i64,
     /// The offset last handed out for this partition while a row held it back.
     sent: i64,
 }
@@ -72,24 +74,29 @@ impl WrittenAhead {
             self.hold(off);
         }
         let mut to_commit = Vec::with_capacity(self.partitions.len() + below.len());
-        self.partitions.retain(|(topic, partition), ahead| {
-            let offset_of = |offset| KafkaOffset::new(Arc::clone(topic), *partition, offset);
-            match floor_of(topic, *partition) {
-                Some(lowest) if ahead.highest >= lowest => {
-                    if lowest - 1 > ahead.sent {
-                        ahead.sent = lowest - 1;
-                        to_commit.push(offset_of(ahead.sent));
+        self.partitions.retain(
+            |(topic, partition), ahead| match floor_of(topic, *partition) {
+                Some(floor) if ahead.highest.offset >= floor => {
+                    if floor > ahead.lowest && floor - 1 > ahead.sent {
+                        ahead.sent = floor - 1;
+                        to_commit.push(ahead.highest.at(ahead.sent));
                     }
                     true
                 }
                 _ => {
-                    to_commit.push(offset_of(ahead.highest));
+                    to_commit.push(ahead.highest.clone());
                     false
                 }
-            }
-        });
+            },
+        );
         to_commit.extend(below);
         to_commit
+    }
+
+    /// Take in the offset of a record done with outside a flush, for the next
+    /// [`Self::release`].
+    pub(crate) fn place(&mut self, done: &KafkaOffset) {
+        self.hold(done);
     }
 
     /// Take back a commit that failed, so the next [`Self::release`] sends it
@@ -106,10 +113,14 @@ impl WrittenAhead {
             .partitions
             .entry((Arc::clone(&off.topic), off.partition))
             .or_insert(Ahead {
-                highest: off.offset,
+                highest: off.clone(),
+                lowest: off.offset,
                 sent: -1,
             });
-        ahead.highest = ahead.highest.max(off.offset);
+        if off.offset > ahead.highest.offset {
+            ahead.highest = off.clone();
+        }
+        ahead.lowest = ahead.lowest.min(off.offset);
         ahead
     }
 
@@ -202,6 +213,39 @@ mod tests {
             ahead.owe(&offsets(&[want]));
             ahead.retain_held(|_, _| false);
             assert_eq!(release(&mut ahead, &[], &[]), [] as [i64; 0]);
+        }
+    }
+
+    /// The row held back was the first one read, so nothing below it is owed.
+    #[test]
+    fn a_held_first_row_commits_nothing_below_it() {
+        let mut ahead = WrittenAhead::default();
+        assert_eq!(release(&mut ahead, &[1001], &[1000]), [] as [i64; 0]);
+        assert_eq!(release(&mut ahead, &[1000], &[1003]), [1001]);
+    }
+
+    /// A commit put together from remembered offsets names the lease they were
+    /// read under, as the one `recv` handed out does.
+    #[test]
+    fn every_commit_names_the_lease_its_offsets_were_read_under() {
+        let read = |list: &[i64]| -> Vec<KafkaOffset> {
+            let mut read = offsets(list);
+            for off in &mut read {
+                off.token = Some(off.commit_token());
+            }
+            read
+        };
+        let mut ahead = WrittenAhead::default();
+        for (written, withheld, want) in [
+            (&[1, 2, 6, 7][..], &[0, 5][..], None),
+            (&[0], &[5], Some(4)),
+            (&[5], &[], Some(7)),
+        ] {
+            let commit = ahead.release(read(written), &read(withheld));
+            assert_eq!(commit.iter().map(|off| off.offset).max(), want);
+            for off in &commit {
+                assert_eq!(off.token.as_ref().map(|t| t.offset), Some(off.offset));
+            }
         }
     }
 

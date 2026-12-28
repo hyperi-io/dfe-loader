@@ -9,11 +9,11 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Per-table row buffer manager for `JSONEachRow` inserts.
+//! Per-table row buffer manager.
 //!
 //! Each destination table (db.table) has its own row buffer for schema uniformity.
-//! Rows are accumulated as `Map<String, Value>` and flushed to `ClickHouse` via
-//! `JSONEachRow` format when thresholds are reached.
+//! Rows are accumulated as `Map<String, Value>` and handed over to insert when
+//! thresholds are reached.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,7 +71,19 @@ impl KafkaOffset {
         })
     }
 
-    /// The topic, partition and offset.
+    /// `offset` on this one's partition, read under the same lease.
+    pub(crate) fn at(&self, offset: i64) -> Self {
+        let topic = &self.topic;
+        let token = self.token.as_ref().map(|token| {
+            let read_under = token.assignment();
+            KafkaToken::with_assignment(Arc::clone(topic), self.partition, offset, read_under)
+        });
+        Self {
+            token,
+            ..Self::new(Arc::clone(topic), self.partition, offset)
+        }
+    }
+
     pub(crate) fn place(&self) -> (&str, i32, i64) {
         (&self.topic, self.partition, self.offset)
     }
@@ -239,7 +251,7 @@ struct TableBuffer {
     reserved: Vec<u64>,
     /// Input bytes of the buffered rows, the `flush_bytes` trigger's count
     bytes: u64,
-    /// Memory the rows' values take, a purged row's included until the flush
+    /// Memory the rows' values take
     cost: u64,
     /// Created timestamp
     created_at: Instant,
@@ -344,9 +356,7 @@ impl TableBuffer {
             .zip(&self.raw_payloads)
             .map(|(reserved, raw)| Self::row_bytes(*reserved, raw))
             .sum();
-        if self.rows.is_empty() {
-            self.cost = 0;
-        }
+        self.cost = crate::payload::cost::rows_cost(&self.rows);
     }
 }
 
@@ -1274,6 +1284,26 @@ mod tests {
             kept,
             vec![("t".to_string(), 1, 20), ("u".to_string(), 0, 30)],
             "another partition of the topic, and the same partition of another topic, stay"
+        );
+    }
+
+    #[test]
+    fn a_partial_purge_gives_back_the_cost_of_the_rows_it_took() {
+        let mut m = BufferManager::new(&test_config());
+        let row = |text: &str| json!({ "a": text }).as_object().unwrap().clone();
+        for (partition, text) in [(0, "x".repeat(500)), (1, "kept".to_string())] {
+            let data = row(&text);
+            let cost = crate::payload::cost::row_cost(&data);
+            let offset = Some(KafkaOffset::new("t", partition, 1));
+            m.push_reserved("db.a", data, offset, None, 1, cost);
+        }
+
+        m.purge_partition("t", 0, &mut Purged::default());
+
+        assert_eq!(m.pending_rows(), 1);
+        assert_eq!(
+            m.pending_cost(),
+            crate::payload::cost::row_cost(&row("kept"))
         );
     }
 

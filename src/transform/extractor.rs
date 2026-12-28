@@ -1927,9 +1927,7 @@ mod tests {
 
     #[test]
     fn the_topic_name_fallback_labels_a_record_that_carries_no_source() {
-        // The measured case on dfe-accept: 10 rows in dfe."cisco-ios", _source
-        // NULL on all of them, because a transform's ECS output carries no
-        // _source field of its own.
+        // A transform's ECS output carries no _source field of its own.
         let extractor = default_extractor();
         let raw = br#"{"message": "ecs output, no source key"}"#;
         let schema = make_schema(&["_source"]);
@@ -3211,6 +3209,40 @@ mod tests {
                 let source: Map<String, Value> =
                     serde_json::from_str(&raw).expect("record is an object");
                 assert!(encodes(&source).is_err(), "{raw} encoded without the fix");
+            }
+        }
+    }
+
+    /// A sender's `_tags` object wins over an ECS `tags` array in the same record,
+    /// with a directive on the column and without one.
+    #[test]
+    fn a_tags_object_wins_over_an_ecs_tags_array() {
+        let directed = ColumnMetaCache::new(ColumnDirectivesConfig::default());
+        directed.apply_ddl(
+            "dfe.events",
+            rustc_hash::FxHashMap::from_iter([(
+                "_tags".to_string(),
+                crate::column_meta::parse_directives(
+                    "@source: first(_tags/tags/meta/metadata.tags) - Event metadata tags",
+                ),
+            )]),
+        );
+        let schema = make_schema(&["_tags"]);
+        for (raw, want) in [
+            (
+                r#"{"tags": ["forwarded"], "_tags": {"env": "prod"}}"#,
+                serde_json::json!({"env": "prod"}),
+            ),
+            (
+                r#"{"tags": ["forwarded"]}"#,
+                serde_json::json!(["forwarded"]),
+            ),
+        ] {
+            for col_meta in [&empty_col_meta(), &directed] {
+                let fields = default_extractor()
+                    .extract(raw.as_bytes(), "dfe.events", &schema, col_meta, None)
+                    .fields;
+                assert_eq!(fields.get("_tags"), Some(&want), "{raw}");
             }
         }
     }

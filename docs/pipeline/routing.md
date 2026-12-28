@@ -200,7 +200,7 @@ The database is the org's database when `org_routes` lists the tenant, else `def
 | `routing.default_table` | table used when neither a `table_fields` value nor the topic names one, or the table it names does not exist -- default `main`, so an unrouted message lands in `dfe.main` |
 | `routing.source_to_table` | maps a source value to the table its records land in, `{cisco-ios: network}` say -- default `{}`, so a source lands in the table of the same name |
 | `routing.table_schema_versions` | each deployed table's schema version, keyed by table name, written by dfe-engine -- default absent. It limits [the tables a record may name](#where-a-record-cannot-route) and sets [what a reload reads](#a-routing-edit-applies-without-a-restart) |
-| `routing.topic_suffixes` | suffixes that mark a topic as one source's topic -- default `_land` / `_load`, so `cisco-ios_load` names the source `cisco-ios`. With `kafka.topics` and `kafka.topic_regex` unset, auto-discovery subscribes to the topics ending in one, so an empty list or an empty suffix is rejected |
+| `routing.topic_suffixes` | suffixes that mark a topic as one source's topic -- default `_land` / `_load` so `cisco-ios_load` names the source `cisco-ios`. With `kafka.topics` and `kafka.topic_regex` unset, auto-discovery subscribes to the topics ending in one so an empty list or an empty suffix is rejected |
 | `routing.org_id_field` | field the tenant is read from -- default `_org_id`, the common-header field the first hop stamps |
 | `routing.default_org_id` | tenant for a record that has none -- default `default`, the deployment's default org |
 | `routing.org_routes` | orgs that get a separate database, keyed on the tenant: `[{org_id: acme, database: acme_dfe}]` |
@@ -210,7 +210,7 @@ The database is the org's database when `org_routes` lists the tenant, else `def
 
 `table_fields` is an ordered list. The first field carrying a value wins, and the value is the table name. A null or empty value counts as absent, so `{"_source": ""}` falls through to the next field, then the topic, then `default_table`. It never reaches the DLQ. Dot-notation walks nested objects, so `table_fields = ["event.category"]` reads `category` inside the `event` object.
 
-A record read from a `dlq_load` topic skips `table_fields` and lands in `dlq_load.table`. Any other record that resolves to `dlq_load.table` lands in `default_table` instead. Why is in [configuration](../configuration.md#loading-dead-letters).
+A record read from a `dlq_load` topic skips `table_fields` and lands in `dlq_load.table`. Any other record that resolves to `dlq_load.table` lands in `default_table` instead. The reasons are under [loading dead letters](../configuration.md#loading-dead-letters).
 
 The `_org_id` column takes the record's `org_id_field` value and nothing else: no column directive and no sender field such as `org_id` can set it. An absent, null or empty value lands in `default_org_id`, so every row belongs to an org. The database is `default_db` unless `org_routes` lists that tenant.
 
@@ -235,7 +235,7 @@ On a listed topic:
 - A value inside the list is kept.
 - Nothing is rejected or dead-lettered. The record lands, in the source's configured tenant and table.
 
-Each replacement increments `loader_external_org_id_replaced_total{topic}` or `loader_external_source_replaced_total{topic}`, so a pipeline that keeps sending the wrong value shows up as a rate. A record on a topic not listed keeps the `_org_id` and `_source` it arrived with.
+Each replacement increments `loader_external_org_id_replaced_total{topic}` or `loader_external_source_replaced_total{topic}` so a pipeline that keeps sending the wrong value shows up as a rate. A record on a topic not listed keeps the `_org_id` and `_source` it arrived with.
 
 A dead letter read back from a `dlq_load` topic is held to the policy of the topic its record came from, whichever DFE app wrote it, and a replacement counts under that topic. Only `org_id_field` and `_source` are replaced there, since its other fields belong to the app that wrote it.
 
@@ -270,13 +270,13 @@ routing:
 
 The loader watches its config file (`hot_reload.enabled`, on unless set false). On a change it rebuilds the router, the header extractor and the default table from the edited `routing` and `metadata`.
 
-Startup pre-warms the schemas of the default table and every `source_to_table` target. A reload pre-warms each one it holds no fresh schema for, and reads again one that was held absent. An absent table the routing doesn't name waits for the recheck described below. A source table the pre-warm finds absent isn't recorded absent, because the engine writes a source's routing and creates its table together. An absent default table is reported at once.
+Startup pre-warms the schemas of the default table and every `source_to_table` target. A reload pre-warms each one it holds no fresh schema for and reads again one that was held absent. An absent table the routing doesn't name waits for the recheck described below. A source table the pre-warm finds absent isn't recorded absent, because the engine writes a source's routing and creates its table together. An absent default table is reported at once.
 
-With `table_schema_versions` present, the start also reads every listed table's columns in `default_db`, and a reload reads those with a version that moved or no fresh schema held. That is one query on `system.columns` and one on `system.tables`. The loader waits up to 5 s for the answer, then receives without it, and a table it couldn't read is read when a record first names it.
+With `table_schema_versions` present, the start also reads the columns of every table the config names (`source_to_table` targets included) in `default_db`. A reload reads those with a version that moved or no fresh schema held. That is one query on `system.columns` and one on `system.tables`. The loader waits up to 5 s for the answer, then receives without it. The pre-warm goes on trying the default table and the `source_to_table` targets it missed and any other table is read when a record first names it.
 
-After a version moves, the insert encoder reads the table again in every database. The columns a record fills are the ones read in `default_db`. In an org's own database, or when that read fails, the older columns stay until their cache entry expires (`schema.cache_ttl_secs`).
+A version that moves drops the table's cached columns in every database. The reload reads them again in `default_db`. In an org's own database, or when that read fails, the next record waits as its table is read.
 
-Rows in the buffers keep the table they were routed to, and no offset is committed for them until they land. `routing.dlq` is the exception: the DLQ is opened at startup, so a change there logs a restart warning. The deployment contract lists `routing` and `metadata.table_capture_modes` in `hot_paths`, so on Kubernetes an edit to either reaches the running pods without rolling them.
+Rows in the buffers keep the table they were routed to. `routing.dlq` is the exception: the DLQ is opened at startup so a change there logs a restart warning. The deployment contract lists `routing` and `metadata.table_capture_modes` in `hot_paths` so on Kubernetes an edit to either reaches the running pods without rolling them.
 
 ## The topic names the source when the record does not
 
@@ -300,13 +300,13 @@ minute per topic.
 
 ## Where a record cannot route
 
-A record names its table, so in a config with `routing.table_schema_versions` the loader routes only to a table a deployed source owns: a `source_to_table` or `table_schema_versions` table, or `default_table`. A record naming any other table, the engine's own `repository` say, lands in `default_table`, counted in `dfe_loader_unknown_table_fallback_total{table="unlisted"}` with a warning naming the topic once a minute. A dead letter still lands in its pinned `dlq_load.table`. A loader configured with no `table_schema_versions` routes any name of up to 128 bytes that starts with a letter or `_` and holds only letters, digits, `_` and `-`. Any other value lands in `default_table`.
+A record names its table so in a config with `routing.table_schema_versions` the loader routes only to a table a deployed source owns: a `source_to_table` or `table_schema_versions` table, or `default_table`. A record naming any other table, the engine's own `repository` say, lands in `default_table`, counted in `dfe_loader_unknown_table_fallback_total{table="unlisted"}` with a warning naming the topic once a minute. A dead letter still lands in its pinned `dlq_load.table`. A loader configured with no `table_schema_versions` routes any name of up to 128 bytes that starts with a letter or `_` and holds only letters, digits, `_` and `-`. Any other value lands in `default_table`.
 
 A record routed to a table ClickHouse confirms does not exist lands in `default_table` instead, counted in `dfe_loader_unknown_table_fallback_total{table}`. The answer is held, then the table is resolved again, so a table created later starts receiving its data without a pod restart: after 60 seconds, or for a `source_to_table` target the routing names, after 1 second doubling up to 30. The warning names the move into absence and not the state, so a dead source name is announced once rather than once a minute for the life of the deployment.
 
 ## Records that wait for a table
 
-Three kinds of record wait in the pending-schema buffer, and the loader reads their tables again about every 2 s:
+Three kinds of record wait in the pending-schema buffer and the loader reads their tables again about every 2 s:
 
 - those for a table with columns not read yet
 - those for a default table that doesn't exist, since nothing falls back from it
@@ -316,14 +316,16 @@ What happens to a record that waits too long depends on who else holds a copy:
 
 | Source | At `schema.pending_max_age_secs` | The age counts |
 | --- | --- | --- |
-| Kafka | it goes to the DLQ | while ClickHouse answers |
+| Kafka | it goes to the DLQ | while ClickHouse answers, from 0 again after a failed read |
 | gRPC (default) | its sender is told to retry, or sooner at `grpc.max_hold_ms` | from arrival, an outage included |
-| gRPC, `grpc.acknowledgements.enabled: false` | it goes to the DLQ | while ClickHouse answers |
+| gRPC, `grpc.acknowledgements.enabled: false` | it goes to the DLQ | while ClickHouse answers, from 0 again after a failed read |
 
-With acknowledgements off on either source and no working DLQ, the record keeps waiting.
+With no working DLQ the record keeps waiting where acknowledgements are off. On Kafka with them on it is dropped and counted in `dfe_loader_rows_lost_total`.
 
-A full buffer (`schema.pending_max_per_table` for one table, `schema.pending_max_total` for all) holds intake until it has room. Kafka pauses its partitions and goes on polling, so it stays in its group. gRPC senders are told to retry. With `self_regulation.enabled` off and Kafka acknowledgements on, Kafka dead-letters the excess instead.
+A full buffer (`schema.pending_max_per_table` for one table, `schema.pending_max_total` for all) holds intake until it has room. Kafka pauses its partitions and goes on polling so it stays in its group.
 
-A stop leaves the waiting records' Kafka offsets uncommitted, so the next start reads them again. With `kafka.acknowledgements.enabled: false` they were committed at receipt, so a stop dead-letters the records.
+A gRPC sender isn't told the buffer is full. Its Push queues and is answered `UNAVAILABLE` at `grpc.max_hold_ms`, or `RESOURCE_EXHAUSTED` once `grpc.recv_buffer_size` messages are queued. With `grpc.acknowledgements.enabled: false` the queued messages were already answered OK so a crash loses them.
+
+A stop leaves the waiting records' Kafka offsets uncommitted so the next start reads them again. With `kafka.acknowledgements.enabled: false` they were committed at receipt so a stop sends the records to the DLQ and one the DLQ doesn't take is lost.
 
 Records from a `dlq_load` topic wait for `dlq_load.table` under [rules of their own](../configuration.md#loading-dead-letters).

@@ -90,7 +90,7 @@ Key observations:
 **Rejection reasons:**
 
 1. A mandatory clone. simd-json needs `&mut [u8]` (in-place string
-   unescaping), and the DFE pipeline holds payloads as reference-counted `Bytes` for the
+   unescaping) and the DFE pipeline holds payloads as reference-counted `Bytes` for the
    `_json` splice, so every parse would need `raw.to_vec()`, a full memcpy per
    message.
 2. A net gain below the bar. Against `sonic_dom` (single full parse,
@@ -112,12 +112,12 @@ hot path is built the way it is.
 
 Each destination `db.table` has a separate row buffer. An INSERT goes to one table, so a batch holds one table's rows. High-volume tables flush more often, and low-volume tables wait for the age trigger. A table's failed batch holds back the commit of only the partitions its rows came from. Each row is a `Map<String, Value>`, so the buffer layer needs no fixed schema, and rows accumulate only until a flush threshold (rows, bytes or age).
 
-The payload is never inserted into the promoted `Map`. Where capture stores it and no directive fills `_json`, its bytes are copied once into a reference-counted `Bytes` and spliced as `_json` at serialise time, never re-serialised. That is why the extractor promotes only the schema's columns instead of flattening the whole payload.
+Under the `full` and `json_only` capture modes the payload stays out of the promoted `Map`. Where no directive fills `_json`, its bytes are copied once into a reference-counted `Bytes` and spliced as `_json` at serialise time, never re-serialised. `raw_only` writes the payload into the `Map` as the `_raw` string and the `legacy_flatten` path writes `_json` there. That is why the extractor promotes only the schema's columns instead of flattening the whole payload.
 
-A payload must open a JSON object or array (`{` or `[` after any leading whitespace). Anything else, MessagePack included, is dead-lettered as not JSON before a parser reads it.
+A payload must open a JSON object or array (`{` or `[` after any leading whitespace). Anything else, MessagePack included, is dead-lettered as not JSON before a parser reads it. DFE/XDR 2.0 and 2.1 accepted MessagePack and DFE 2.2 removed it.
 
 With RowBinary the server takes the bytes as typed, so the encoder in `dfe-clickhouse`'s `dynamic` module converts each value to its column's type itself: an epoch read by magnitude at the column's precision, zoned text to UTC, hyphen-less UUID hex, an integer IPv4, the geo forms and a single value bound for an `Array`. A value it cannot convert fails that row, which salvage dead-letters.
 
 ## The first instruction counts
 
-The x86_64 rows in [performance.md](../performance.md) are provisional. They stay out of the TSV because no row file was recorded and no build floor was measured.
+The x86_64 rows in [performance.md](../performance.md) are provisional. They stay out of [performance.tsv](../performance.tsv) because the runs wrote no `BENCH_ROWS_FILE` and measured no build floor, the least difference two builds of one revision show.

@@ -1163,9 +1163,9 @@ dependencies = [
 
 [[package]]
 name = "dfe-clickhouse"
-version = "0.1.13"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11cc884d483547e2c20bde2f10e061720ff6442b2e1e706e6fb2acc9f6f340c0"
+checksum = "4304303006d65f8f974ac76893db00bdf644bb0cc8f17d979aacd1b1d6436abb"
 dependencies = [
  "backon",
  "bytes",

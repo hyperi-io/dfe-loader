@@ -10,7 +10,7 @@
 
 # Enrichment
 
-Status: each provider is off by default and turned on by its setting, `geoip.enabled`, `enrichment.reputation.enabled` or `enrichment.risk_scoring.enabled`. Reputation reads operator blocklists alone, so of its flags only `rep_is_malicious` is ever true ([#342](https://github.com/hyperi-io/dfe-loader/issues/342)).
+Status: each provider is off by default and turned on by its setting, `geoip.enabled`, `enrichment.reputation.enabled` or `enrichment.risk_scoring.enabled`. Reputation reads operator blocklists alone so of its flags it only ever sets `rep_is_malicious` true ([#342](https://github.com/hyperi-io/dfe-loader/issues/342)).
 
 Enrichment adds columns to a row from the first IP field it has (`enrichment.ip_fields`, default `src_ip`, `client_ip`, `ip`, `source_ip`): GeoIP columns `geo_*`, reputation columns `rep_*` and a risk score in `risk_*`. They are written as flat columns on the promoted row, never folded into `_json`, so the payload stays as it arrived and the enrichment is queryable.
 
@@ -110,7 +110,7 @@ flowchart LR
 | Reputation | `enrichment.reputation` | `rep_*` flags from the files `blocklist_files` names |
 | Risk scoring | `enrichment.risk_scoring` | weighted composite score from geo + reputation, with a selectable country-risk preset |
 
-A blocklist holds one IP or CIDR a line. Text after `;` or `#` is ignored, so a Spamhaus DROP file loads as downloaded. The loader downloads no threat feed. No list feeds the other flags (VPN, Tor, proxy and botnet among them), so they are `false` for every address looked up, which doesn't mean it is clean. A value the record sent is kept. A table with no `rep_*` column gets a warning when its schema is first read, and no verdict is stored.
+A blocklist holds one IP or CIDR a line. Text after `;` or `#` is ignored so a Spamhaus DROP file loads as downloaded. The loader downloads no threat feed. No list feeds the other flags (VPN, Tor, proxy and botnet among them). They are `false` for every address looked up and that doesn't mean the address is clean. A value the record sent is kept. With reputation on, a table with no `rep_*` column gets a warning when its schema is first read and no verdict is stored.
 
 Risk scoring runs only when GeoIP or reputation returned a result for the row, so enabling it alone writes nothing.
 

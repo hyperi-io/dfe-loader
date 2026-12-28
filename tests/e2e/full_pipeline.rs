@@ -41,8 +41,8 @@ async fn test_full_pipeline_e2e() {
         "CREATE TABLE {table_name}{oc} (
             id UInt64,
             action String,
-            user_id UInt64,
-            user_name String,
+            `user.id` UInt64,
+            `user.name` String,
             value Float64,
             category String
         ) ENGINE = MergeTree() ORDER BY tuple()"
@@ -129,20 +129,24 @@ async fn test_full_pipeline_e2e() {
 
     assert_eq!(buffer_manager.pending_rows(), 3);
 
-    // Insert using JSONEachRow via ClickHouseQueryClient
-    let rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![
-        json!({"id": 1, "action": "login", "user_id": 100, "user_name": "alice", "value": 1.5, "category": &table_name}).as_object().unwrap().clone(),
-        json!({"id": 2, "action": "purchase", "user_id": 200, "user_name": "bob", "value": 25.99, "category": &table_name}).as_object().unwrap().clone(),
-        json!({"id": 3, "action": "logout", "user_id": 100, "user_name": "alice", "value": 0.0, "category": &table_name}).as_object().unwrap().clone(),
-    ];
-
-    let result = client.insert_json_rows(&table_name, &rows).await;
-    assert!(result.is_ok(), "Insert failed: {:?}", result.err());
-
-    eprintln!(
-        "✓ Full E2E pipeline test completed: {} rows inserted",
-        rows.len()
-    );
+    let batches = buffer_manager.flush_all();
+    assert_eq!(batches.len(), 1);
+    client
+        .insert_json_rows(&table_name, &batches[0].rows)
+        .await
+        .expect("insert the flushed rows");
+    for (id, action, user_id, user, value) in [
+        (1, "login", 100, "alice", "1.5"),
+        (2, "purchase", 200, "bob", "25.99"),
+        (3, "logout", 100, "alice", "0"),
+    ] {
+        let row = format!(
+            "id = {id} AND action = '{action}' AND value = {value} \
+             AND user.id = {user_id} AND user.name = '{user}'"
+        );
+        let landed = client.query_count(&table_name, Some(&row)).await;
+        assert_eq!(landed.expect("count"), 1, "{row}");
+    }
 
     drop_http_test_table(&client, &table_name).await;
 }
@@ -234,41 +238,19 @@ async fn test_pipeline_multi_table_routing() {
     assert_eq!(stats.table_count, 2);
     assert_eq!(stats.pending_rows, 4);
 
-    eprintln!(
-        "✓ Multi-table routing: {} tables, {} rows",
-        stats.table_count, stats.pending_rows
-    );
-
-    // Insert to both tables via JSONEachRow
-    let auth_rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![
-        json!({"id": 1, "event": "login", "value": 1.0})
-            .as_object()
-            .unwrap()
-            .clone(),
-        json!({"id": 3, "event": "logout", "value": 3.0})
-            .as_object()
-            .unwrap()
-            .clone(),
-    ];
-
-    let result = client.insert_json_rows(&table1, &auth_rows).await;
-    assert!(result.is_ok(), "Insert to table1 failed");
-
-    let api_rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![
-        json!({"id": 2, "event": "request", "value": 2.0})
-            .as_object()
-            .unwrap()
-            .clone(),
-        json!({"id": 4, "event": "response", "value": 4.0})
-            .as_object()
-            .unwrap()
-            .clone(),
-    ];
-
-    let result = client.insert_json_rows(&table2, &api_rows).await;
-    assert!(result.is_ok(), "Insert to table2 failed");
-
-    eprintln!("✓ Multi-table insert completed: 2 rows each");
+    for batch in buffer_manager.flush_all() {
+        client
+            .insert_json_rows(&batch.table, &batch.rows)
+            .await
+            .expect("insert the flushed rows");
+    }
+    for (table, ids) in [(&table1, [1, 3]), (&table2, [2, 4])] {
+        let named = format!("id = {} OR id = {}", ids[0], ids[1]);
+        for rows in [None, Some(named.as_str())] {
+            let landed = client.query_count(table, rows).await;
+            assert_eq!(landed.expect("count"), 2, "{table} {rows:?}");
+        }
+    }
 
     drop_http_test_table(&client, &table1).await;
     drop_http_test_table(&client, &table2).await;
@@ -284,10 +266,10 @@ async fn test_pipeline_with_flattening() {
     let ddl = format!(
         "CREATE TABLE {table_name}{oc} (
             id UInt64,
-            user_id UInt64,
-            user_email String,
-            metadata_source String,
-            metadata_version String
+            `user.id` UInt64,
+            `user.email` String,
+            `metadata.source` String,
+            `metadata.version` String
         ) ENGINE = MergeTree() ORDER BY tuple()"
     );
     client.execute(&ddl).await.expect("Failed to create table");
@@ -314,7 +296,7 @@ async fn test_pipeline_with_flattening() {
         "id": 42,
         "user": {
             "id": 1001,
-            "email": "test@example.com"
+            "email": "test.example.com"
         },
         "metadata": {
             "source": "integration_test",
@@ -326,36 +308,14 @@ async fn test_pipeline_with_flattening() {
     assert!(result.is_ok());
     let output = result.unwrap();
 
-    let data = &output.data;
-    assert!(
-        data.contains_key("user_id") || data.contains_key("user.id"),
-        "Flattening should create user_id field"
-    );
-    assert!(
-        data.contains_key("user_email") || data.contains_key("user.email"),
-        "Flattening should create user_email field"
-    );
-
-    eprintln!("✓ Flattening test: {:?}", data.keys().collect::<Vec<_>>());
-
-    // Insert flattened data via JSONEachRow
-    let rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![
-        json!({
-            "id": 42,
-            "user_id": 1001,
-            "user_email": "test@example.com",
-            "metadata_source": "integration_test",
-            "metadata_version": "1.0.0"
-        })
-        .as_object()
-        .unwrap()
-        .clone(),
-    ];
-
-    let result = client.insert_json_rows(&table_name, &rows).await;
-    assert!(result.is_ok());
-
-    eprintln!("✓ Flattened data inserted successfully");
+    client
+        .insert_json_rows(&table_name, &[output.data])
+        .await
+        .expect("insert the flattened row");
+    let row = "id = 42 AND user.id = 1001 AND user.email = 'test.example.com' \
+               AND metadata.source = 'integration_test' AND metadata.version = '1.0.0'";
+    let landed = client.query_count(&table_name, Some(row)).await;
+    assert_eq!(landed.expect("count"), 1);
 
     drop_http_test_table(&client, &table_name).await;
 }
@@ -406,32 +366,4 @@ async fn test_pipeline_metrics() {
     // Reaching here means metrics recording did not panic
 
     eprintln!("✓ Metrics tracking test passed");
-}
-
-#[tokio::test]
-async fn test_pipeline_dlq_routing() {
-    let routing_config = RoutingConfig {
-        table_fields: vec!["category".to_string()],
-        default_db: String::new(),
-        default_table: String::new(),
-        source_to_table: Default::default(),
-        org_routes: vec![],
-        topic_suffixes: vec!["_land".to_string(), "_load".to_string()],
-        dlq: DlqConfig::default(),
-        ..RoutingConfig::default()
-    };
-
-    let router = Router::new(&routing_config);
-
-    let msg = json!({"id": 1, "data": "test"});
-    let result = router.route_value_on_topic(&msg, "").0;
-
-    match result {
-        RouteResult::Dlq(reason) => {
-            eprintln!("✓ DLQ routing triggered: {reason}");
-        }
-        RouteResult::Table(t) => {
-            eprintln!("Routed to: {t} (may be empty/invalid)");
-        }
-    }
 }

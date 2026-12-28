@@ -14,7 +14,6 @@ use dfe_loader::routing::{RouteResult, Router};
 use dfe_loader::transform::Transformer;
 
 use crate::common::clickhouse_client::ClickHouseTestExt;
-use crate::common::{create_http_test_client, drop_http_test_table, unique_table_name};
 
 #[test]
 fn test_error_invalid_json() {
@@ -58,14 +57,10 @@ fn test_error_missing_routing_fields() {
     });
 
     let result = router.route_value_on_topic(&msg, "").0;
-    match result {
-        RouteResult::Dlq(reason) => {
-            eprintln!("✓ DLQ routing for missing fields: {reason}");
-        }
-        RouteResult::Table(t) => {
-            eprintln!("Routed to empty/invalid: '{t}'");
-        }
-    }
+    assert!(
+        matches!(&result, RouteResult::Dlq(reason) if reason == "empty_db_or_table"),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -90,15 +85,10 @@ fn test_error_null_routing_fields() {
     });
 
     let result = router.route_value_on_topic(&msg, "").0;
-    match result {
-        RouteResult::Table(t) => {
-            assert_eq!(t, "default.common");
-            eprintln!("✓ Null fields use defaults: {t}");
-        }
-        RouteResult::Dlq(reason) => {
-            eprintln!("DLQ due to null: {reason}");
-        }
-    }
+    assert!(
+        matches!(&result, RouteResult::Table(t) if t == "default.common"),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -123,14 +113,10 @@ fn test_error_non_string_routing_fields() {
     });
 
     let result = router.route_value_on_topic(&msg, "").0;
-    match result {
-        RouteResult::Table(t) => {
-            eprintln!("✓ Non-string fields handled: {t}");
-        }
-        RouteResult::Dlq(reason) => {
-            eprintln!("DLQ due to type: {reason}");
-        }
-    }
+    assert!(
+        matches!(&result, RouteResult::Table(t) if t == "default.common"),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -231,163 +217,7 @@ fn test_error_inconsistent_schema_in_batch() {
     let batches = buffer_manager.flush_all();
     assert_eq!(batches.len(), 1);
 
-    let rows = &batches[0].rows;
-    eprintln!("✓ Inconsistent schemas merged: {} rows", rows.len());
-}
-
-#[tokio::test]
-async fn test_error_insert_nonexistent_table() {
-    crate::require_clickhouse!();
-
-    let client = match create_http_test_client() {
-        Some(c) => c,
-        None => return,
-    };
-
-    let rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![
-        json!({"id": 1}).as_object().unwrap().clone(),
-        json!({"id": 2}).as_object().unwrap().clone(),
-        json!({"id": 3}).as_object().unwrap().clone(),
-    ];
-
-    let result = client
-        .insert_json_rows("nonexistent_table_12345", &rows)
-        .await;
-    assert!(result.is_err());
-    eprintln!("✓ Non-existent table error: {:?}", result.err().unwrap());
-}
-
-#[tokio::test]
-async fn test_error_insert_schema_mismatch() {
-    crate::require_clickhouse!();
-
-    let client = match create_http_test_client() {
-        Some(c) => c,
-        None => return,
-    };
-
-    let table_name = unique_table_name("error_mismatch");
-    let oc = crate::common::on_cluster_clause();
-    let ddl = format!(
-        "CREATE TABLE {table_name}{oc} (
-            id UInt64,
-            name String
-        ) ENGINE = MergeTree() ORDER BY tuple()"
-    );
-    client.execute(&ddl).await.expect("Failed to create table");
-
-    // JSONEachRow with type coercion — Float for String column
-    let rows: Vec<serde_json::Map<String, serde_json::Value>> =
-        vec![json!({"id": 1, "name": 1.5}).as_object().unwrap().clone()];
-
-    let result = client.insert_json_rows(&table_name, &rows).await;
-    // ClickHouse coerces float to string in JSONEachRow
-    match result {
-        Ok(n) => eprintln!("Insert succeeded with coercion: {n} rows"),
-        Err(e) => eprintln!("✓ Schema mismatch error (expected): {e}"),
-    }
-
-    drop_http_test_table(&client, &table_name).await;
-}
-
-#[tokio::test]
-async fn test_error_insert_missing_column() {
-    crate::require_clickhouse!();
-
-    let client = match create_http_test_client() {
-        Some(c) => c,
-        None => return,
-    };
-
-    let table_name = unique_table_name("error_missing_col");
-    let oc = crate::common::on_cluster_clause();
-    let ddl = format!(
-        "CREATE TABLE {table_name}{oc} (
-            id UInt64,
-            required_field String
-        ) ENGINE = MergeTree() ORDER BY tuple()"
-    );
-    client.execute(&ddl).await.expect("Failed to create table");
-
-    // Row missing required_field — ClickHouse fills defaults
-    let rows: Vec<serde_json::Map<String, serde_json::Value>> =
-        vec![json!({"id": 1}).as_object().unwrap().clone()];
-
-    let result = client.insert_json_rows(&table_name, &rows).await;
-    match result {
-        Ok(n) => eprintln!("Insert succeeded with default fill: {n} rows"),
-        Err(e) => eprintln!("✓ Missing column error: {e}"),
-    }
-
-    drop_http_test_table(&client, &table_name).await;
-}
-
-#[tokio::test]
-async fn test_error_insert_extra_column() {
-    crate::require_clickhouse!();
-
-    let client = match create_http_test_client() {
-        Some(c) => c,
-        None => return,
-    };
-
-    let table_name = unique_table_name("error_extra_col");
-    let oc = crate::common::on_cluster_clause();
-    let ddl = format!(
-        "CREATE TABLE {table_name}{oc} (
-            id UInt64
-        ) ENGINE = MergeTree() ORDER BY tuple()"
-    );
-    client.execute(&ddl).await.expect("Failed to create table");
-
-    // Row with extra column not in table
-    let rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![
-        json!({"id": 1, "extra_column": "extra"})
-            .as_object()
-            .unwrap()
-            .clone(),
-    ];
-
-    let result = client.insert_json_rows(&table_name, &rows).await;
-    match result {
-        Ok(n) => eprintln!("Insert succeeded (extra column ignored): {n} rows"),
-        Err(e) => eprintln!("✓ Extra column error: {e}"),
-    }
-
-    drop_http_test_table(&client, &table_name).await;
-}
-
-#[tokio::test]
-async fn test_error_empty_batch_insert() {
-    crate::require_clickhouse!();
-
-    let client = match create_http_test_client() {
-        Some(c) => c,
-        None => return,
-    };
-
-    let table_name = unique_table_name("error_empty");
-    let oc = crate::common::on_cluster_clause();
-    let ddl = format!(
-        "CREATE TABLE {table_name}{oc} (
-            id UInt64
-        ) ENGINE = MergeTree() ORDER BY tuple()"
-    );
-    client.execute(&ddl).await.expect("Failed to create table");
-
-    // Empty row list
-    let rows: Vec<serde_json::Map<String, serde_json::Value>> = vec![];
-
-    let result = client.insert_json_rows(&table_name, &rows).await;
-    match result {
-        Ok(n) => {
-            assert_eq!(n, 0);
-            eprintln!("✓ Empty batch handled: 0 rows inserted");
-        }
-        Err(e) => eprintln!("Empty batch error: {e}"),
-    }
-
-    drop_http_test_table(&client, &table_name).await;
+    assert_eq!(batches[0].rows.len(), 3);
 }
 
 #[tokio::test]

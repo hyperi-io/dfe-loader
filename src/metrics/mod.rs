@@ -44,6 +44,7 @@ pub mod names {
     pub const PENDING_SCHEMA_OVERFLOW_TOTAL: &str = name!("pending_schema_overflow_total");
     pub const PENDING_SCHEMA_EXPIRED_TOTAL: &str = name!("pending_schema_expired_total");
     pub const PENDING_SCHEMA_MESSAGES: &str = name!("pending_schema_messages");
+    pub const KAFKA_FETCH_MAX_BYTES: &str = name!("kafka_fetch_max_bytes");
     pub const ROWS_LOST_TOTAL: &str = name!("rows_lost_total");
     pub const SCHEMA_PREWARM_RETRIES_TOTAL: &str = name!("schema_prewarm_retries_total");
     pub const SCHEMA_PREWARM_FAILED_TABLES: &str = name!("schema_prewarm_failed_tables");
@@ -252,6 +253,11 @@ impl Metrics {
             "External-topic records an autoparse format took and loaded as its fields, by format",
             &["format"],
             "transform",
+        );
+
+        let _ = manager.gauge(
+            names::KAFKA_FETCH_MAX_BYTES,
+            "The most bytes one Kafka fetch asks for, smaller after a run that did not stop cleanly",
         );
 
         Self {
@@ -563,9 +569,8 @@ impl Metrics {
             .validation_failure(ValidationFailureReason::OutOfRange);
     }
 
-    /// Record `rows` DLQ'd because ClickHouse rejected them deterministically and
-    /// retrying them would hold the partition forever. `code` is the server's, or
-    /// `none` where the loader could not encode the row.
+    /// Record `rows` DLQ'd because ClickHouse rejected them for good. `code` is
+    /// the server's, or `none` where the loader could not encode the row.
     pub fn record_permanent_rejects(&self, table: &str, code: &str, rows: u64) {
         metrics::counter!(
             names::PERMANENT_REJECT_TOTAL,

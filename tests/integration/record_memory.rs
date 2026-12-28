@@ -31,9 +31,10 @@ use super::grpc_outage::{
 use super::kafka_offset_floor::{
     kafka_bootstrap, kafka_loader, members, produce, start_loader, wait_committed,
 };
+use super::kafka_tls_startup::LoaderProcess;
 use super::kafka_transport_e2e::ensure_topic;
 use crate::common::clickhouse_client::ClickHouseTestExt;
-use crate::common::containers::TestInfrastructure;
+use crate::common::containers::{TestInfrastructure, clickhouse_password};
 use crate::common::unique_table_name;
 use crate::test_name;
 
@@ -129,6 +130,16 @@ impl Pod {
         config.buffer.flush_rows = 20_000;
     }
 
+    /// Write `config` for the loader's own binary, which takes the `ClickHouse`
+    /// password from `LOADER_PASSWORD`.
+    fn write(&self, config: &Config) -> std::path::PathBuf {
+        let mut config = serde_json::to_value(config).expect("config");
+        config["clickhouse"]["password"] = "env:LOADER_PASSWORD".into();
+        let file = self.dlq_dir.path().join("loader.yaml");
+        std::fs::write(&file, config.to_string()).expect("write the config");
+        file
+    }
+
     /// How many rows landed for each of the first `ids` ids.
     async fn landed_by_id(&self, ids: u64) -> Vec<usize> {
         let direct = query_client(&self.clickhouse);
@@ -195,8 +206,8 @@ async fn a_message_at_the_record_cap_lands_inside_the_pods_memory() {
     assert_peak_memory(test_name!(), &resources);
 }
 
-/// Two records that would each take the pod's memory are dead-lettered with a
-/// reason and committed past, and the record behind them lands.
+/// Two records past their memory bound are dead-lettered with a reason and
+/// committed past, and the record behind them lands.
 #[tokio::test(flavor = "multi_thread")]
 async fn records_past_their_memory_bound_are_dead_lettered_and_committed() {
     let pod = Pod::new(test_name!()).await;
@@ -274,8 +285,8 @@ async fn records_received_together_are_each_placed_once_inside_the_pods_memory()
     assert_eq!(committed, Some(last + 1));
 }
 
-/// `ClickHouse` goes away between the inserts of records received together.
-/// The commit stays below the first not stored, memory stays inside the pod's
+/// `ClickHouse` goes away before the inserts of records received together. The
+/// commit stays below the first not stored, memory stays inside the pod's
 /// limit, and every record lands once `ClickHouse` is back, in the same loader
 /// or in the one that replaces it.
 #[test_case::test_case(false ; "the same loader")]
@@ -285,18 +296,17 @@ async fn records_received_together_all_land_after_an_insert_fails(restart: bool)
     const IDS: u64 = 6;
     let test = format!("insert_fails_{restart}");
     let pod = Pod::new(&test).await;
-    let mut last = 0;
-    for id in 0..IDS {
-        last = pod.send(&keyed(id, "labels", 300_000)).await;
-    }
+    let mut last = pod.send(&keyed(0, "labels", 300_000)).await;
     let proxy = OutageProxy::start(pod.clickhouse.clone()).await;
 
     let mut loader = pod.start_through(proxy.address());
     pod.landed(1).await;
     proxy.down();
+    for id in 1..IDS {
+        last = pod.send(&keyed(id, "labels", 300_000)).await;
+    }
     tokio::time::sleep(Duration::from_secs(5)).await;
     let stored = pod.landed_by_id(IDS).await;
-    let first_missing = stored.iter().position(|rows| *rows == 0);
     let committed = wait_committed(&pod.bootstrap, &pod.group, &pod.topic, 1).await;
     if restart {
         loader.0.cancel();
@@ -312,11 +322,10 @@ async fn records_received_together_all_land_after_an_insert_fails(restart: bool)
     pod.stop(loader).await;
 
     assert_peak_memory(&test, &resources);
-    let first_missing = first_missing.expect("the outage began after the last insert");
-    assert!(first_missing > 0, "no record landed before the outage");
+    assert_eq!(stored, [1, 0, 0, 0, 0, 0], "the outage began late");
     assert!(
-        committed <= Some(first_missing as i64),
-        "committed {committed:?} past the first record not stored, {first_missing}"
+        committed <= Some(1),
+        "committed {committed:?} past the first record not stored"
     );
     assert!(by_id.iter().all(|rows| *rows > 0), "{by_id:?}");
     assert_eq!(settled, Some(last + 1));
@@ -477,6 +486,72 @@ async fn a_hung_clickhouse_keeps_the_consumer_in_its_group() {
         "{first:?} became {seen:?}"
     );
     assert!(landed > 9_001, "{landed} landed once it answered");
+}
+
+/// The loader's own binary stops on SIGTERM. A drain that finishes lets the
+/// next run fetch as usual, and one its deadline cuts short does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_drain_that_finishes_counts_as_a_clean_stop() {
+    const MARKER: &str = ".kafka-consumer-running";
+    let pod = Pod::new(test_name!()).await;
+    let (address, hang) = hanging_proxy(pod.clickhouse.clone()).await;
+    let file = pod.write(&pod.config(address));
+    let marker = pod.dlq_dir.path().join(MARKER);
+
+    let mut runs = Vec::new();
+    for (run, cut_short) in [false, true, false].into_iter().enumerate() {
+        let log_path = pod.dlq_dir.path().join(format!("{run}.log"));
+        let log = std::fs::File::create(&log_path).expect("loader log");
+        let mut loader = LoaderProcess(
+            std::process::Command::new(env!("CARGO_BIN_EXE_dfe-loader"))
+                .arg("--config")
+                .arg(&file)
+                .args(["--metrics-addr", "127.0.0.1:0"])
+                .current_dir(pod.dlq_dir.path())
+                .env("LOADER_PASSWORD", clickhouse_password())
+                .env("OPENSSL_CONF", pod.dlq_dir.path().join("openssl.cnf"))
+                .env("DFE_LOADER_VERSION_CHECK__ENABLED", "false")
+                .env("PRESTOP_DELAY_SECS", "0")
+                .env(
+                    "DFE_LOADER_SHUTDOWN__DRAIN_DEADLINE_SECS",
+                    if cut_short { "2" } else { "60" },
+                )
+                .stdout(log.try_clone().expect("log handle"))
+                .stderr(log)
+                .spawn()
+                .expect("start the loader binary"),
+        );
+        pod.send(r#"{"f0":1}"#).await;
+        pod.landed(run + 1).await;
+        let marked = marker.exists();
+        if cut_short {
+            hang.send_replace(true);
+            pod.send(r#"{"f0":2}"#).await;
+            // Past the flush age, so its insert is under way.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let exit = loader.terminate(Duration::from_secs(90)).await;
+        hang.send_replace(false);
+
+        let log = std::fs::read_to_string(&log_path).expect("loader log");
+        eprintln!("{log}");
+        runs.push((
+            log.contains("The last run did not stop cleanly"),
+            marked,
+            exit.is_some_and(|status| status.success()),
+            marker.exists(),
+        ));
+    }
+    let refused = dead_letters(pod.dlq_dir.path());
+
+    // Fetches less, marked while it runs, exits with 0, marked once stopped.
+    let want = [
+        (false, true, true, false),
+        (false, true, true, true),
+        (true, true, true, false),
+    ];
+    assert_eq!(runs, want);
+    assert!(refused.is_empty(), "{refused:?}");
 }
 
 /// Senders pushing more at once than `ClickHouse` stores inside one hold are

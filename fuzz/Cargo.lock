@@ -992,9 +992,9 @@ dependencies = [
 
 [[package]]
 name = "dfe-clickhouse"
-version = "0.1.13"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11cc884d483547e2c20bde2f10e061720ff6442b2e1e706e6fb2acc9f6f340c0"
+checksum = "4304303006d65f8f974ac76893db00bdf644bb0cc8f17d979aacd1b1d6436abb"
 dependencies = [
  "backon",
  "bytes",
@@ -4051,9 +4051,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "scalo"
-version = "2.14.84"
+version = "2.14.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "515a7762ce4c88a407fc1b4a6787675c84b74a52f89d5a3b5e4bc22e6638a684"
+checksum = "c10ad9905079110be51558331af445d9e0b5ca11c2b8d89db4c7e944ae3d6e3c"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -5313,9 +5313,9 @@ checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 
 [[package]]
 name = "unicode-security"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a23f3d0a5f302dbfdc8c5303c943c325e67cb478611bf1f44fb4c1520c64eb7"
+checksum = "d77c56c18e64402692271d77b6cd686a24aa9d3f66eaf185ca507858cae42d7d"
 dependencies = [
  "unicode-normalization",
  "unicode-script",

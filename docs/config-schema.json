@@ -272,8 +272,8 @@
         "extract_timestamp_collector": true,
         "collector_timestamp_path": "tags.collector.timestamp",
         "tags_fields": [
-          "tags",
           "_tags",
+          "tags",
           "meta",
           "metadata.tags"
         ],
@@ -1246,14 +1246,14 @@
           "default": 60
         },
         "pending_max_per_table": {
-          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: on Kafka by\npausing the assigned partitions, which needs `self_regulation.enabled`.\nWith self-regulation off, Kafka takes the cap once the table's first\nschema fetch answers, and past it messages route to DLQ with a security\nevent. With `kafka.acknowledgements.enabled` off as well, Kafka pauses its\npartitions instead.",
+          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: Kafka pauses\nits assigned partitions, and a gRPC sender waits for its answer.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1000
         },
         "pending_max_total": {
-          "description": "Max messages buffered across all tables. At this cap intake stops until\nthe buffer drains. On Kafka with `self_regulation.enabled` off and\n`kafka.acknowledgements.enabled` on, the oldest entry across tables is\nevicted to the DLQ instead.",
+          "description": "Max messages buffered across all tables. At this cap intake stops until\nthe buffer drains.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -2102,8 +2102,8 @@
             "type": "string"
           },
           "default": [
-            "tags",
             "_tags",
+            "tags",
             "meta",
             "metadata.tags"
           ]

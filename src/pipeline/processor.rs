@@ -220,7 +220,6 @@ impl MessageProcessor<'_> {
             );
         }
 
-        // Steps 1 and 2: refuse anything that is not JSON, then parse
         let mut value = parse_payload(&msg.payload).map_err(|e| {
             // A batch the fan-out could not split reads as trailing
             // characters, so the shape is named instead (#184).
@@ -254,7 +253,7 @@ impl MessageProcessor<'_> {
             count_external_replaced(replaced);
         }
 
-        // Step 3: Route to table (db.table), falling back to the source the
+        // Route to table (db.table), falling back to the source the
         // topic names when the record carries no routing field (#184).
         let (result, choice) = self.router.route_value_on_topic(&value, &msg.topic);
         let routed = match result {
@@ -297,7 +296,7 @@ impl MessageProcessor<'_> {
             }
         };
 
-        // Step 4: Build the promoted field map.
+        // Build the promoted field map.
         //
         // json_primary path: HeaderExtractor SIMD scan + zero-copy _json.
         // Legacy fallback: full flatten + Transformer path.
@@ -475,19 +474,19 @@ impl MessageProcessor<'_> {
             );
         }
 
-        // Step 5: Apply per-table field mapping (read-only cache lookup)
+        // Apply per-table field mapping (read-only cache lookup)
         if let Some(fm_cache) = self.field_mapping_cache
             && let Some(mapping) = fm_cache.get(&table)
         {
             mapping.apply(&mut data);
         }
 
-        // Step 6: Apply computed columns / CEL expressions (read-only)
+        // Apply computed columns / CEL expressions (read-only)
         if let Some(computed) = self.computed_column_cache.get(&table) {
             computed.evaluate(&mut data);
         }
 
-        // Step 7: Enrichment (GeoIP + reputation + risk, in-memory)
+        // Enrichment (GeoIP + reputation + risk, in-memory)
         let fields_before = data.len();
         self.enrichment.enrich(&mut data);
         if tracing::enabled!(tracing::Level::TRACE) {
@@ -669,9 +668,7 @@ mod tests {
 
             use crate::buffer::BufferManager;
             use crate::pipeline::coordinator::BatchCoordinator;
-            use crate::pipeline::pending_schema::{
-                OnFull, PendingSchemaBuffer, PendingSchemaConfig,
-            };
+            use crate::pipeline::pending_schema::{PendingSchemaBuffer, PendingSchemaConfig};
 
             let guard = MemoryGuard::new(MemoryGuardConfig {
                 limit_bytes: 1_073_741_824,
@@ -686,7 +683,6 @@ mod tests {
                 max_per_table: 100,
                 max_total: 1000,
                 max_age: std::time::Duration::from_secs(30),
-                on_full: OnFull::DeadLetter,
             });
             let outcome = BatchCoordinator {
                 buffer_manager: &mut buffer_manager,

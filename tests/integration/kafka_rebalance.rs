@@ -310,6 +310,13 @@ async fn a_flush_a_rebalance_emptied_records_no_latency() {
     }
     let landed = wait_landed(&clickhouse, &table, &BTreeSet::from([0, 1]), BUDGET).await;
 
+    // Sent just after a tick, so the partition has a whole flush age to move in.
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut latency = 0.0;
+    while latency == 0.0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        latency = load_signals(&scaling)[1];
+    }
     produce(&producer, &topic, r#"{"id":2}"#).await;
     wait_metric(&manager, "messages_received_total", 3.0, BUDGET).await;
     let rival: BaseConsumer = ClientConfig::new()
@@ -327,25 +334,20 @@ async fn a_flush_a_rebalance_emptied_records_no_latency() {
         }
     });
 
-    // The tick that finds id 2's partition gone reads the pair's depth, and the
-    // one after it a depth of 0.
+    // The flush that finds id 2's partition gone discards it, and the tick after
+    // reads a depth of 0.
+    let discards = r#"stage="buffer""#;
     let deadline = tokio::time::Instant::now() + BUDGET;
-    let mut ticks = Vec::new();
-    while ticks.len() < 2 && tokio::time::Instant::now() < deadline {
-        let [depth, latency, _] = load_signals(&scaling);
-        if (depth > 0.0) == ticks.is_empty() && latency > 0.0 {
-            ticks.push(latency.to_bits());
-        }
+    let mut discarded = 0.0;
+    let mut after = [f64::NAN; 3];
+    while (discarded == 0.0 || after[0] != 0.0) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
+        discarded = counter_value(&manager, "transport_revoke_discarded_total", discards);
+        after = load_signals(&scaling);
     }
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(60), loader).await;
     let _ = tokio::time::timeout(Duration::from_secs(60), rival).await;
-    let discarded = counter_value(
-        &manager,
-        "transport_revoke_discarded_total",
-        r#"stage="buffer""#,
-    );
     let (rows, _) = row_counts(&clickhouse, &table).await;
     let _ = direct
         .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
@@ -357,9 +359,11 @@ async fn a_flush_a_rebalance_emptied_records_no_latency() {
         (2, 1.0),
         "id 2 was written before its partition moved, so no flush was emptied"
     );
-    assert!(
-        ticks.len() == 2 && ticks[0] == ticks[1],
-        "the emptied flush changed the insert latency: {ticks:?}"
+    assert!(latency > 0.0, "no tick read the pair's insert");
+    assert_eq!(after[0], 0.0, "no tick came after the emptied flush");
+    assert_eq!(
+        after[1], latency,
+        "the emptied flush changed the insert latency"
     );
 }
 

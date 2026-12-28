@@ -2,7 +2,8 @@
 // Copyright (c) 2026 HYPERI PTY LIMITED
 
 //! A routing edit to the mounted config file reaches a running loader with no
-//! restart, and no record is lost or written twice across the reload.
+//! restart, and no record is lost or written twice across the reload. A column
+//! `COMMENT` rewritten under one reaches it too.
 //!
 //! Runs the real orchestrator and config reloader on the Kafka transport against
 //! Kafka and `ClickHouse` containers, editing the file while records stream.
@@ -22,6 +23,7 @@ use super::grpc_outage::{clickhouse_address, query_client, wait_landed};
 use super::kafka_offset_floor::{kafka_bootstrap, kafka_loader, produce, wait_committed};
 use super::kafka_transport_e2e::{ensure_topic, make_producer};
 use super::tenancy::{create_header_table, landed_orgs};
+use crate::common::clickhouse_client::ClickHouseTestExt;
 use crate::common::containers::TestInfrastructure;
 use crate::common::unique_table_name;
 use crate::test_name;
@@ -213,5 +215,79 @@ async fn a_routing_edit_applies_with_no_restart_and_loses_nothing() {
     assert!(
         committed >= Some(last + 1),
         "the group never committed past the last record: {committed:?}"
+    );
+}
+
+/// The background refresh reads a table again before its cached columns expire,
+/// directives included, so a record never waits and a rewritten `COMMENT` is in
+/// force with no restart (#25, #182).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewritten_comment_reaches_a_running_loader() {
+    // The refresh runs each 60 s and takes a table with under 30 s left.
+    const TTL: Duration = Duration::from_secs(85);
+    let infra = TestInfrastructure::new(test_name!(), true, true).await;
+    let clickhouse = clickhouse_address(&infra).await;
+    let bootstrap = kafka_bootstrap(&infra).await;
+    let direct = query_client(&clickhouse);
+    let table = unique_table_name("reload_comment");
+    direct
+        .execute(&format!(
+            "CREATE TABLE default.{table} (\
+               id UInt64, name String COMMENT '@source: old_field - Name'\
+             ) ENGINE = MergeTree() ORDER BY id"
+        ))
+        .await
+        .expect("create table");
+    let topic = format!("comment-{table}");
+    let group = format!("dfe-{table}");
+    ensure_topic(&bootstrap, &topic).await;
+
+    let mut config = kafka_loader(&bootstrap, &topic, &group, clickhouse.clone(), &table);
+    config.schema.cache_ttl_secs = TTL.as_secs();
+    let read_after = tokio::time::Instant::now();
+    let mut orchestrator = Orchestrator::new(config);
+    let shutdown = orchestrator.shutdown_token();
+    let loader = tokio::spawn(async move { orchestrator.run().await });
+    let producer = make_producer(&bootstrap);
+    produce(&producer, &topic, r#"{"id":0,"old_field":"before"}"#).await;
+    wait_landed(&clickhouse, &table, &BTreeSet::from([0]), BUDGET).await;
+    let before = direct
+        .query_count(&table, Some("name = 'before'"))
+        .await
+        .expect("count");
+    direct
+        .execute(&format!(
+            "ALTER TABLE default.{table} COMMENT COLUMN name '@source: new_field - Name'"
+        ))
+        .await
+        .expect("rewrite the comment");
+
+    let mut renamed = 0;
+    let mut id = 1;
+    while renamed == 0 && read_after.elapsed() < TTL {
+        produce(
+            &producer,
+            &topic,
+            &format!(r#"{{"id":{id},"new_field":"after"}}"#),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        renamed = direct
+            .query_count(&table, Some("name = 'after'"))
+            .await
+            .expect("count");
+        id += 1;
+    }
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(30), loader).await;
+    let _ = direct
+        .execute(&format!("DROP TABLE IF EXISTS default.{table}"))
+        .await;
+
+    assert_eq!(before, 1, "the first COMMENT was never in force");
+    assert!(
+        renamed > 0,
+        "the rewritten COMMENT was not in force before the cached columns expired"
     );
 }

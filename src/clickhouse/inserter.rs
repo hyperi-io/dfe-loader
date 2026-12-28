@@ -12,9 +12,9 @@
 //! Batch inserter for `ClickHouse` with format-aware dispatch.
 //!
 //! Handles batch inserts with retry logic using `Vec<Map<String, Value>>`.
-//! All inserts route through the HTTP `clickhouse::Client`:
-//! - `RowBinary`: `DynamicInsert` — schema-reflected binary encoding (default)
-//! - `JsonEachRow`: `InsertFormatted` — NDJSON body via HTTP (fallback)
+//! - `RowBinary`: `DynamicInsert` — schema-reflected binary encoding over HTTP or
+//!   the native protocol (default)
+//! - `JsonEachRow`: `InsertFormatted` — NDJSON body, HTTP alone (fallback)
 //!
 //! ## Error Classification
 //!
@@ -54,8 +54,7 @@ use crate::clickhouse::client_http::{ChClient, ReadBound, insert_sink, parse_db_
 use crate::clickhouse::config::{InsertFormat, Timeouts};
 use crate::clickhouse::error::{
     ERROR_TEXT_CAP, ErrorCategory, classify_dynamic_error, classify_json_insert_error, cut_text,
-    error_text, is_missing_table_code, is_schema_drift_error, is_server_refusal, retries,
-    server_code,
+    error_text, is_missing_table_code, is_server_refusal, retries, server_code,
 };
 use crate::clickhouse::{ClickHouseQueryClient, SchemaCache};
 
@@ -368,7 +367,7 @@ impl Inserter {
             base_retry_delay_ms: config.base_retry_delay_ms,
             max_retry_delay_ms: config.max_retry_delay_ms,
             max_salvage_depth: config.max_salvage_depth,
-            semaphore: Arc::new(Semaphore::new(config.max_concurrent_inserts)),
+            semaphore: Arc::new(Semaphore::new(config.max_concurrent_inserts.max(1))),
             schema_cache: None,
             refresh_on_error: true,
             timeouts: Timeouts::default(),
@@ -622,11 +621,7 @@ impl Inserter {
                 }
                 // The table changed under the rows.
                 Some(_) => DynamicVerdict::Retry(crate::Error::ClickHouse(message)),
-                // No code: nothing was decided about the rows, and only the
-                // client's own drift wording is worth a fresh schema.
-                None if is_schema_drift_error(&text) => {
-                    DynamicVerdict::Retry(crate::Error::ClickHouse(message))
-                }
+                // No code: nothing was decided about the rows.
                 None => DynamicVerdict::Return(crate::Error::ClickHouse(message)),
             };
         }
@@ -638,9 +633,6 @@ impl Inserter {
                 DynamicVerdict::Retry(crate::Error::ClickHouse(format!("{NO_TABLE}{e}")))
             }
             DynamicError::SchemaMismatch { .. } | DynamicError::SchemaFetch { .. } => {
-                DynamicVerdict::Retry(crate::Error::ClickHouse(message))
-            }
-            _ if is_schema_drift_error(&text) => {
                 DynamicVerdict::Retry(crate::Error::ClickHouse(message))
             }
             // Only an encoding failure is a verdict on the payload. A type
@@ -1205,26 +1197,27 @@ impl Inserter {
     }
 
     /// Insert multiple batches with salvage, `max_concurrent_inserts` at a time,
-    /// and hand each back with its result, in order.
+    /// and hand each back with its result, as it finishes.
     pub async fn insert_batches_with_salvage(&self, batches: Vec<FlushBatch>) -> Vec<InsertResult> {
-        let handles: Vec<_> = batches
+        let mut inserts: tokio::task::JoinSet<_> = batches
             .into_iter()
             .map(|batch| {
                 let inserter = self.clone();
-                tokio::spawn(async move {
+                async move {
                     // Never closed, so a permit always comes.
                     let _permit = inserter.semaphore.acquire().await;
                     inserter.insert_with_salvage(batch).await
-                })
+                }
             })
             .collect();
-
-        let mut results = Vec::with_capacity(handles.len());
-        for handle in handles {
-            match handle.await {
+        let mut results = Vec::with_capacity(inserts.len());
+        while let Some(insert) = inserts.join_next().await {
+            match insert {
                 Ok(result) => results.push(result),
-                // The batch went with the task, so carrying on would lose it.
-                Err(e) => std::panic::resume_unwind(e.into_panic()),
+                // The rows go with their task, so a panic in one is the caller's.
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                // Only a runtime shutting down cancels an insert, and it drops this call next.
+                Err(_) => std::future::pending().await,
             }
         }
         results
@@ -1452,6 +1445,56 @@ mod tests {
         assert!(schema_cache.get("default.t").is_none());
         assert!(inserter.dynamic_schema_cache.get("default.other").is_some());
         assert!(schema_cache.get("default.other").is_some());
+    }
+
+    /// A value the encoder refuses is a permanent failure by the error's variant,
+    /// never by its words.
+    #[tokio::test]
+    async fn a_value_the_encoder_refuses_is_a_permanent_failure() {
+        let addr = server_that_never_answers().await;
+        let inserter = inserter_with_short_bounds(addr, InsertFormat::RowBinary);
+        for column in ["n", "type mismatch", "unknown column", "incorrect_data"] {
+            let refused = DynamicError::EncodingError {
+                code: None,
+                column: column.into(),
+                message: "UInt8 value out of range".into(),
+            };
+            let verdict = inserter.dynamic_verdict("default.t", &refused, None).await;
+            assert!(
+                matches!(
+                    verdict,
+                    DynamicVerdict::Return(crate::Error::ClickHousePermanent(_))
+                ),
+                "{column}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_no_inserts_at_once_still_inserts() {
+        let addr = server_that_never_answers().await;
+        let short = inserter_with_short_bounds(addr, InsertFormat::JsonEachRow);
+        let query = crate::clickhouse::ClickHouseConfig {
+            hosts: vec![addr.to_string()],
+            request_timeout_ms: 300,
+            ..Default::default()
+        };
+        let http_client = Arc::new(ClickHouseQueryClient::new(&query).unwrap());
+        let config = InserterConfig {
+            max_concurrent_inserts: 0,
+            max_retries: 0,
+            ..InserterConfig::default()
+        };
+        let inserter = Inserter::new(http_client, short.ch_client.clone(), config)
+            .with_insert_format(InsertFormat::JsonEachRow)
+            .with_timeouts(short.timeouts);
+        let results = tokio::time::timeout(
+            Duration::from_secs(10),
+            inserter.insert_batches_with_salvage(vec![two_rows()]),
+        )
+        .await
+        .expect("the batch waited for a permit that never comes");
+        assert_eq!(results.len(), 1);
     }
 
     #[tokio::test]

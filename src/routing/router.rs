@@ -239,9 +239,8 @@ impl Router {
     /// source's own value. The record is never rejected. Any other topic is
     /// untouched.
     ///
-    /// A dead letter read back from a pinned topic carries the header its
-    /// record claimed, so it is held to the policy of the topic it names as its
-    /// source.
+    /// A dead letter read back from a pinned topic is held to the policy of the
+    /// topic it names as its source.
     #[inline]
     pub fn enforce_external_tenant(&self, topic: &str, value: &mut Value) -> TenantReplaced<'_> {
         if self.external.is_empty() {

@@ -531,6 +531,7 @@ fn config_check_with(
 /// is ignored. Runs the binary, because scalo's `run_app` resolves the path.
 #[test]
 fn the_config_env_var_names_the_config_file() {
+    let _env = env_lock();
     let work = tempfile::TempDir::new().expect("tempdir");
     let env_dir = tempfile::TempDir::new().expect("tempdir");
     let env_path = write_config(&env_dir, "routing:\n  default_table: from_env_named_file\n");

@@ -5,11 +5,11 @@
 //!
 //! Orchestrates the Transport → Transform → Buffer → `ClickHouse` pipeline.
 //!
-//! Uses the scalo Transport abstraction for message sources (Kafka/Memory).
+//! Uses the scalo Transport abstraction for message sources (Kafka or gRPC).
 //! Processes messages in batches for efficiency.
 //!
-//! Accumulates rows as `Map<String, Value>` per table, then flushes via
-//! `JSONEachRow` HTTP inserts to `ClickHouse`.
+//! Accumulates rows as `Map<String, Value>` per table, then flushes them to
+//! `ClickHouse` through the [`Inserter`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -41,7 +41,7 @@ use crate::clickhouse::{
 use crate::column_meta::{ColumnMetaCache, parse_directives};
 use crate::config::{Config, DlqLoadConfig, SharedConfig};
 use crate::kafka::transport::{PartitionRead, ReceivedBatch};
-use crate::kafka::{TransportAdapter, TransportBackend};
+use crate::kafka::{Fetch, TransportAdapter, TransportBackend};
 use crate::metrics::{Metrics, ServerState};
 use crate::routing::Router;
 use crate::transform::Transformer;
@@ -63,7 +63,7 @@ use super::ahead::WrittenAhead;
 use super::capture::CaptureOverrides;
 use super::enrichment::EnrichmentPipeline;
 use super::leases::Leases;
-use super::pending_schema::{ExpireReason, OnFull, PendingSchemaBuffer, PendingSchemaConfig};
+use super::pending_schema::{ExpireReason, PendingSchemaBuffer, PendingSchemaConfig};
 use super::types::{SchemaResolution, TableResolutionResult};
 use super::unsettled::{DeadLetter, Held, Unsettled, purge_dead_letters};
 
@@ -332,11 +332,17 @@ impl Orchestrator {
     ///
     /// A broker that is not up yet must not end the process. A config the
     /// transport refuses never starts, so it is returned instead of retried.
-    async fn start_transport(&self) -> Result<Option<TransportBackend>> {
+    async fn start_transport(&self, fetch: Option<&Fetch>) -> Result<Option<TransportBackend>> {
         let (config, governor, guard) = (&self.config, self.governor.as_ref(), &self.memory_guard);
         let started = super::startup::retry_until_shutdown(
             &self.shutdown,
-            || TransportBackend::from_config(config, governor, Some(guard)),
+            || async move {
+                if fetch.is_some() {
+                    TransportBackend::kafka(config, governor, fetch).await
+                } else {
+                    TransportBackend::from_config(config, governor, Some(guard)).await
+                }
+            },
             |e| !matches!(e, crate::Error::Config(_)),
             |e, attempts, retry_in| {
                 warn!(
@@ -364,10 +370,14 @@ impl Orchestrator {
         // gate is attached to the receiver so intake brakes under memory pressure
         // (the gate is evaluated automatically inside recv). The outbound
         // ClickHouse insert drain is NEVER gated — gating the sink would deadlock.
-        let Some(transport) = self.start_transport().await? else {
+        let fetch = Fetch::choose(&self.config, self.memory_guard.limit_bytes());
+        let Some(transport) = self.start_transport(fetch.as_ref()).await? else {
             info!("Shutdown before the transport started");
             return Ok(());
         };
+        if let Some(fetch) = &fetch {
+            fetch.started();
+        }
         self.holds_answers = transport.holds_answers();
         self.commits_at_receipt =
             transport.commits_offsets() && !self.config.kafka.acknowledgements.enabled;
@@ -465,8 +475,8 @@ impl Orchestrator {
 
         // Background refresh — expiring tables go back through the resolver, so a
         // table that keeps taking traffic has its column COMMENT directives
-        // re-read and not only its column set (#182). Without a refresh at all an
-        // expired schema drops the extractor path and its @renamed mappings (#25).
+        // re-read and not only its column set (#182). Without a refresh its records
+        // wait on a read each time its schema expires (#25).
         let _schema_refresh_handle = schema_cache.start_background_refresh(resolve_tx.clone());
 
         let mut stages = Stages::new(&self.config, &self.dlq_load);
@@ -479,14 +489,9 @@ impl Orchestrator {
         let mut buffer_manager = BufferManager::new(&self.config.buffer);
 
         // Messages with no table schema yet. A full buffer pauses Kafka's intake,
-        // which keeps the consumer polling, unless self-regulation is off.
-        let on_full = if redelivers && self.governor.is_none() {
-            OnFull::DeadLetter
-        } else {
-            OnFull::Backpressure
-        };
+        // which keeps the consumer polling.
         let mut pending_schema_buffer = super::pending_schema::PendingSchemaBuffer::new(
-            PendingSchemaConfig::from_schema_config(&self.config.schema, on_full),
+            PendingSchemaConfig::from_schema_config(&self.config.schema),
         )
         .with_dlq_load(&self.dlq_load)
         // A waiting sender is told to retry at the age instead.
@@ -600,6 +605,8 @@ impl Orchestrator {
         // A Kafka consumer has to poll to stay in its group.
         let polls = transport.commits_offsets();
         let mut last_poll = std::time::Instant::now();
+        // A slow flush makes the next turn a poll, so slow flushes never run in a row.
+        let mut poll_next = false;
         let receive_bytes = value_share(self.memory_guard.limit_bytes()) / 4;
 
         // With no routing field configured none of the engine's filters runs.
@@ -621,7 +628,7 @@ impl Orchestrator {
             tokio::task::yield_now().await;
             self.release_settled(&transport).await;
 
-            let schema_full = on_full == OnFull::Backpressure && pending_schema_buffer.is_full();
+            let schema_full = pending_schema_buffer.is_full();
             // A drain that re-delivers leaves what has no room to be read again.
             let only_copy = draining && !redelivers;
             // Parsing waits with intake while a table's columns are unread.
@@ -637,7 +644,7 @@ impl Orchestrator {
             let intake_open = draining
                 || (room && (redelivers || (self.unsettled.is_empty() && !self.has_unparsed())));
             let intake = if slice_next {
-                if polls && !draining && last_poll.elapsed() >= SLICE_POLL_GAP {
+                if polls && !draining && (poll_next || last_poll.elapsed() >= SLICE_POLL_GAP) {
                     Intake::Receive(1)
                 } else {
                     Intake::Skip
@@ -665,6 +672,7 @@ impl Orchestrator {
                         warn!(error = %e, "Error closing transport");
                     }
                     draining = true;
+                    poll_next = false;
                 }
 
                 // Hot-reload: rebuild mutable components on config change
@@ -737,7 +745,8 @@ impl Orchestrator {
                     }
                 }
 
-                _ = flush_interval.tick() => {
+                _ = flush_interval.tick(), if !poll_next => {
+                    let turn = std::time::Instant::now();
                     // Update memory metrics and scaling pressure from MemoryGuard
                     {
                         let used = self.memory_guard.current_bytes();
@@ -778,19 +787,21 @@ impl Orchestrator {
                     // A flush blocked on a failing commit leaves the next tick
                     // already due, and the receive beside it would never finish.
                     flush_interval.reset();
+                    poll_next = polls && !draining && turn.elapsed() >= SLOW_FLUSH;
                 }
 
                 // Held work goes back to ClickHouse or the DLQ on the backoff schedule.
-                () = self.unsettled.due(), if !self.unsettled.is_empty() => {
+                () = self.unsettled.due(), if !poll_next && !self.unsettled.is_empty() => {
+                    let turn = std::time::Instant::now();
                     let held = self.take_unsettled_for(&absent_tables, &stages.default_table);
                     self.queue_dead_letters(held.dead_letters);
                     self.flush_or_settle(&inserter, &transport, dlq.as_ref(), held.batches, &mut buffer_manager, &mut pending_schema_buffer).await;
+                    poll_next = polls && !draining && turn.elapsed() >= SLOW_FLUSH;
                 }
 
                 // The listed tables' columns first, then each table the resolver read.
                 Some(result) = next_resolution(&mut configured, &mut schema_result_rx) => {
                     let table = &result.table;
-                    // Any answer, a failure included, starts the table's per-table cap.
                     pending_schema_buffer.record_answer(
                         table,
                         !matches!(result.schema, SchemaResolution::Unavailable),
@@ -941,6 +952,7 @@ impl Orchestrator {
                 received = next_intake(&transport, intake, receive_bytes) => {
                     if matches!(intake, Intake::Receive(_)) {
                         last_poll = std::time::Instant::now();
+                        poll_next = false;
                     }
                     // Surface any inbound-filter DLQ entries (no silent drop). The
                     // loader configures no inbound scalo filters, so this is
@@ -973,7 +985,7 @@ impl Orchestrator {
                     };
 
                     // --- Pending-schema buffer maintenance (#36) ---
-                    // Expire stale / globally-evicted entries to DLQ, then
+                    // Expire stale entries to DLQ, then
                     // re-request resolution for tables still stuck (e.g. a failed
                     // fetch during a transient ClickHouse outage). Runs every recv
                     // tick regardless of whether a batch arrived.
@@ -981,8 +993,7 @@ impl Orchestrator {
                     // The governor pauses partitions in the transport, so recv returns
                     // an empty batch under memory pressure and this block still runs:
                     // stuck tables re-request and aged entries expire. The caps bound
-                    // the buffer by stopping intake. They evict instead where Kafka
-                    // redelivers and self-regulation is off.
+                    // the buffer by stopping intake.
                     let now_pending = std::time::Instant::now();
                     {
                         // With no re-delivery and no DLQ to take them, aged
@@ -1076,9 +1087,7 @@ impl Orchestrator {
                                     PreRouteOutcome::Filtered => {
                                         filtered_count += 1;
                                         self.memory_guard.release(msg.admitted_bytes());
-                                        if self.holds_answers {
-                                            self.acks.settle(seq_of(msg.offset), DeliveryStatus::Dropped);
-                                        }
+                                        self.settle_dropped([msg.kafka_offset()]);
                                     }
                                     PreRouteOutcome::Dlq(reason) => {
                                         causes.count("pre_route", &reason, None, &reason, msg);
@@ -1300,13 +1309,8 @@ impl Orchestrator {
         .await;
         // A last try for a commit the broker refused.
         self.forget_ended_ahead(&transport);
-        let mut held = self.unsettled.offsets();
-        held.extend(unplaced_offsets(
-            self.unparsed(),
-            &buffer_manager,
-            &pending_schema_buffer,
-        ));
-        let owed = self.ahead.release(Vec::new(), &held);
+        let held = unplaced_offsets(self.unparsed(), &buffer_manager, &pending_schema_buffer);
+        let owed = self.cycle_commit(Vec::new(), held);
         self.commit(&transport, owed).await;
         self.release_settled(&transport).await;
         if self.acks.open() > 0 {
@@ -1346,6 +1350,11 @@ impl Orchestrator {
             && let Err(e) = d.shutdown().await
         {
             warn!(error = %e, "DLQ did not shut down cleanly");
+        }
+
+        // A drain past its deadline ends the process before this.
+        if let Some(fetch) = &fetch {
+            fetch.stopped_cleanly();
         }
 
         info!(
@@ -1420,9 +1429,6 @@ impl Orchestrator {
         // Offsets are sorted into two piles across the WHOLE cycle and resolved
         // once at the end. Nothing commits inside the loop.
         let mut committable: Vec<KafkaOffset> = Vec::new();
-        // Seeded with the rows still sitting in memory: a commit-after-process
-        // watermark may not pass an offset whose only copy is there.
-        let mut withheld: Vec<KafkaOffset> = still_held;
 
         // One DLQ budget for the cycle: the select! loop is blocked meanwhile,
         // and a recv held past max.poll.interval.ms (default 300s) evicts the
@@ -1534,17 +1540,10 @@ impl Orchestrator {
             .await;
         // A Kafka consumer never re-reads a row it has read past, so every row
         // held for another attempt keeps the commit below it until it lands.
-        withheld.extend(self.unsettled.offsets());
-        committable.append(&mut self.dlq_placed);
         // One commit for the cycle: one a batch would pass a sibling table's
-        // withheld offset. Committed at receipt, only a commit that failed there
-        // is left, because a lower offset would rewind the watermark.
-        if self.commits_at_receipt {
-            committable.clear();
-            withheld.clear();
-        }
+        // withheld offset.
         self.forget_ended_ahead(transport);
-        let to_commit = self.ahead.release(committable, &withheld);
+        let to_commit = self.cycle_commit(committable, still_held);
         self.commit(transport, to_commit).await;
 
         // Refresh the ClickHouse rows-per-second gauge once per flush cycle.
@@ -1732,7 +1731,6 @@ impl Orchestrator {
             Placement::Refused { dropped, placed } => {
                 self.drop_broker_refused(&dropped);
                 self.count_placed(&placed);
-                self.dlq_placed.extend(placed_offsets(&dropped));
                 self.dlq_placed.extend(placed_offsets(&placed));
             }
             Placement::Closed => {
@@ -1753,13 +1751,22 @@ impl Orchestrator {
         }
     }
 
-    /// The placed dead letters' offsets a cycle with no batch may commit: each
-    /// partition's stays below the lowest offset still held anywhere, as the
-    /// flush cycle's commit does.
-    fn dlq_commit(&mut self, mut withheld: Vec<KafkaOffset>) -> Vec<KafkaOffset> {
+    /// What a flush cycle may commit of the `written` offsets and the placed dead
+    /// letters': each partition's stays below the lowest offset held anywhere,
+    /// `withheld` among them. Committed at receipt, only a commit that failed
+    /// there is left, because a lower offset would rewind the watermark.
+    fn cycle_commit(
+        &mut self,
+        mut written: Vec<KafkaOffset>,
+        mut withheld: Vec<KafkaOffset>,
+    ) -> Vec<KafkaOffset> {
+        written.append(&mut self.dlq_placed);
         withheld.extend(self.unsettled.offsets());
-        let placed = std::mem::take(&mut self.dlq_placed);
-        self.ahead.release(placed, &withheld)
+        if self.commits_at_receipt {
+            written.clear();
+            withheld.clear();
+        }
+        self.ahead.release(written, &withheld)
     }
 
     /// Commit `offsets`, keeping them for a later commit if the broker does not
@@ -1969,12 +1976,7 @@ impl Orchestrator {
                 .await;
             self.unsettled.rearm();
             self.forget_ended_ahead(transport);
-            let to_commit = if self.commits_at_receipt {
-                self.dlq_placed.clear();
-                self.ahead.release(Vec::new(), &[])
-            } else {
-                self.dlq_commit(still_held)
-            };
+            let to_commit = self.cycle_commit(Vec::new(), still_held);
             self.commit(transport, to_commit).await;
         } else {
             self.flush_batches_transport(inserter, transport, dlq, batches, still_held)
@@ -2336,11 +2338,22 @@ impl Orchestrator {
             crate::metrics::count_dead_letters_dropped(DROPPED_NO_PAYLOAD, lost as u64);
         }
         if self.holds_answers {
-            for row in rows {
-                if let Some(offset) = &row.offset {
-                    self.acks
-                        .settle(seq_of(offset.offset), DeliveryStatus::Dropped);
-                }
+            self.settle_dropped(rows.iter().filter_map(|row| row.offset.clone()));
+        }
+    }
+
+    /// Settle records dropped for good. A sender waiting on one is answered, and
+    /// any other offset commits with the cycle's, or its partition's lag would
+    /// never clear and each restart would read the record again.
+    fn settle_dropped(&mut self, offsets: impl IntoIterator<Item = KafkaOffset>) {
+        if self.holds_answers {
+            for offset in offsets {
+                self.acks
+                    .settle(seq_of(offset.offset), DeliveryStatus::Dropped);
+            }
+        } else if !self.commits_at_receipt {
+            for offset in offsets {
+                self.ahead.place(&offset);
             }
         }
     }
@@ -2376,15 +2389,12 @@ impl Orchestrator {
         }
     }
 
-    /// Drop dead letters no DLQ can take: counted lost and under `reason`,
-    /// and released `Dropped` to a sender waiting on them, since a retry
-    /// would fail the same way at every hop.
+    /// Drop dead letters no DLQ can take: counted lost and under `reason`, and
+    /// settled as dropped, since a retry would fail the same way at every hop.
     fn drop_dead_letters(&mut self, dead_letters: &[DeadLetter], reason: &'static str) {
         self.record_rows_lost(dead_letters.iter().map(|letter| letter.records).sum());
         crate::metrics::count_dead_letters_dropped(reason, dead_letters.len() as u64);
-        if self.holds_answers {
-            self.settle_dead_letters_as(dead_letters, DeliveryStatus::Dropped);
-        }
+        self.settle_dropped(placed_offsets(dead_letters));
     }
 
     /// Drop dead letters the DLQ's broker refused for their size once every
@@ -2425,7 +2435,6 @@ impl Orchestrator {
             );
         }
         self.drop_dead_letters(&dropped, DROPPED_DLQ_LOAD);
-        self.dlq_placed.extend(placed_offsets(&dropped));
         kept
     }
 
@@ -2455,7 +2464,7 @@ impl Orchestrator {
             self.memory_guard.release(batch.reserved_bytes());
             self.record_rows_lost(rows);
             crate::metrics::count_dead_letters_dropped(DROPPED_DLQ_LOAD, rows as u64);
-            self.dlq_placed.extend(batch.offsets);
+            self.settle_dropped(batch.offsets);
         }
     }
 
@@ -2806,9 +2815,8 @@ fn not_read(mut tables: Vec<String>, read: &VecDeque<TableResolutionResult>) -> 
 }
 
 /// How far back the `errors` and `insert_latency` scaling signals look, on top of
-/// the flush age. Four of the contract's 15 s KEDA polls, and a batch held for
-/// retry fails about 12 times in it, so `saturation_errors` is about 8 batches
-/// failing throughout.
+/// the flush age. Several KEDA polls long, so one poll that misses a failure
+/// doesn't hide it.
 const SIGNAL_WINDOW: Duration = Duration::from_mins(1);
 
 /// How long the start, or a reload, waits on the listed tables' columns before
@@ -3495,16 +3503,13 @@ fn report_discarded(transport: &TransportBackend, topic: &str, partition: i32, r
     transport.discarded_after_revoke(records);
 }
 
-/// Human-readable DLQ reason string for an expired / evicted / shutdown-drained
+/// Human-readable DLQ reason string for an expired or shutdown-drained
 /// pending-schema message.
 fn format_pending_reason(reason: &super::pending_schema::ExpireReason) -> String {
     use super::pending_schema::ExpireReason;
     match reason {
         ExpireReason::AgeExceeded { age_ms, table } => {
             format!("schema_pending_timeout table={table} age_ms={age_ms}")
-        }
-        ExpireReason::GlobalCapEviction { table } => {
-            format!("pending_schema_global_overflow table={table}")
         }
         ExpireReason::Shutdown { table } => format!("schema_pending_shutdown table={table}"),
     }
@@ -3516,7 +3521,6 @@ fn pending_reason_label(reason: &super::pending_schema::ExpireReason) -> (&'stat
     use super::pending_schema::ExpireReason;
     match reason {
         ExpireReason::AgeExceeded { table, .. } => ("schema_pending_timeout", table),
-        ExpireReason::GlobalCapEviction { table } => ("pending_schema_global_overflow", table),
         ExpireReason::Shutdown { table } => ("schema_pending_shutdown", table),
     }
 }
@@ -3738,6 +3742,11 @@ const PAUSED_INTAKE_POLL: Duration = Duration::from_millis(100);
 /// Kafka source, a small part of any `max.poll.interval.ms`.
 const SLICE_POLL_GAP: Duration = Duration::from_secs(5);
 
+/// A flush on the tick or of held rows that takes this long is followed by a
+/// poll of a Kafka source. An insert `ClickHouse` never answers takes its whole
+/// timeout, and a few in a row would pass `max.poll.interval.ms`.
+const SLOW_FLUSH: Duration = Duration::from_secs(1);
+
 /// What the loop does for its next records.
 #[derive(Clone, Copy)]
 enum Intake {
@@ -3782,13 +3791,11 @@ fn rejected_payload(payloads: &[Bytes], row: &FailedRow) -> Option<Vec<u8>> {
     row.row_json.clone().filter(|b| !b.is_empty())
 }
 
-/// The wire shape a producer used to put several records in one message.
+/// The wire shape of a message that holds several records.
 enum BatchShape {
-    /// A top-level JSON array of objects: a batched POST, as dfe-receiver
-    /// forwarded one whole before it split them itself (#128).
+    /// A top-level JSON array of objects, such as a batched POST (#128).
     Array,
-    /// Newline-separated JSON objects, as dfe-transform-elastic sent its output
-    /// before it sent one record a message (#184).
+    /// Newline-separated JSON objects (#184).
     Ndjson,
 }
 
@@ -3856,7 +3863,7 @@ fn parse_bound(limit_bytes: u64, workers: usize) -> u64 {
 /// The memory parsed values may take in the rows held, and again in the records
 /// being parsed: a third of the memory guard's limit each, the last third left
 /// for payloads and insert bodies.
-const fn value_share(limit_bytes: u64) -> u64 {
+pub(crate) const fn value_share(limit_bytes: u64) -> u64 {
     limit_bytes / 3
 }
 
@@ -4894,18 +4901,18 @@ mod tests {
         settle(&mut orchestrator, Some(&dlq), dead_letters, in_30s()).await;
         assert_eq!(orchestrator.stats().messages_dlq, 2);
 
-        let committed = orchestrator.dlq_commit(Vec::new());
+        let committed = orchestrator.cycle_commit(Vec::new(), Vec::new());
         let offsets: Vec<(i32, i64)> = committed.iter().map(|o| (o.partition, o.offset)).collect();
         assert_eq!(offsets, [(0, 10), (0, 11)], "the placed rows' offsets");
         assert!(
-            orchestrator.dlq_commit(Vec::new()).is_empty(),
+            orchestrator.cycle_commit(Vec::new(), Vec::new()).is_empty(),
             "committed once"
         );
 
         let more = rejected_entries(&payloads, &rejected_rows(2, "code 117"));
         settle(&mut orchestrator, Some(&dlq), more, in_30s()).await;
         let held = vec![KafkaOffset::new("dfe-events", 0, 11)];
-        let committed = orchestrator.dlq_commit(held);
+        let committed = orchestrator.cycle_commit(Vec::new(), held);
         assert!(
             committed.iter().all(|o| o.offset < 11),
             "a held offset bounds the commit: {committed:?}"
@@ -4951,7 +4958,7 @@ mod tests {
         dead_letters.extend(rejected_entries(&[Bytes::from_static(b"{}")], &[row]));
         settle(&mut orchestrator, Some(&dlq), dead_letters, in_30s()).await;
 
-        let mut committed = orchestrator.dlq_commit(Vec::new());
+        let mut committed = orchestrator.cycle_commit(Vec::new(), Vec::new());
         committed.sort_by_key(|o| o.partition);
         assert_eq!(committed.len(), 2, "{committed:?}");
         for (placed, received) in committed.iter().zip([&refused, &rejected]) {
@@ -5673,6 +5680,11 @@ mod tests {
                 );
             } else {
                 assert!(released.is_empty(), "nothing was admitted to release");
+                assert_eq!(
+                    committed(&mut orchestrator),
+                    [41],
+                    "the dropped row's offset never commits"
+                );
             }
         }
         dlq.shutdown().await.expect("stop the DLQ");
@@ -5728,6 +5740,95 @@ mod tests {
                 assert_eq!(released.len(), 0);
             }
         }
+    }
+
+    /// The offsets a cycle with no batch commits.
+    fn committed(orchestrator: &mut Orchestrator) -> Vec<i64> {
+        let commit = orchestrator.cycle_commit(Vec::new(), Vec::new());
+        commit.iter().map(|off| off.offset).collect()
+    }
+
+    /// A commit made at receipt that the broker refused is owed whole. A row still
+    /// held below it would send the partition back over rows already written.
+    #[test_case::test_case(true, &[9] ; "committed at receipt")]
+    #[test_case::test_case(false, &[4] ; "committed once written")]
+    fn a_held_row_lowers_only_a_commit_made_once_written(at_receipt: bool, want: &[i64]) {
+        let mut orchestrator = Orchestrator::new(Config::default());
+        orchestrator.commits_at_receipt = at_receipt;
+        let at = |offset| KafkaOffset::new("events_land", 0, offset);
+        orchestrator.ahead.owe(&[at(3), at(9)]);
+        let commit = orchestrator.cycle_commit(Vec::new(), vec![at(5)]);
+        let commit: Vec<i64> = commit.iter().map(|off| off.offset).collect();
+        assert_eq!(commit, want);
+    }
+
+    /// The partition's next owner reads a dropped record again, and committing it
+    /// from here could move that owner's offset back.
+    #[tokio::test]
+    async fn a_dropped_record_is_not_committed_once_its_partition_moves() {
+        for revoked in [false, true] {
+            let mut orchestrator = Orchestrator::new(Config::default());
+            let dropped = vec![dead_letter_on("dfe_loader_dlq", 5)];
+            settle(&mut orchestrator, None, dropped, in_30s()).await;
+            if revoked {
+                orchestrator.purge_partition(
+                    "dfe_loader_dlq",
+                    0,
+                    &mut [],
+                    &mut BufferManager::new(&crate::config::BufferConfig::default()),
+                    &mut PendingSchemaBuffer::new(PendingSchemaConfig::from_schema_config(
+                        &crate::config::SchemaConfig::default(),
+                    )),
+                );
+            }
+            let commit = committed(&mut orchestrator);
+            assert_eq!(commit, if revoked { vec![] } else { vec![5] });
+        }
+    }
+
+    /// The intake checks a record before autoparse rewrites it, so what the parser
+    /// writes has to stay inside the same bounds.
+    #[test]
+    fn an_autoparsed_record_stays_inside_the_intake_guards() {
+        let mut config = Config::default();
+        config.routing.external_topics = vec![crate::config::ExternalTopic {
+            topic: "dfe.events".to_string(),
+            org_id: "acme".to_string(),
+            allowed_org_ids: vec![],
+            source: "fw".to_string(),
+            allowed_sources: vec![],
+            autoparse: crate::config::AutoparseConfig {
+                enabled: true,
+                candidates: None,
+            },
+        }];
+        let parsers = super::super::autoparse::Autoparsers::new(&config);
+        let nested = [("<a>", "</a>"), ("<a><a/>", "</a>"), ("<a b='c'>", "</a>")]
+            .into_iter()
+            .flat_map(|(open, close)| {
+                (28..=66).map(move |depth| (open.repeat(depth) + "1" + &close.repeat(depth), false))
+            });
+        let repeated = [
+            "<_org_id _org_id='a'>b</_org_id>",
+            "CEF:0|A|F|1.0|100|b|5|_org_id=a _org_id=b",
+            "LEEF:1.0|A|F|1.0|100|_source=a\t_source=b",
+            r#"{"version":"1.1","host":"h","short_message":"m","__org_id":"a","__org_id":"b"}"#,
+        ]
+        .map(|record| (record.to_string(), true));
+        let mut parsed = 0;
+        for (payload, must_parse) in nested.chain(repeated) {
+            let mut orchestrator = Orchestrator::new(config.clone());
+            orchestrator.received = vec![msg_at(1, payload.as_bytes())];
+            orchestrator.split_received(&parsers);
+            let record = &orchestrator.waiting[0].payload;
+            let rewritten = *record != payload.as_bytes();
+            assert!(rewritten || !must_parse, "{payload} was not parsed");
+            parsed += usize::from(rewritten);
+            assert!(!crate::payload::depth::nests_too_deep(record), "{payload}");
+            let twice = crate::payload::header_keys::duplicated_header_key(record);
+            assert_eq!(twice, None, "{payload}");
+        }
+        assert!(parsed > 60, "{parsed} records were parsed");
     }
 
     /// A dead letter of the record read from `topic` at `offset`.
@@ -5817,7 +5918,7 @@ mod tests {
             "a dropped dead letter is never held"
         );
         let mut committed: Vec<(String, i64)> = orchestrator
-            .dlq_commit(Vec::new())
+            .cycle_commit(Vec::new(), Vec::new())
             .iter()
             .map(|o| (o.topic.to_string(), o.offset))
             .collect();
@@ -5827,7 +5928,6 @@ mod tests {
             committed,
             [
                 ("dfe_fetcher_dlq", 3),
-                ("dfe_loader_dlq", 5),
                 ("dfe_loader_dlq", 41),
                 ("dfe_receiver_dlq", 9),
                 ("main_land", 7)
@@ -6206,18 +6306,10 @@ mod tests {
             "a batch for any other table is retried past the cap"
         );
         assert_eq!(dropped(&recorder), 5, "each dropped row is counted");
-        let mut committed: Vec<(String, i64)> = orchestrator
-            .dlq_commit(Vec::new())
-            .iter()
-            .map(|o| (o.topic.to_string(), o.offset))
-            .collect();
-        committed.sort_unstable();
         assert_eq!(
-            committed,
-            (300..305)
-                .map(|off| ("dfe_loader_dlq".to_string(), off))
-                .collect::<Vec<_>>(),
-            "a dropped row's offset commits, so its DLQ topic shows no lag"
+            committed(&mut orchestrator),
+            [304],
+            "the dropped rows' last offset commits, so their DLQ topic shows no lag"
         );
     }
 
@@ -6848,10 +6940,7 @@ mod tests {
         off: i64,
     ) -> super::super::pending_schema::PendingSchemaBuffer {
         let mut pending = super::super::pending_schema::PendingSchemaBuffer::new(
-            PendingSchemaConfig::from_schema_config(
-                &crate::config::SchemaConfig::default(),
-                OnFull::DeadLetter,
-            ),
+            PendingSchemaConfig::from_schema_config(&crate::config::SchemaConfig::default()),
         );
         let msg = crate::kafka::KafkaMessage {
             payload: Bytes::from_static(b"{}"),

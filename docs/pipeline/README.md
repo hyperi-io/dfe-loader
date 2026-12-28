@@ -117,10 +117,10 @@ flowchart LR
 
 ## How it works
 
-1. A message carrying several records, a JSON array or newline-separated objects, splits into one message per record. Each keeps its topic, partition and offset, so a batch still commits as one unit. A message over the [record cap](../operations.md#dlq) is dead-lettered in parts instead.
-2. The pass parses each record once with sonic-rs and keeps the bytes as one reference-counted `Bytes`. Anything not JSON is dead-lettered.
+1. A message carrying several records, a JSON array or newline-separated objects, splits into one message per record. Each keeps its topic, partition and offset so a batch still commits as one unit. A message over the [record cap](../operations.md#dlq) is dead-lettered in parts instead.
+2. The pass parses each record once with sonic-rs. Anything not JSON is dead-lettered.
 3. Routing picks `db.table` from `routing.table_fields` before any flattening, and falls back to `routing.default_table`.
-4. The fields the table declares are promoted to typed columns. The rest stay in the payload, written as `_json` at serialise time.
+4. The fields the table declares are promoted to typed columns. The rest stay in the payload, kept as one reference-counted `Bytes` and written as `_json` at serialise time ([capture modes](capture-modes.md) change that).
 5. Enrichment adds flat GeoIP, reputation and risk columns to the row, never to `_json`.
 6. The row lands in its table's buffer, which flushes on `buffer.flush_rows`, `flush_bytes` or `flush_age_secs`.
 
@@ -128,7 +128,7 @@ flowchart LR
 
 ## Interfaces
 
-In: message bytes from the transport, with their topic, partition and offset. Out: per-table batches of typed rows for the ClickHouse insert layer, and dead letters for the DLQ. A record goes to the DLQ when it isn't JSON, is nested deeper than 64 levels, would take too much memory parsed, has `_org_id` or `_source` twice, comes in a message over the record cap, or [waits too long for its table](routing.md#records-that-wait-for-a-table).
+In: message bytes from the transport, with their topic, partition and offset. Out: per-table batches of typed rows for the ClickHouse insert layer and dead letters for the DLQ. A record goes to the DLQ when it isn't JSON, is nested deeper than 64 levels, would take too much memory parsed, has `_org_id` or `_source` twice, comes in a message over the record cap, matches a `dlq_field_value` filter or is rejected by ClickHouse for good. One that waits too long for its table can go there too: [routing](routing.md#records-that-wait-for-a-table) says when.
 
 ## Scaling and failure
 

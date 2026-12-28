@@ -21,7 +21,7 @@ NOT a transform stage, NOT a schema manager. Its only outbound topic is the DLQ.
 | `src/buffer/`, `src/clickhouse/` | Per-table buffers, and the query client, schema cache and inserter |
 | `tests/` | `smoke.rs`, `integration_tests.rs` (`integration/`, `e2e/`, `unit/`) -- see `tests/TESTING.md` |
 
-The code sits in four layers. Orchestration calls the transform and the insert layers, and both call into the ClickHouse layer, never back up.
+The code sits in four layers. Orchestration calls the other three and the insert layer calls the ClickHouse layer. None calls back up.
 
 ```mermaid
 ---
@@ -99,7 +99,7 @@ flowchart LR
     end
     orchestration --> transform
     orchestration --> insertlayer
-    transform --> chlayer
+    orchestration --> chlayer
     insertlayer --> chlayer
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
@@ -145,19 +145,18 @@ cargo nextest run --features jemalloc,testcontainers  # core, Docker for the sha
 env HYPERCI_TEST_TIER=full cargo nextest run --features jemalloc,testcontainers --run-ignored all --ignore-default-filter  # full
 ```
 
-A passing run lies three ways. `require_clickhouse!()` returns early, and the test passes, when no ClickHouse is set and the build lacks `--features testcontainers`, or when a configured one does not answer outside CI. The e2e and other tests that need a server run only in the full tier. And `default = []` compiles a feature-gated test out and the run still reports a pass. `ci.yml` sets `paths-ignore` for `docs/**` and `**.md`, so a docs-only push runs no jobs, though its pull request still runs CI.
+A passing run lies three ways. `require_clickhouse!()` returns early and the test passes when no ClickHouse is set and the build lacks `--features testcontainers`, or when a configured one doesn't answer outside CI. Every test that needs a server runs only in the full tier, bar the two in `tests/integration/shared_services.rs`. And `default = []` compiles a feature-gated test out and the run still reports a pass. `ci.yml` sets `paths-ignore` for `docs/**` and `**.md` so a docs-only push runs no jobs, though its pull request still runs CI.
 
 ### What tends to bite
 
 | Don't | Do | Why |
 |-------|----|-----|
 | Bump scalo and leave `release.helm.library` behind | Move `release.helm.library` in `.hyperi-ci.yaml` to the same scalo version | The release assembles the chart from the emitted contract on that scalo-service version, and a scalo-service release ships the schema for only the contract version its scalo release writes |
-| Gate a test behind a cargo feature without adding it to `.hyperi-ci.yaml` | Add `default,<feature>` to the feature-set list | `default = []` (`Cargo.toml`), so it compiles out of every CI run and CI still reports a pass. `helm_contract.rs` asserts `testcontainers` stays listed |
+| Gate a test behind a cargo feature without adding it to `.hyperi-ci.yaml` | Add `default,<feature>` to the feature-set list | `default = []` (`Cargo.toml`) so the Quality job never compiles it. `helm_contract.rs` asserts `testcontainers` stays listed |
 | Inject a nested config key as `DFE_LOADER_SECTION_FIELD` | `DFE_LOADER__SECTION__FIELD` or `DFE_LOADER_SECTION__FIELD` | `__` separates nested keys. A name with single underscores reaches only a key the flat list names (`apply_flat_env` in `src/config/loader.rs`), and anything else matches no field and is dropped. `tests/integration/config_reachability.rs` checks both nested spellings |
 | Set `clickhouse.protocol: native` with `insert_format: json_each_row` | `rowbinary` over native, or `http` for JSONEachRow | JSONEachRow is an HTTP body format. `ClickHouseConfig::validate()` rejects the pair by name when the pipeline starts, and `config-check` does not catch it |
-| Add a `clickhouse.tls` section and leave `enabled` out | Set `tls.enabled: true` in it | Any `tls` section turns off the port and host check. `validate()` rejects a client TLS setting changed from its default while `enabled` is off, but one left at its default passes and the connection runs without TLS |
-| Widen the `cel` range past scalo's | Keep it on scalo's range, beside the `cel` entry in `Cargo.toml` | `cel::Program` crosses the scalo boundary. Wider resolves two semver-incompatible `cel` crates and `Program` stops being the same type |
-| Take `clickhouse` from git or a `[patch]` | The crates.io release | `deny.toml` allows no git source, and `dfe-clickhouse` builds against the published `clickhouse` only |
+| Add a `clickhouse.tls` section and leave `enabled` out | Set `tls.enabled: true` in it | With no `tls` section, port 8443 or 9440 or a `.clickhouse.cloud` host turns TLS on. Any `tls` section stops that. `Config::validate()` rejects a client TLS setting changed from its default while `enabled` is off. A section left at its defaults passes and connects without TLS, except in production, where a host off loopback is rejected unless `clickhouse.allow_insecure_transport` is set |
+| Take `clickhouse` from git or a `[patch]` | The crates.io release | `deny.toml` allows no git source but the bench harness. `dfe-clickhouse` builds against the published `clickhouse` only |
 | Change a config key and leave `docs/config-schema.*` behind | `dfe-loader config-schema --dir docs` | `test_config_artifacts_do_not_drift` fails on a stale schema, and dfe-engine authors loader configs from the schema in the contract |
 
 ### Where this sits

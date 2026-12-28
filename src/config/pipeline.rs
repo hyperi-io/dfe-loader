@@ -1105,8 +1105,8 @@ impl Default for MetadataConfig {
 
             // Tags handling defaults
             tags_fields: vec![
-                "tags".to_string(),
                 "_tags".to_string(),
+                "tags".to_string(),
                 "meta".to_string(),
                 "metadata.tags".to_string(),
             ],
@@ -1277,17 +1277,11 @@ pub struct SchemaConfig {
     /// fetches each table once.
     pub pre_warm_retry_secs: u64,
     /// Max messages buffered per table while waiting for schema resolution.
-    /// A table at this cap stops intake until its schema resolves: on Kafka by
-    /// pausing the assigned partitions, which needs `self_regulation.enabled`.
-    /// With self-regulation off, Kafka takes the cap once the table's first
-    /// schema fetch answers, and past it messages route to DLQ with a security
-    /// event. With `kafka.acknowledgements.enabled` off as well, Kafka pauses its
-    /// partitions instead.
+    /// A table at this cap stops intake until its schema resolves: Kafka pauses
+    /// its assigned partitions, and a gRPC sender waits for its answer.
     pub pending_max_per_table: usize,
     /// Max messages buffered across all tables. At this cap intake stops until
-    /// the buffer drains. On Kafka with `self_regulation.enabled` off and
-    /// `kafka.acknowledgements.enabled` on, the oldest entry across tables is
-    /// evicted to the DLQ instead.
+    /// the buffer drains.
     pub pending_max_total: usize,
     /// Max age of a pending message before it is routed to DLQ, counted while
     /// `ClickHouse` answers for its table. A message whose table can't be read
