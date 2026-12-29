@@ -24,7 +24,7 @@ path = "src/bin/pgo_driver.rs"
 required-features = ["pgo-driver"]
 
 [dependencies]
-tokio = { version = ">=1.54.2, <2", features = ["full"] }
+tokio = { version = ">=1.55.0, <2", features = ["full"] }
 tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
@@ -53,14 +53,14 @@ tikv-jemalloc-sys = { version = ">=0.8.0, <0.9", optional = true }
 tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
 
 # GeoIP enrichment. scalo's geoip-download provisions the files.
-maxminddb = ">=0.33.0, <0.34"
+maxminddb = ">=0.34.0, <0.35"
 
 # The official ClickHouse HTTP client. rustls-tls + rustls-tls-native-roots:
 # HTTPS for clients built with Client::default().
 clickhouse = { version = ">=0.15.3, <0.16", features = ["lz4", "rustls-tls", "rustls-tls-native-roots"] }
 # `ext` reads the server's exception code out of an HTTP rejection; `tls`
 # (implies `tcp`) is the native-protocol client, rustls only.
-dfe-clickhouse = { version = ">=0.1.16, <0.2", default-features = false, features = ["ext", "tls", "dynamic"] }
+dfe-clickhouse = { version = ">=0.1.17, <0.2", default-features = false, features = ["ext", "tls", "dynamic"] }
 
 # The HTTP client handed to clickhouse::Client::with_http_client: connect timeout,
 # idle-pool eviction and HTTPS on scalo's client TLS config.
@@ -94,7 +94,7 @@ proptest = ">=1.12.0, <2"
 test-case = ">=3.4.1, <4"
 
 # The paused clock tests run on.
-tokio = { version = ">=1.54.2, <2", features = ["test-util"] }
+tokio = { version = ">=1.55.0, <2", features = ["test-util"] }
 
 # Blocking HTTP for sync test reachability probes (ClickHouseTestConfig::is_reachable).
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["blocking", "rustls"] }
