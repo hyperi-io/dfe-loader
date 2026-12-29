@@ -29,7 +29,7 @@ tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
 # `grippo-json` reads a record's top-level keys for the repeated-header check. `grippo-field` holds the reputation blocklists. Autoparse takes `parse`, `grippo-format-*` and `grippo-record`.
-scalo = { version = ">=2.14.86, <3", features = ["grippo-json", "grippo-field", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
+scalo = { version = ">=2.15.1, <3", features = ["grippo-json", "grippo-field", "config-schema", "transport-kafka", "transport-grpc", "dlq-kafka", "config", "config-reload", "deployment", "version-check", "scaling", "cli-service", "top", "logger", "metrics", "service-metrics", "expression", "memory", "worker-batch", "governor", "secrets", "sink-stack", "geoip-download", "tls", "parse", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "grippo-record"] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order", "indexmap2"] }
@@ -60,7 +60,7 @@ maxminddb = ">=0.33.0, <0.34"
 clickhouse = { version = ">=0.15.3, <0.16", features = ["lz4", "rustls-tls", "rustls-tls-native-roots"] }
 # `ext` reads the server's exception code out of an HTTP rejection; `tls`
 # (implies `tcp`) is the native-protocol client, rustls only.
-dfe-clickhouse = { version = ">=0.1.14, <0.2", default-features = false, features = ["ext", "tls", "dynamic"] }
+dfe-clickhouse = { version = ">=0.1.16, <0.2", default-features = false, features = ["ext", "tls", "dynamic"] }
 
 # The HTTP client handed to clickhouse::Client::with_http_client: connect timeout,
 # idle-pool eviction and HTTPS on scalo's client TLS config.
@@ -100,7 +100,7 @@ tokio = { version = ">=1.54.2, <2", features = ["test-util"] }
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["blocking", "rustls"] }
 
 # The Kafka tests' broker image pin and TLS/SASL broker fixture.
-scalo = { version = ">=2.14.86, <3", features = ["transport-kafka-test-support"] }
+scalo = { version = ">=2.15.1, <3", features = ["transport-kafka-test-support"] }
 
 # The status code a raw Push is refused with, through scalo's generated gRPC
 # client. Same range as the copy scalo resolves, so cargo unifies to one.

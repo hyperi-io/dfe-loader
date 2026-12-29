@@ -233,7 +233,11 @@ async fn records_past_their_memory_bound_are_dead_lettered_and_committed() {
             "{}",
             entry.reason
         );
-        assert_eq!(entry.original_bytes, Some(record.len()));
+        assert_eq!(
+            entry.payload,
+            record.as_bytes(),
+            "the file keeps the whole record"
+        );
     }
 }
 

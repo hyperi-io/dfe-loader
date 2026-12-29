@@ -72,7 +72,7 @@ release:
   helm:
     enabled: true
     contract: emit
-    library: "2.14.86"
+    library: "2.15.1"
   container:
     enabled: true
     dockerfile: Dockerfile

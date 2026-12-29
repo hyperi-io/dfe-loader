@@ -38,7 +38,7 @@ fn test_generated_dockerfile_matches_existing() {
         "Should expose metrics port"
     );
     assert!(
-        generated.contains("/dev/tcp/localhost/9090") && generated.contains("GET /livez"),
+        generated.contains("/dev/tcp/localhost/9090") && generated.contains("\"/livez\""),
         "Should healthcheck against liveness endpoint"
     );
     assert!(
@@ -87,7 +87,7 @@ fn test_generated_compose_fragment() {
     assert!(compose.contains("clickhouse:"));
     // The image has no curl, so the check is the image's own bash probe.
     assert!(compose.contains("/dev/tcp/localhost/9090"));
-    assert!(compose.contains("GET /livez"));
+    assert!(compose.contains("\"/livez\""));
 }
 
 #[test]

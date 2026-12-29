@@ -99,7 +99,7 @@ Dead-lettered messages go to the DLQ (Kafka first, file fallback, file only on g
 
 A received batch logs one `data.dlq_routed` line for each reason with a count of its records, up to 16 reasons and one line for the rest. A failed input check among the 16 adds an `input.validation_failure` line. An insert with rejected rows logs one line with the first row's reason and `Rows permanently rejected` counts them by code. DLQ and consumer errors are debounced so a burst doesn't flood the log.
 
-The file DLQ writes under `routing.dlq.file_path` (`/var/spool/dfe/dlq`) with files only the loader's user can read. A rotated file is deleted after 30 days. The chart mounts the path as a 1 GiB volume and Kubernetes evicts a pod over its volume's limit, so raise the limit where the DLQ is busy.
+The file DLQ writes under `routing.dlq.file_path` (`/var/spool/dfe/dlq`) with files only the loader's user can read. The files take at most 1 GiB between them, the size of the volume the chart mounts, and the oldest go first. A rotated file is also deleted after 30 days.
 
 One message may split into at most `memory guard limit / 4 / 1,300` records and never fewer than 200,000. The 1,300 bytes are what a record with no fields costs in memory from the split to its insert, its row included. The guard's limit is `memory.limit_bytes`, or 85% of the pod's limit when that is 0. A pod under about 1.1 GiB, the chart's default 512 MiB included, gets the 200,000 and one of 4 GiB about 700,000. Only a producer that batches records into one message comes near the cap.
 
