@@ -20,7 +20,7 @@ dfe-loader = { path = ".." }
 libfuzzer-sys = ">=0.4.13, <0.5"
 # The bodies call these through the loader's own signatures, same ranges as the loader.
 bytes = ">=1.12.2, <2"
-rustc-hash = ">=2.1.4, <3"
+rustc-hash = ">=2.1.5, <3"
 serde_json = ">=1.0.157, <2"
 
 [[bin]]
