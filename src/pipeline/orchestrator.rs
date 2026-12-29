@@ -431,7 +431,7 @@ impl Orchestrator {
         // Schema cache is wired below (after creation) for drift-error invalidation.
         let mut inserter = build_inserter(&self.config, Arc::clone(&http_client), ch_client);
 
-        let dlq = spawn_dlq(&self.config);
+        let dlq = spawn_dlq(&self.config)?;
 
         // A DLQ whose backends all failed to build still spawns Ok: scalo hands
         // back a DISABLED Dlq, whose send() counts a drop and returns Ok. So
@@ -3460,39 +3460,37 @@ fn dlq_part_bytes(config: &Config) -> usize {
     (payload.min(message) / 2).max(1)
 }
 
-/// Start the DLQ the config asks for, or `None` when it is disabled or fails
-/// to start.
-fn spawn_dlq(config: &Config) -> Option<Arc<Dlq>> {
+/// Start the DLQ the config asks for, or `None` when it is disabled.
+///
+/// # Errors
+///
+/// [`crate::Error::Config`] when files are its only backend and the file can't
+/// be opened, since every dead letter would be lost.
+fn spawn_dlq(config: &Config) -> Result<Option<Arc<Dlq>>> {
     let (dlq_config, kafka) = dlq_backends(config);
     if !dlq_config.enabled {
         warn!(
             "DLQ disabled by config -- every row only a DLQ can take, permanently rejected rows \
              included, is lost and counted in dfe_loader_rows_lost_total"
         );
-        return None;
+        return Ok(None);
     }
     // Not the shutdown token: the final flush and the pending-schema drain
     // still reach the DLQ after shutdown is signalled.
-    match Dlq::spawn(
+    let dlq = Dlq::spawn(
         &dlq_config,
         "loader",
         kafka.as_ref(),
         CancellationToken::new(),
-    ) {
-        Ok(d) => {
-            info!(
-                mode = ?dlq_config.mode,
-                kafka_backend = dlq_config.kafka.enabled,
-                file_backend = dlq_config.file.enabled,
-                "DLQ enabled"
-            );
-            Some(Arc::new(d))
-        }
-        Err(e) => {
-            report_dlq_unavailable(&format!("the DLQ failed to start: {e}"));
-            None
-        }
-    }
+    )
+    .map_err(|e| crate::Error::Config(format!("the DLQ can't start: {e}")))?;
+    info!(
+        mode = ?dlq_config.mode,
+        kafka_backend = dlq_config.kafka.enabled,
+        file_backend = dlq_config.file.enabled,
+        "DLQ enabled"
+    );
+    Ok(Some(Arc::new(dlq)))
 }
 
 /// Say at startup what a missing DLQ costs.
@@ -4205,7 +4203,9 @@ mod tests {
         ] {
             let config = config(max);
             assert_eq!(dlq_part_bytes(&config), part_bytes, "{max:?}");
-            let dlq = spawn_dlq(&config).expect("the DLQ starts");
+            let dlq = spawn_dlq(&config)
+                .expect("the config is taken")
+                .expect("the DLQ is on");
             let mut orchestrator = Orchestrator::new(config);
             // One record fills a part, and small ones share the rest.
             let full = record(part_bytes - 13);
@@ -4228,7 +4228,9 @@ mod tests {
         let recorder = crate::metrics::counting::CountingRecorder::default();
         let _local = metrics::set_default_local_recorder(&recorder);
         let config = config(None);
-        let dlq = spawn_dlq(&config).expect("the DLQ starts");
+        let dlq = spawn_dlq(&config)
+            .expect("the config is taken")
+            .expect("the DLQ is on");
         let whole = record(600_000);
         let cut = dlq.cap(DlqEntry::new("loader", "r", whole.clone().into_bytes()));
         assert!(cut.truncated && whole.as_bytes().starts_with(&cut.payload));
@@ -5410,6 +5412,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dlq_whose_only_file_cannot_open_stops_the_start() {
+        let dir = dlq_dir("blocked-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, b"").unwrap();
+        let mut config = Config {
+            transport: "grpc".to_string(),
+            ..Config::default()
+        };
+        config.routing.dlq.file_path = blocker.to_string_lossy().into_owned();
+
+        let Err(crate::Error::Config(message)) = spawn_dlq(&config) else {
+            panic!("the start went on without a DLQ");
+        };
+
+        assert!(message.contains("not-a-directory"), "{message}");
+    }
+
+    #[tokio::test]
     async fn a_grpc_dead_letter_lands_in_the_file_dlq_and_no_kafka_client_is_built() {
         // The gRPC tier runs no broker. A Kafka backend there queues every entry
         // for a broker that is not ours, and scalo's cascade never hands a
@@ -5435,7 +5456,9 @@ mod tests {
         );
         assert!(dlq_config.file.enabled);
 
-        let dlq = spawn_dlq(&config).expect("the gRPC DLQ starts");
+        let dlq = spawn_dlq(&config)
+            .expect("the config is taken")
+            .expect("the gRPC DLQ is on");
         assert!(dlq.is_enabled(), "the file backend built");
 
         let payloads: Vec<Bytes> = vec![Bytes::from_static(b"{\"n\":1}")];
@@ -5739,6 +5762,8 @@ mod tests {
                 send_timeout_ms: 300,
                 ..scalo::dlq::KafkaDlqConfig::default()
             },
+            // Unset, a payload over the ceiling is cut to fit it.
+            max_payload_bytes: Some(usize::MAX),
             ..scalo::dlq::DlqConfig::default()
         };
         Arc::new(

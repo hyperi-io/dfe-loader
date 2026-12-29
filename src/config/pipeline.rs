@@ -314,6 +314,7 @@ impl From<&GeoIpConfig> for scalo::geoip_download::GeoIpConfig {
                 ipinfo_token: auto.ipinfo_token.clone(),
                 max_age_days: auto.max_age_days,
                 max_database_bytes: auto.max_database_bytes,
+                ..scalo::geoip_download::AutoDownloadConfig::default()
             },
         }
     }
