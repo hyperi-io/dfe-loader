@@ -276,8 +276,12 @@ fn apply_flat_metrics_addr(common: &mut CommonArgs) {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// Runs `future` on scalo's runtime, which keeps two workers where the CPU quota gives one.
+fn block_on<F: Future>(future: F) -> std::io::Result<F::Output> {
+    Ok(scalo::runtime::multi_thread().build()?.block_on(future))
+}
+
+fn main() {
     // A heap source would replace the guard's cgroup (else VmRSS) reading, the
     // figure the OOM killer acts on, so jemalloc stands in only where neither exists.
     #[cfg(feature = "jemalloc")]
@@ -288,10 +292,13 @@ async fn main() {
     let mut app = App::parse();
     apply_flat_metrics_addr(&mut app.common);
 
-    if let Err(e) = run_app(app).await {
-        eprintln!("fatal: {e}");
-        std::process::exit(1);
-    }
+    let failure = match block_on(run_app(app)) {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => format!("tokio runtime: {e}"),
+    };
+    eprintln!("fatal: {failure}");
+    std::process::exit(1);
 }
 
 #[cfg(test)]
@@ -338,6 +345,16 @@ mod tests {
             std::env::remove_var("DFE_LOADER_SCALING__ENABLED");
             std::env::remove_var("DFE_LOADER_SCALING__MEMORY_GATE_THRESHOLD");
         }
+    }
+
+    #[test]
+    fn one_requested_worker_still_starts_two() {
+        // SAFETY: test-only env manipulation, removed once the runtime has read it.
+        unsafe { std::env::set_var("TOKIO_WORKER_THREADS", "1") };
+        let workers = block_on(async { tokio::runtime::Handle::current().metrics().num_workers() });
+        unsafe { std::env::remove_var("TOKIO_WORKER_THREADS") };
+
+        assert_eq!(workers.expect("the runtime builds"), 2);
     }
 
     /// cnsa2 refuses the releases endpoint's ECDSA P-256 chain without the exception.

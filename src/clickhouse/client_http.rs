@@ -331,7 +331,11 @@ fn client_tls_settings(
             .hosts
             .iter()
             .all(|host| super::config::is_clickhouse_cloud_host(host));
-    if every_host_is_cloud && tls.exception.is_none() && tls.profile.takes_exceptions() {
+    // Only the default profile needs it: `cnsa2-strict` takes none and `public-web` has it all.
+    if every_host_is_cloud
+        && tls.exception.is_none()
+        && tls.profile == scalo::tls::CryptoProfile::DEFAULT
+    {
         tls = tls.with_exception(clickhouse_cloud_exception());
     }
     let endpoint = config.primary_endpoint().unwrap_or_default();
@@ -1481,6 +1485,7 @@ mod tests {
     #[test_case::test_case(&["clickhouse.dfe.svc:8443"], None, "cnsa2", None ; "in_cluster")]
     #[test_case::test_case(&["a1.us-west-2.aws.clickhouse.cloud:8443"], Some("operator-ca"), "cnsa2", Some("operator-ca") ; "a_configured_exception_wins")]
     #[test_case::test_case(&["a1.us-west-2.aws.clickhouse.cloud:8443"], None, "cnsa2-strict", None ; "strict_takes_none")]
+    #[test_case::test_case(&["a1.us-west-2.aws.clickhouse.cloud:8443"], None, "public-web", None ; "public_web_needs_none")]
     fn the_cloud_exception_reaches_only_clickhouse_cloud(
         hosts: &[&str],
         configured: Option<&str>,
@@ -1500,6 +1505,7 @@ mod tests {
 
         let tls = client_tls_settings(&config).unwrap();
 
+        scalo::tls::build_client_tls(&tls).expect("the client builds");
         assert_eq!(
             tls.exception.as_ref().map(scalo::tls::TlsException::name),
             want

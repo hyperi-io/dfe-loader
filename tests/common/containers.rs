@@ -20,6 +20,8 @@ mod testcontainers_impl {
         BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair,
         KeyUsagePurpose,
     };
+    pub use scalo::transport::kafka::test_support::KAFKA_PORT;
+    use scalo::transport::kafka::test_support::kafka_spec;
 
     use crate::common::shared_service::{
         self, OwnedContainer, Ready, ServiceSpec, SharedContainer, Suite,
@@ -60,9 +62,6 @@ mod testcontainers_impl {
     /// ClickHouse's native TLS port inside the container.
     pub const CLICKHOUSE_NATIVE_TLS_PORT: u16 = 9440;
 
-    /// Kafka's PLAINTEXT port inside the container.
-    pub const KAFKA_PORT: u16 = 9092;
-
     /// The ClickHouse user the tests administer the server as.
     pub const CLICKHOUSE_USER: &str = "default";
 
@@ -75,9 +74,6 @@ mod testcontainers_impl {
     /// A JVM broker or a cold ClickHouse under CI container contention can take
     /// most of a minute, so 60 s is too tight.
     const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
-
-    /// Where the Kafka entrypoint waits for its start script.
-    const KAFKA_START_SCRIPT: &str = "/opt/kafka/hyperi_start.sh";
 
     /// Server config that opens HTTPS on 8443 and native TLS on 9440 with the
     /// certificate copied in beside it.
@@ -221,65 +217,6 @@ mod testcontainers_impl {
             .push(DnType::CommonName, "localhost");
         let cert = params.signed_by(&key, ca).expect("server cert");
         (cert.pem(), key.serialize_pem())
-    }
-
-    /// One KRaft broker, PLAINTEXT, advertised on its published port, or on
-    /// `host_port` when given.
-    fn kafka_spec(host_port: Option<u16>) -> ServiceSpec {
-        let wait = format!(
-            "while [ ! -f {KAFKA_START_SCRIPT} ]; do sleep 0.1; done; \
-             chmod 755 {KAFKA_START_SCRIPT} && {KAFKA_START_SCRIPT}"
-        );
-        let env = [
-            (
-                "KAFKA_LISTENERS",
-                "PLAINTEXT://0.0.0.0:9092,BROKER://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094",
-            ),
-            ("CLUSTER_ID", "5L6g3nShT-eMCtK--X86sw"),
-            ("KAFKA_PROCESS_ROLES", "broker,controller"),
-            ("KAFKA_CONTROLLER_LISTENER_NAMES", "CONTROLLER"),
-            (
-                "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
-                "BROKER:PLAINTEXT,PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT",
-            ),
-            ("KAFKA_INTER_BROKER_LISTENER_NAME", "BROKER"),
-            ("KAFKA_NODE_ID", "1"),
-            ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1"),
-            ("KAFKA_CONTROLLER_QUORUM_VOTERS", "1@localhost:9094"),
-        ];
-        let (ports, pinned_ports) = match host_port {
-            Some(host) => (Vec::new(), vec![(KAFKA_PORT, host)]),
-            None => (vec![KAFKA_PORT], Vec::new()),
-        };
-        ServiceSpec {
-            service: "kafka",
-            image: scalo::transport::kafka::test_support::KAFKA_IMAGE.to_string(),
-            ports,
-            pinned_ports,
-            env: env
-                .iter()
-                .map(|(k, v)| ((*k).into(), (*v).into()))
-                .collect(),
-            entrypoint: Some("bash".into()),
-            args: vec!["-c".into(), wait],
-            files: |_| Vec::new(),
-            after_start: write_kafka_start_script,
-            ready: Ready::Log("Kafka Server started"),
-            startup_timeout: STARTUP_TIMEOUT,
-        }
-    }
-
-    /// The broker advertises the published port, which only exists once the
-    /// container runs, so the entrypoint waits for this script.
-    fn write_kafka_start_script(container: &SharedContainer) {
-        let host = &container.host;
-        let port = container.port(KAFKA_PORT);
-        let script = format!(
-            "printf '#!/usr/bin/env bash\\nexport \
-             KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://{host}:{port},BROKER://localhost:9093\\n\
-             /etc/kafka/docker/run\\n' > {KAFKA_START_SCRIPT}"
-        );
-        let _ = container.exec(&["sh", "-c", &script]);
     }
 
     /// The run's shared ClickHouse, started by the first process to ask.
