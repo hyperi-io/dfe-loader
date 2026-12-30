@@ -1009,7 +1009,7 @@ impl Config {
                         path: "config.geoip.enabled".into(),
                         value: "true".into(),
                     }),
-                WritablePath::new("dlq", Config::default().routing.dlq.file_path).size_limit("1Gi"),
+                WritablePath::new("dlq", Config::default().routing.dlq.file_path).size_limit("2Gi"),
             ],
             termination_grace_seconds: TERMINATION_GRACE_SECS,
             resources: ResourcesContract {
@@ -2882,9 +2882,12 @@ logging:
     }
 
     /// The cascade writes dead letters to files under a read-only root, on a
-    /// volume with a size limit.
+    /// volume with a size limit above the files' own total, because a rotation
+    /// holds more than that total for a moment.
     #[test]
     fn the_file_dlq_writes_to_a_volume_with_a_limit() {
+        use scalo::deployment::test_support::memory_quantity_bytes;
+
         let dlq = Config::default().routing.dlq.to_scalo_config();
         assert!(dlq.file.enabled);
 
@@ -2895,7 +2898,12 @@ logging:
             .filter(|writable| dlq.file.path.starts_with(&writable.path))
             .collect();
         assert_eq!(volumes.len(), 1, "{:?}", contract.writable_paths);
-        assert_eq!(volumes[0].size_limit, "1Gi");
+        let total = dlq.file.to_writer_config().write.max_total_bytes;
+        let limit = memory_quantity_bytes(&volumes[0].size_limit);
+        assert!(
+            limit > total && total.is_some(),
+            "{limit:?} against {total:?}"
+        );
         assert!(volumes[0].when.is_none());
     }
 
