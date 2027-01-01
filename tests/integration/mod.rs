@@ -3,6 +3,7 @@
 
 //! Integration tests
 
+mod allocator;
 #[cfg(feature = "testcontainers")]
 mod autoparse;
 #[cfg(feature = "testcontainers")]

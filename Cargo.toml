@@ -50,7 +50,7 @@ metrics = ">=0.24.6, <0.25"
 # `stats` gives the memory guard's heap source its stats.allocated.
 tikv-jemalloc-ctl = { version = ">=0.8.0, <0.9", optional = true, features = ["stats"] }
 tikv-jemalloc-sys = { version = ">=0.8.0, <0.9", optional = true }
-tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
+tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true, features = ["background_threads"] }
 
 # GeoIP enrichment. scalo's geoip-download provisions the files.
 maxminddb = ">=0.34.0, <0.35"

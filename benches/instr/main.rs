@@ -57,7 +57,10 @@ mod linux {
             ("W1", "w1_kafka_batch", w1::arms()),
             ("W2", "w2_batched_messages", w2::arms()),
         ];
-        bench_harness::config(ALLOCATOR, MODULE, &workloads, Path::new(CHECKOUT))
+        let mut config = bench_harness::config(ALLOCATOR, MODULE, &workloads, Path::new(CHECKOUT));
+        // The harness fails a run with a thread no arm started, such as jemalloc's own.
+        config.env("_RJEM_MALLOC_CONF", "background_thread:false");
+        config
     }
 
     fn setup_w1(name: &str) -> Case {
