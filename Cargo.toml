@@ -42,7 +42,7 @@ csv = ">=1.4.0, <2"
 figment = { version = ">=0.10.19, <0.11", features = ["env"] }
 clap = { version = ">=4.6.10, <5", features = ["derive", "env"] }
 
-thiserror = ">=2.0.21, <3"
+thiserror = ">=2.0.24, <3"
 
 tracing = ">=0.1.45, <0.2"
 metrics = ">=0.24.6, <0.25"
@@ -53,7 +53,7 @@ tikv-jemalloc-sys = { version = ">=0.8.0, <0.9", optional = true }
 tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true, features = ["background_threads"] }
 
 # GeoIP enrichment. scalo's geoip-download provisions the files.
-maxminddb = ">=0.34.0, <0.35"
+maxminddb = ">=0.34.1, <0.35"
 
 # The official ClickHouse HTTP client. rustls-tls + rustls-tls-native-roots:
 # HTTPS for clients built with Client::default().
@@ -71,7 +71,7 @@ rustls = { version = ">=0.23.49, <0.24", default-features = false, features = ["
 # range as the copy hyper-util resolves, so cargo unifies to one.
 tower-service = ">=0.3.3, <0.4"
 
-uuid = { version = ">=1.29.3, <2", features = ["v7"] }
+uuid = { version = ">=1.30.0, <2", features = ["v7"] }
 rustc-hash = ">=2.1.5, <3"
 memchr = ">=2.8.4, <3"
 # scalo reads Kafka auto-discovery filters in regex syntax through grippo's
@@ -112,7 +112,7 @@ clickhouse = { version = ">=0.15.3, <0.16", features = ["lz4", "time", "rustls-t
 time = ">=0.3.55, <0.4"
 
 # Unique names for test tables, variables and passwords.
-uuid = { version = ">=1.29.3, <2", features = ["v4"] }
+uuid = { version = ">=1.30.0, <2", features = ["v4"] }
 
 rcgen = ">=0.14.12, <0.15"
 
